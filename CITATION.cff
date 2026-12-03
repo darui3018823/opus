@@ -10,8 +10,8 @@ abstract: >-
 authors:
   - alias: darui3018823
     orcid: "https://orcid.org/0009-0009-5665-9182"
-version: 1.9.0
-date-released: "2026-11-24"
+version: 1.9.1
+date-released: "2026-12-03"
 license: BSD-2-Clause
 repository-code: "https://github.com/darui3018823/opus"
 url: "https://pkg.go.dev/github.com/darui3018823/opus"

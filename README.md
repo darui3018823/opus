@@ -188,7 +188,8 @@ plain-C libopus that appear only after mid-stream control changes. v1.9.0
 adds bit-exact SSE/AVX (amd64) and NEON (arm64) kernels for the hottest
 loops, about 13% faster on average and up to 22% faster decode in the
 recorded amd64 benchmarks, with packets, final ranges and decoded PCM
-unchanged; `-tags purego` keeps the pure Go paths. These are regression fixtures and local measurements,
+unchanged; `-tags purego` keeps the pure Go paths. v1.9.1 makes float input
+containing NaN encode like plain-C libopus. These are regression fixtures and local measurements,
 not universal quality or performance guarantees; see
 [the real-corpus scoreboard](docs/REAL_CORPUS_SCOREBOARD.md) and
 [the performance baseline](docs/PERF_BASELINE.md) for conditions and values.

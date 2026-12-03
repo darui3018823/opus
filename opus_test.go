@@ -21,6 +21,20 @@ func TestVersionMetadata(t *testing.T) {
 	if source := strings.TrimSpace(string(raw)); Version != source {
 		t.Fatalf("Version = %q, VERSION contains %q; run go generate ./...", Version, source)
 	}
+	cff, err := os.ReadFile("CITATION.cff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	citedVersion := ""
+	for line := range strings.SplitSeq(string(cff), "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "version: "); ok {
+			citedVersion = strings.Trim(v, `"`)
+			break
+		}
+	}
+	if citedVersion != Version {
+		t.Fatalf("CITATION.cff version = %q, VERSION contains %q; update CITATION.cff", citedVersion, Version)
+	}
 }
 
 func TestPublicMaximumConstants(t *testing.T) {

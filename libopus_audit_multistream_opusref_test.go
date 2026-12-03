@@ -123,7 +123,10 @@ func TestAuditMultistream(t *testing.T) {
 				t.Parallel()
 				fs := 960
 				frames := 300
-				c := aCfg{name: name, rate: 48000, ch: l.ch, app: "audio", ms: true, family: l.family}
+				// The oracle starts from libopus's encoder defaults
+				// (constrained VBR), so the Go encoder needs the libopus
+				// profile; the legacy profile starts in CBR.
+				c := aCfg{name: name, rate: 48000, ch: l.ch, app: "audio", ms: true, family: l.family, profile: true}
 				c.pcm = auditMultiInput(music, 48000, l.ch, frames*fs)
 				steps := []aStep{cs("bitrate", 256000), cs("complexity", 9)}
 				for f := 0; f < frames; f++ {

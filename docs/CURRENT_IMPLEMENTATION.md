@@ -26,8 +26,8 @@ The `oggopus` subpackage implements Ogg page and Ogg Opus container APIs.
 Constants are in `constants.go` and package-level error values in `errors.go`.
 Public version constants are generated into `version_gen.go` from the
 repository-level `VERSION` file; `go generate ./...` refreshes them and CI
-rejects generated-file drift. `VERSION` holds `1.9.0`, the current release
-(tag `v1.9.0`).
+rejects generated-file drift. `VERSION` holds `1.9.1`, the release candidate
+after `v1.9.0`.
 Release preparation follows [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md),
 and compatibility-breaking cleanup is recorded separately in
 [`docs/V2_API_CANDIDATES.md`](V2_API_CANDIDATES.md).
@@ -1742,6 +1742,14 @@ Behavior changes from the audit fixes that callers can observe:
   architecture; `-tags purego` selects the pure Go references. On an
   i7-11700 the geometric mean over 25 benchmarks is -13% against v1.8.1,
   decode -15% to -22%. Record: `.claude/specs/simd-kernels-v2.md`.
+- v1.9.1 (PR #50) is a patch release with no public API change. Float
+  input containing NaN now encodes like plain-C libopus 1.6.1:
+  `st->peak_signal_energy` follows `MAX32`, so a NaN frame energy replaces
+  the peak and the next frame's energy replaces the NaN. The opt-in libopus
+  audits treat the documented differences as expected; two pre-existing
+  cells remain open (a multistream hybrid bitrate jump and a 1e-13
+  projection float sample), recorded in
+  `.claude/tasks/investigation/v1.8.1-chaos-ctl-hunt-2026-11-23.md`.
 - `oggopus`: `PacketWriter` keeps the granule of a packet completed on a page
   that ends inside the next packet (it wrote -1, which `Reader` rejected);
   `Writer.Close` before any audio packet returns `ErrInvalidOpusStream`;

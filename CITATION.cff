@@ -54,6 +54,38 @@ references:
       - type: doi
         value: 10.17487/RFC8251
     year: 2017
+  - type: standard
+    title: "Ogg Encapsulation for the Opus Audio Codec"
+    authors:
+      - family-names: Terriberry
+        given-names: Timothy B.
+      - family-names: Lee
+        given-names: Ron
+      - family-names: Giles
+        given-names: Ralph
+    institution:
+      name: Internet Engineering Task Force
+    identifiers:
+      - type: other
+        value: "RFC 7845"
+      - type: doi
+        value: 10.17487/RFC7845
+    year: 2016
+  - type: standard
+    title: "Ambisonics in an Ogg Opus Container"
+    authors:
+      - family-names: Skoglund
+        given-names: Jan
+      - family-names: Graczyk
+        given-names: Michael
+    institution:
+      name: Internet Engineering Task Force
+    identifiers:
+      - type: other
+        value: "RFC 8486"
+      - type: doi
+        value: 10.17487/RFC8486
+    year: 2018
   - type: software
     title: libopus
     authors:

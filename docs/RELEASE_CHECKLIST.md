@@ -60,6 +60,9 @@ inferring a patch or minor version from that historical classification.
   go test -count=1 -run '^TestVersionMetadata$' .
   ```
 
+- Update `version` and `date-released` in `CITATION.cff` to the new version
+  and the planned release date; `TestVersionMetadata` rejects a `version`
+  that differs from `VERSION`.
 - Update `docs/CURRENT_IMPLEMENTATION.md`, both READMEs, CTL/support tables,
   `SECURITY.md`, and other affected documentation from the candidate code.
   Keep English and Japanese README claims in semantic parity.

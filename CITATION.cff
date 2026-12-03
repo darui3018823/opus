@@ -1,0 +1,61 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+type: software
+title: "opus: a pure Go implementation of the Opus audio codec"
+abstract: >-
+  A pure Go implementation of the Opus audio codec (RFC 6716, with the
+  RFC 8251 updates), covering the CELT, SILK and hybrid encoder and decoder,
+  multistream, surround and projection APIs, and Ogg Opus container support,
+  with no runtime cgo dependency.
+authors:
+  - alias: darui3018823
+version: 1.9.0
+date-released: "2026-11-24"
+license: BSD-2-Clause
+repository-code: "https://github.com/darui3018823/opus"
+url: "https://pkg.go.dev/github.com/darui3018823/opus"
+keywords:
+  - opus
+  - audio codec
+  - go
+  - golang
+  - rfc6716
+references:
+  - type: standard
+    title: "Definition of the Opus Audio Codec"
+    authors:
+      - family-names: Valin
+        given-names: Jean-Marc
+      - family-names: Vos
+        given-names: Koen
+      - family-names: Terriberry
+        given-names: Timothy B.
+    institution:
+      name: Internet Engineering Task Force
+    identifiers:
+      - type: other
+        value: "RFC 6716"
+      - type: doi
+        value: 10.17487/RFC6716
+    year: 2012
+  - type: standard
+    title: "Updates to the Opus Audio Codec"
+    authors:
+      - family-names: Valin
+        given-names: Jean-Marc
+      - family-names: Vos
+        given-names: Koen
+    institution:
+      name: Internet Engineering Task Force
+    identifiers:
+      - type: other
+        value: "RFC 8251"
+      - type: doi
+        value: 10.17487/RFC8251
+    year: 2017
+  - type: software
+    title: libopus
+    authors:
+      - name: Xiph.Org Foundation
+    repository-code: "https://gitlab.xiph.org/xiph/opus"
+    version: 1.6.1

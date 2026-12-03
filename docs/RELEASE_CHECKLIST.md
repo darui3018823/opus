@@ -1,8 +1,8 @@
 # Release Checklist
 
-This checklist is the repeatable release path for the module. The current
-released baseline is `v1.4.1`; do not infer the next version from that fact.
-Choose the version from the accumulated changes, and obtain explicit user
+This checklist is the repeatable release path for the module. The released
+baseline is the latest tag (`git describe --tags --abbrev=0`); this document
+does not name it, so it cannot go stale. Choose the version from the accumulated changes, and obtain explicit user
 approval before changing `VERSION`, creating or pushing a tag, or publishing a
 GitHub Release.
 
@@ -27,8 +27,9 @@ release to describe later `main` behavior.
   observable behavior changes, fixes, documentation, CI, and security work:
 
   ```powershell
-  git log --first-parent --oneline v1.4.1..HEAD
-  git diff --stat v1.4.1..HEAD
+  $base = git describe --tags --abbrev=0
+  git log --first-parent --oneline "$base..HEAD"
+  git diff --stat "$base..HEAD"
   go doc -all .
   go doc -all ./oggopus
   ```
@@ -42,10 +43,10 @@ release to describe later `main` behavior.
 - Do not select patch merely because each individual change looks small. The
   version reflects the complete diff from the last release.
 
-The `v1.4.1` release included backward-compatible public additions such as
-explicit-duration and additional-PCM PLC/FEC variants for single-stream and
-multistream decoders. Re-run the inventory for every later release instead of
-inferring a patch or minor version from that historical classification.
+Re-run the inventory for every release instead of inferring a patch or minor
+version from an earlier release's classification. For example, v1.9.0 changed
+no public API but was a minor release because CPU-specific assembly began to
+run by default.
 
 ## 2. Update version and documentation
 

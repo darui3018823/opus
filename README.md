@@ -5,6 +5,7 @@
 [![Race](https://github.com/darui3018823/opus/actions/workflows/race.yml/badge.svg)](https://github.com/darui3018823/opus/actions/workflows/race.yml)
 [![Fuzz](https://github.com/darui3018823/opus/actions/workflows/fuzz.yml/badge.svg)](https://github.com/darui3018823/opus/actions/workflows/fuzz.yml)
 [![License](https://img.shields.io/badge/license-BSD--2--Clause-blue.svg)](LICENSE)
+[![DOI](https://zenodo.org/badge/github/1126666151.svg)](https://doi.org/10.5281/zenodo.24783049)
 
 [日本語](README_ja.md) | English
 

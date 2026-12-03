@@ -13,6 +13,10 @@ authors:
 version: 1.9.1
 date-released: "2026-12-03"
 license: BSD-2-Clause
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.24783049
+    description: "Concept DOI for all versions of opus"
 repository-code: "https://github.com/darui3018823/opus"
 url: "https://pkg.go.dev/github.com/darui3018823/opus"
 keywords:

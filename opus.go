@@ -756,8 +756,8 @@ func (e *Encoder) encodeFloatPacket(pcm []float64, frameSize int) ([]byte, error
 		}
 		e.frameIsSilence, e.frameAnalysis, e.packetLSBDepth = isSilence, analysisInfo, lsbDepth
 		defer func() { e.packetEquivRate, e.packetEquivRateSet = 0, false }()
-		e.decideStreamChannelsLibopus(frameSize, maxDataBytes, analysisInfo)
-		decision = e.decideLibopusMode(raw, frameSize, maxDataBytes, analysisInfo)
+		e.decideStreamChannelsLibopus(frameSize, maxDataBytes)
+		decision = e.decideLibopusMode(frameSize, maxDataBytes, analysisInfo)
 		if decision.mode == framing.ModeCELTOnly && e.toMono {
 			e.toMono = false
 			e.streamChannels = 1
@@ -916,7 +916,7 @@ func (e *Encoder) encodeDecidedFrameCore(pcm []float64, frameSize, nFrames, maxD
 		}()
 	}
 	if !e.libopusModePolicy {
-		decision = e.goModeDecision(raw, frameSize, nFrames)
+		decision = e.goModeDecision(raw, nFrames)
 		if decision.mode != framing.ModeSILKOnly {
 			// The Go policy codes hybrid and CELT packets with the input
 			// channel count; only its SILK-only path downmixes.
@@ -1877,7 +1877,7 @@ func (e *Encoder) encodeSILKOnlyPacket(pcm, raw, celtPCM []float64, nFrames int,
 		frameRedundancy := celtToSilk && gi == 0 && !silent
 		if encodeSILK {
 			e.inDTX = false
-			conservativeNSQ := e.shouldUseConservativeSILKNSQ(group)
+			conservativeNSQ := e.shouldUseConservativeSILKNSQ()
 			prevTrellis := e.silkEncoder.TrellisNSQ()
 			var sharedEnc *entcode.Encoder
 			if conservativeNSQ {
@@ -1986,7 +1986,7 @@ func (e *Encoder) encodeSILKOnlyPacket(pcm, raw, celtPCM []float64, nFrames int,
 	return append([]byte{toc | byte(code)}, payload...), nil
 }
 
-func (e *Encoder) shouldUseConservativeSILKNSQ(groupFrames int) bool {
+func (e *Encoder) shouldUseConservativeSILKNSQ() bool {
 	// libopus runs the same delayed-decision NSQ for every configuration; the
 	// former 48 kHz mono single-frame fallback to the homebrew quantizer
 	// (a 2026-06 conformance workaround) predates the exact noise-shape
@@ -5195,14 +5195,9 @@ func f64ToI16(x float64) int16 {
 	return int16(math.Round(x * 32768.0))
 }
 
-// interleaveSILKOut builds normalized float64 output from int16 channel data.
-// For mono output it returns L only; for stereo it interleaves L/R, duplicating
-// L when R is missing or length-mismatched.
-func interleaveSILKOut(l, r []int16, channels int) []float64 {
-	return interleaveSILKOutInto(nil, l, r, channels)
-}
-
-// interleaveSILKOutInto is interleaveSILKOut reusing dst's capacity.
+// interleaveSILKOutInto builds normalized float64 output from int16 channel
+// data, reusing dst's capacity. For mono output it returns L only; for stereo
+// it interleaves L/R, duplicating L when R is missing or length-mismatched.
 func interleaveSILKOutInto(dst []float64, l, r []int16, channels int) []float64 {
 	if channels < 2 {
 		out := growFloat64s(dst, len(l))

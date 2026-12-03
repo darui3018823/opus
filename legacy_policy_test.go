@@ -11,14 +11,6 @@ func newLegacyEncoder(sampleRate, channels int, application Application) (*Encod
 	return enc, enc.SetModePolicy(ModePolicyLegacy)
 }
 
-func newLegacyMultistreamEncoder(sampleRate, channels, streams, coupledStreams int, mapping []byte, application Application) (*MultistreamEncoder, error) {
-	enc, err := NewMultistreamEncoder(sampleRate, channels, streams, coupledStreams, mapping, application)
-	if err != nil {
-		return nil, err
-	}
-	return enc, enc.SetModePolicy(ModePolicyLegacy)
-}
-
 func newLegacySurroundEncoder(sampleRate, channels, mappingFamily int, application Application) (*SurroundEncoder, error) {
 	enc, err := NewSurroundEncoder(sampleRate, channels, mappingFamily, application)
 	if err != nil {

@@ -74,8 +74,10 @@ func (e *Encoder) trackPeakSignalEnergy(pcm []float64, isSilence bool, analysis 
 	if isSilence {
 		return
 	}
+	// MAX32(a, b) is (a > b ? a : b): a NaN frame energy replaces the
+	// peak, which the next frame's energy then replaces in turn.
 	decayed := float32(float32(0.999) * e.peakSignalEnergy)
-	if en := frameEnergy(pcm); en > decayed {
+	if en := frameEnergy(pcm); !(decayed > en) {
 		decayed = en
 	}
 	e.peakSignalEnergy = decayed

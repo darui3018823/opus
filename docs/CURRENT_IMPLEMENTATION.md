@@ -1634,7 +1634,7 @@ Residual differences:
   last coded band at 16 kHz, 2.5 ms and 120 ms VBR frames, 2-byte redundancy
   frames); stereo SILK `switchReady` on some per-frame bitrate changes;
   LBRR gain state after toggling `InbandFECNoModeSwitch` on speech; some
-  expert-duration and variable-frame-size sequences; NaN input at 48 kHz;
+  expert-duration and variable-frame-size sequences;
   multistream 60 ms VBR framing near the packet limit; VoIP speech with
   in-band FEC (20-24 kb/s mono and stereo, some stereo 28-48 kb/s cells)
   diverges in mode, bandwidth or SILK content after a few hundred ms (17 of

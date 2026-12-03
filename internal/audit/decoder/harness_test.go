@@ -202,6 +202,14 @@ func (s singleDec) run(o op, ch int) (result, error) {
 				f, err = d.DecodePLCFloat32(o.frameSize)
 			case o.fec:
 				f, err = d.DecodeFECFloat32(o.data, o.frameSize)
+			case len(o.data) == 0:
+				// Documented difference: the float API has no frame size and
+				// rejects an empty packet, where libopus conceals the buffer.
+				// Conceal explicitly so the decoders stay comparable.
+				if _, ferr := d.DecodeFloat32(o.data); ferr == nil {
+					panic("DecodeFloat32 accepted an empty packet; drop this case")
+				}
+				f, err = d.DecodePLCFloat32(o.frameSize)
 			default:
 				f, err = d.DecodeFloat32(o.data)
 				if err == nil && len(f) > o.frameSize*ch {
@@ -275,6 +283,14 @@ func (s msDec) run(o op, ch int) (result, error) {
 				f, err = d.DecodePLCFloat32(o.frameSize)
 			case o.fec:
 				f, err = d.DecodeFECFloat32(o.data, o.frameSize)
+			case len(o.data) == 0:
+				// Documented difference: the float API has no frame size and
+				// rejects an empty packet, where libopus conceals the buffer.
+				// Conceal explicitly so the decoders stay comparable.
+				if _, ferr := d.DecodeFloat32(o.data); ferr == nil {
+					panic("DecodeFloat32 accepted an empty packet; drop this case")
+				}
+				f, err = d.DecodePLCFloat32(o.frameSize)
 			default:
 				f, err = d.DecodeFloat32(o.data)
 			}
@@ -344,6 +360,14 @@ func (s projDec) run(o op, ch int) (result, error) {
 				f, err = d.DecodePLCFloat32(o.frameSize)
 			case o.fec:
 				f, err = d.DecodeFECFloat32(o.data, o.frameSize)
+			case len(o.data) == 0:
+				// Documented difference: the float API has no frame size and
+				// rejects an empty packet, where libopus conceals the buffer.
+				// Conceal explicitly so the decoders stay comparable.
+				if _, ferr := d.DecodeFloat32(o.data); ferr == nil {
+					panic("DecodeFloat32 accepted an empty packet; drop this case")
+				}
+				f, err = d.DecodePLCFloat32(o.frameSize)
 			default:
 				f, err = d.DecodeFloat32(o.data)
 			}
@@ -428,7 +452,10 @@ func compare(t testing.TB, cfg decCfg, ops []op, g goDecoder, opts cmpOpts) *cmp
 				st.notes = append(st.notes, fmt.Sprintf("op%d lastDur go=%d lib=%d", i, got.lastDur, r.lastDur))
 			}
 		}
-		if opts.checkBW && got.bw != r.bw {
+		// Documented difference: before the first packet libopus reports
+		// bandwidth 0, while Bandwidth() keeps its documented auto value.
+		bwBeforeFirstPacket := r.bw == 0 && got.bw == -1000
+		if opts.checkBW && got.bw != r.bw && !bwBeforeFirstPacket {
 			st.bwMis++
 			if len(st.notes) < 6 {
 				st.notes = append(st.notes, fmt.Sprintf("op%d bw go=%d lib=%d", i, got.bw, r.bw))

@@ -448,11 +448,18 @@ func runAudit(t *testing.T, c aCfg) aRes {
 				note(fmt.Sprintf("lookahead Go %d C %+v", la, e))
 			}
 		case 'c':
-			gerr := g.ctl(s.ctl, s.val)
 			e := next()
 			if e == nil || e.kind != 'K' {
 				t.Fatalf("oracle event desync at ctl %s", s.ctl)
 			}
+			if s.ctl == "app" && e.err != 0 {
+				// Documented difference (docs/CTL_PARITY.md): libopus
+				// rejects an application change after the first packet,
+				// while Go accepts it. Leave the Go encoder unchanged too,
+				// so the rest of the stream stays comparable.
+				continue
+			}
+			gerr := g.ctl(s.ctl, s.val)
 			if (gerr == nil) != (e.err == 0) {
 				res.ctlMismatch++
 				note(fmt.Sprintf("ctl %s=%d: Go err=%v, libopus ret=%d", s.ctl, s.val, gerr, e.err))

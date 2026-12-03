@@ -175,7 +175,7 @@ func (e *Encoder) decideStreamChannels(frameSize, mode int) {
 // decideStreamChannelsLibopus is decideStreamChannels as opus_encode_native
 // runs it: from the bitrate rounded to the CBR packet size and with the
 // voice_est of the tonality analysis.
-func (e *Encoder) decideStreamChannelsLibopus(frameSize, maxDataBytes int, analysis celt.AnalysisInfo) {
+func (e *Encoder) decideStreamChannelsLibopus(frameSize, maxDataBytes int) {
 	bitrate := e.bitrate
 	if e.rateMode == celt.RateModeCBR {
 		bitrate = bitsToBitrate(maxDataBytes*8, e.sampleRate, frameSize)

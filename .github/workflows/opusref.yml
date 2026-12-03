@@ -154,12 +154,9 @@ jobs:
         run: go test -tags opusref -count=1 -timeout 60m -run '^(TestCELTEncoderOracle|TestHybridEncoderOracle|TestSILKEncoder(InputPipeline|Stereo)Oracle.*|TestAutoModeOracle|TestAutoModeOracleSweep|TestAutoModeTransitionOracle|TestDTXOracle|TestMultistreamEncoderOracle|TestDecoderPLCOracle|TestDecoderVectorOracle|TestDecoderShortFrameOracle|TestHybridFECBustOracle)$' .
 
       - name: libopus audit, parity hunt and chaos CTL cells
-        # NaN input cells are skipped: they differ from libopus on main as
-        # well and are tracked separately.
         env:
           OPUS_LIBOPUS_AUDIT: "1"
         run: |
           go test -tags opusref -count=1 -timeout 60m \
-            -run '^(TestAudit|TestHunt|TestChaosEncoderCTLOracle)' \
-            -skip 'TestAuditEdgeInputs/nan/' .
+            -run '^(TestAudit|TestHunt|TestChaosEncoderCTLOracle)' .
           go test -tags opusref -count=1 -timeout 30m ./internal/audit/decoder/

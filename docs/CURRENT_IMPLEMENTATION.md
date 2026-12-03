@@ -26,8 +26,8 @@ The `oggopus` subpackage implements Ogg page and Ogg Opus container APIs.
 Constants are in `constants.go` and package-level error values in `errors.go`.
 Public version constants are generated into `version_gen.go` from the
 repository-level `VERSION` file; `go generate ./...` refreshes them and CI
-rejects generated-file drift. The current released baseline is `v1.8.1`;
-`VERSION` holds the `v1.9.0` release candidate.
+rejects generated-file drift. `VERSION` holds `1.9.0`, the current release
+(tag `v1.9.0`).
 Release preparation follows [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md),
 and compatibility-breaking cleanup is recorded separately in
 [`docs/V2_API_CANDIDATES.md`](V2_API_CANDIDATES.md).
@@ -1634,7 +1634,7 @@ Residual differences:
   last coded band at 16 kHz, 2.5 ms and 120 ms VBR frames, 2-byte redundancy
   frames); stereo SILK `switchReady` on some per-frame bitrate changes;
   LBRR gain state after toggling `InbandFECNoModeSwitch` on speech; some
-  expert-duration and variable-frame-size sequences; NaN input at 48 kHz;
+  expert-duration and variable-frame-size sequences;
   multistream 60 ms VBR framing near the packet limit; VoIP speech with
   in-band FEC (20-24 kb/s mono and stereo, some stereo 28-48 kb/s cells)
   diverges in mode, bandwidth or SILK content after a few hundred ms (17 of

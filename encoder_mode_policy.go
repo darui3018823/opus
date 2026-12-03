@@ -204,7 +204,7 @@ func libopusDetectedBandwidth(analysis celt.AnalysisInfo) int {
 // receives the raw (unconditioned) input for the stereo width. maxDataBytes
 // is the packet size bound (cbr_bytes in CBR, 1276 otherwise); the
 // resulting bandwidth is persisted as st->bandwidth for SILK/hybrid packets.
-func (e *Encoder) decideLibopusMode(raw []float64, frameSize, maxDataBytes int, analysis celt.AnalysisInfo) modeDecision {
+func (e *Encoder) decideLibopusMode(frameSize, maxDataBytes int, analysis celt.AnalysisInfo) modeDecision {
 	frameRate := e.sampleRate / frameSize
 	vbr := e.rateMode != celt.RateModeCBR
 	bitrate := e.bitrate
@@ -470,7 +470,7 @@ func (e *Encoder) decideAutoBandwidthVE(equivRate int, first bool, ve int) int {
 // boundaries of shouldEncodeSILKOnly / shouldEncodeHybrid and the
 // signal-analysis bandwidth narrowing), returned in the modeDecision form.
 // A bandwidth of -1 means "decide later along the Go path".
-func (e *Encoder) goModeDecision(raw []float64, frameSize, nFrames int) modeDecision {
+func (e *Encoder) goModeDecision(raw []float64, nFrames int) modeDecision {
 	if e.shouldEncodeSILKOnly() {
 		return modeDecision{mode: framing.ModeSILKOnly, bandwidth: -1}
 	}

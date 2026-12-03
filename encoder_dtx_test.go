@@ -3,6 +3,8 @@ package opus
 import (
 	"math"
 	"testing"
+
+	"github.com/darui3018823/opus/internal/celt"
 )
 
 // TestEncoderDTXSilencePackets verifies that with DTX enabled, silent input
@@ -148,5 +150,22 @@ func TestEncoderDTXMultiFrame(t *testing.T) {
 	}
 	if peak > 1e-6 {
 		t.Errorf("40ms silent packet decoded to non-silence (peak=%g)", peak)
+	}
+}
+
+// TestPeakSignalEnergyNaNFrame pins libopus MAX32 semantics: a frame whose
+// energy is NaN replaces st->peak_signal_energy, and the next frame's energy
+// replaces the NaN.
+func TestPeakSignalEnergyNaNFrame(t *testing.T) {
+	e := &Encoder{peakSignalEnergy: 4}
+	nanFrame := []float64{0.5, math.NaN(), 0.5, 0.5}
+	e.trackPeakSignalEnergy(nanFrame, false, celt.AnalysisInfo{})
+	if !math.IsNaN(float64(e.peakSignalEnergy)) {
+		t.Fatalf("after a NaN frame peak = %v, want NaN", e.peakSignalEnergy)
+	}
+	quiet := []float64{0.01, 0.01, 0.01, 0.01}
+	e.trackPeakSignalEnergy(quiet, false, celt.AnalysisInfo{})
+	if want := frameEnergy(quiet); e.peakSignalEnergy != want {
+		t.Fatalf("after a NaN frame then a quiet frame peak = %v, want %v", e.peakSignalEnergy, want)
 	}
 }

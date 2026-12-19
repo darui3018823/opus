@@ -650,7 +650,11 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			}
 		}
 		if rdMin2 < rdMax {
-			copyDelayedDecisionSuffix(&delDec[rdMaxInd], &delDec[rdMinInd], i)
+			if useLanes {
+				copyDelayedDecisionSuffixLanes(&delDec[rdMaxInd], &delDec[rdMinInd])
+			} else {
+				copyDelayedDecisionSuffix(&delDec[rdMaxInd], &delDec[rdMinInd], i)
+			}
 			if useLanes {
 				for j := 0; j < shapingLPCOrder; j++ {
 					war.S[j][rdMaxInd] = war.S[j][rdMinInd]
@@ -691,9 +695,10 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			xqQ14, qQ10 := cand.XQ[0][k], cand.Q[0][k]
 			dd.lfARQ14 = cand.LFOut[0][k]
 			dd.diffQ14 = cand.Diff[0][k]
-			dd.sLPCQ14[silkMaxLPCOrder+i] = xqQ14
 			if useLanes {
 				lpc.H[silkMaxLPCOrder+i][k] = xqQ14
+			} else {
+				dd.sLPCQ14[silkMaxLPCOrder+i] = xqQ14
 			}
 			dd.xqQ14[sIdx] = xqQ14
 			dd.qQ10[sIdx] = qQ10
@@ -710,6 +715,9 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 		for k := 0; k < nStatesDelayedDecision; k++ {
 			for j := range delDec[k].sAR2Q14[:shapingLPCOrder] {
 				delDec[k].sAR2Q14[j] = war.S[j][k]
+			}
+			for j := length; j < length+silkMaxLPCOrder; j++ {
+				delDec[k].sLPCQ14[j] = lpc.H[j][k]
 			}
 		}
 	}
@@ -764,6 +772,21 @@ func nsqQuantCandidates(rQ10, offsetQ10, lambdaQ10 int32) (q1Q10, q2Q10, rd1Q10,
 	rrQ10 = silkSUB32(rQ10, q2Q10)
 	rd2Q10 = silkRSHIFT32(silkSMLABB(rd2Q10, rrQ10, rrQ10), 10)
 	return
+}
+
+// copyDelayedDecisionSuffixLanes copies the fields that the lane arrays do
+// not mirror; sLPC_Q14 and sAR2_Q14 live in lpc.H and war.S on that path.
+func copyDelayedDecisionSuffixLanes(dst, src *nsqDelayedDecision) {
+	dst.randState = src.randState
+	dst.qQ10 = src.qQ10
+	dst.xqQ14 = src.xqQ14
+	dst.predQ15 = src.predQ15
+	dst.shapeQ14 = src.shapeQ14
+	dst.lfARQ14 = src.lfARQ14
+	dst.diffQ14 = src.diffQ14
+	dst.seed = src.seed
+	dst.seedInit = src.seedInit
+	dst.rdQ10 = src.rdQ10
 }
 
 func copyDelayedDecisionSuffix(dst, src *nsqDelayedDecision, sample int) {

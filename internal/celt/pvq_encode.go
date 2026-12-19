@@ -92,18 +92,31 @@ func encodePulses(enc *entcode.Encoder, iy []int, n, k int) {
 // (celt/vq.c). It mutates X (takes absolute values / pre-search scratch) and
 // returns yy = sum(iy[j]^2), which normalise_residual needs as 1/sqrt(yy).
 func opPVQSearch(X []float32, iy []int, k, n int) float64 {
+	return opPVQSearchScratch(X, iy, k, n, nil)
+}
+
+// pvqSearchScratch is op_pvq_search's working storage. The search writes
+// every element it reads, so the buffers are reused without clearing.
+type pvqSearchScratch struct {
+	x, y  [maxPVQN]float32
+	signx [maxPVQN]bool
+}
+
+// opPVQSearchScratch is opPVQSearch with caller-owned working storage; a nil
+// s allocates.
+func opPVQSearchScratch(X []float32, iy []int, k, n int, s *pvqSearchScratch) float64 {
 	// Float32 port of libopus op_pvq_search_c (float build): every sum,
 	// product and comparison rounds to float32 exactly as opus_val16 /
 	// opus_val32 do there.
-	// Zeroed stack buffers for every band width CELT codes.
-	var yBuf, xBuf [maxPVQN]float32
-	var signBuf [maxPVQN]int
 	var y, x []float32
-	var signx []int
+	var signx []bool
 	if n <= maxPVQN {
-		y, x, signx = yBuf[:n], xBuf[:n], signBuf[:n]
+		if s == nil {
+			s = new(pvqSearchScratch)
+		}
+		y, x, signx = s.y[:n], s.x[:n], s.signx[:n]
 	} else {
-		y, x, signx = make([]float32, n), make([]float32, n), make([]int, n)
+		y, x, signx = make([]float32, n), make([]float32, n), make([]bool, n)
 	}
 	var sum, xy, yy float32
 	// Equal-length views let the compiler drop the per-element bounds checks.
@@ -112,11 +125,12 @@ func opPVQSearch(X []float32, iy []int, k, n int) float64 {
 
 	// Get rid of the sign.
 	for j := range x {
-		x[j] = float32(X[j])
-		if x[j] < 0 {
-			signx[j] = 1
-			x[j] = -x[j]
+		v := X[j]
+		signx[j] = v < 0
+		if v < 0 {
+			v = -v
 		}
+		x[j] = v
 		iy[j] = 0
 		y[j] = 0
 	}
@@ -188,7 +202,7 @@ func opPVQSearch(X []float32, iy []int, k, n int) float64 {
 
 	// Put the original sign back.
 	for j := range x {
-		if signx[j] != 0 {
+		if signx[j] {
 			iy[j] = -iy[j]
 		}
 		X[j] = x[j]
@@ -201,16 +215,19 @@ func opPVQSearch(X []float32, iy []int, k, n int) float64 {
 // vector, range-codes it, then reconstructs X exactly as the decoder will
 // (normalise_residual + inverse rotation) so that subsequent bands fold off the
 // identical normalised spectrum. Returns the band collapse mask.
-func algQuant(X []float32, n, k, spread, b int, enc *entcode.Encoder, gain float64) uint {
+func algQuant(X []float32, n, k, spread, b int, enc *entcode.Encoder, gain float64, qs *quantAllBandsScratch) uint {
 	expRotation(X, n, 1, b, k, spread)
-	var iyBuf [maxPVQN]int
 	var iy []int
-	if n <= maxPVQN {
-		iy = iyBuf[:n]
-	} else {
+	var ps *pvqSearchScratch
+	switch {
+	case n > maxPVQN:
+		iy = make([]int, n)
+	case qs != nil:
+		iy, ps = qs.iy[:n], &qs.pvq
+	default:
 		iy = make([]int, n)
 	}
-	yy := opPVQSearch(X, iy, k, n)
+	yy := opPVQSearchScratch(X, iy, k, n, ps)
 	encodePulses(enc, iy, n, k)
 	normaliseResidual(iy, X, n, yy, gain)
 	expRotation(X, n, -1, b, k, spread)

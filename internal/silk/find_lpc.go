@@ -108,6 +108,10 @@ func silkFindLPCFLP(
 	return targetNLSFQ15, interpFactor
 }
 
+// lpcAnalysisF32Max covers the longest SILK analysis buffer (the 16 kHz
+// pitch-analysis window) without allocating.
+const lpcAnalysisF32Max = 1024
+
 func silkLPCAnalysisFilterFLP32(r, predCoef, s []float64, length, order int) {
 	for ix := 0; ix < order && ix < length; ix++ {
 		r[ix] = 0
@@ -128,13 +132,25 @@ func silkLPCAnalysisFilterFLP32(r, predCoef, s []float64, length, order int) {
 		rev[order-1-k] = float32(v)
 	}
 	r, s = r[:length], s[:length]
-	for ix := order; ix < len(s); ix++ {
-		w := s[ix-order : ix : ix]
+	// Every tap reads s as silk_float, so round it once: each sample was
+	// converted order times before.
+	var sBuf [lpcAnalysisF32Max]float32
+	var sf []float32
+	if length <= len(sBuf) {
+		sf = sBuf[:length]
+	} else {
+		sf = make([]float32, length)
+	}
+	for i, v := range s {
+		sf[i] = float32(v)
+	}
+	for ix := order; ix < len(sf); ix++ {
+		w := sf[ix-order : ix : ix]
 		rw := rev[:len(w)]
 		pred := float32(0)
 		for j := len(w) - 1; j >= 0; j-- {
-			pred += float32(float32(w[j]) * rw[j])
+			pred += float32(w[j] * rw[j]) // rounded alone: no fused multiply-add
 		}
-		r[ix] = float64(float32(s[ix]) - pred)
+		r[ix] = float64(sf[ix] - pred)
 	}
 }

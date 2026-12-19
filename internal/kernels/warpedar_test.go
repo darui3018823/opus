@@ -92,3 +92,25 @@ func BenchmarkWarpedAR4(b *testing.B) {
 		}
 	})
 }
+
+func TestWarpedAR4CopyLane(t *testing.T) {
+	var w WarpedAR4
+	w.Order = 6
+	for j := range w.S {
+		for k := range w.S[j] {
+			w.S[j][k] = int32(100*j + k)
+		}
+	}
+	w.CopyLane(3, 1)
+	for j := range w.S {
+		for k := range w.S[j] {
+			want := int32(100*j + k)
+			if k == 3 && j < 6 {
+				want = int32(100*j + 1)
+			}
+			if w.S[j][k] != want {
+				t.Fatalf("S[%d][%d] = %d, want %d", j, k, w.S[j][k], want)
+			}
+		}
+	}
+}

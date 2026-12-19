@@ -69,3 +69,14 @@ func (p *LPC4) PredictGeneric(i int, out *[4]int32) {
 		out[k] = int32(uint32(acc) << 4)
 	}
 }
+
+// CopyLane copies state src into state dst over the prediction window
+// H[i : i+16].
+func (p *LPC4) CopyLane(i, dst, src int) {
+	dst &= 3
+	src &= 3
+	for j := range p.H[i : i+16] {
+		r := &p.H[i+j]
+		r[dst] = r[src]
+	}
+}

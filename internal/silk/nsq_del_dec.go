@@ -652,16 +652,10 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 		if rdMin2 < rdMax {
 			if useLanes {
 				copyDelayedDecisionSuffixLanes(&delDec[rdMaxInd], &delDec[rdMinInd])
+				war.CopyLane(rdMaxInd, rdMinInd)
+				lpc.CopyLane(i, rdMaxInd, rdMinInd)
 			} else {
 				copyDelayedDecisionSuffix(&delDec[rdMaxInd], &delDec[rdMinInd], i)
-			}
-			if useLanes {
-				for j := 0; j < shapingLPCOrder; j++ {
-					war.S[j][rdMaxInd] = war.S[j][rdMinInd]
-				}
-				for j := i; j < i+silkMaxLPCOrder; j++ {
-					lpc.H[j][rdMaxInd] = lpc.H[j][rdMinInd]
-				}
 			}
 			cand.CopyRank(rdMaxInd, rdMinInd)
 		}

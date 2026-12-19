@@ -134,15 +134,15 @@ func (e *Encoder) encodeFrameLoop(
 		if e.nSubframes == 4 {
 			enc.EncodeIcdf(nlsf.interpFactor, silkNLSFInterpFactorICDF[:], 8)
 		}
-		res.ltpCoeffsQ14 = make([][5]int16, e.nSubframes)
-		res.ltpScaleQ14 = silkLTPScalesTable[0]
-		res.pitchLags = make([]int, e.nSubframes)
-		for sf := range res.pitchLags {
-			res.pitchLags[sf] = pitchLag
-		}
 		if signalType == SignalTypeVoiced {
 			res.ltpCoeffsQ14, res.ltpScaleQ14, res.pitchLags = e.encodePitchAndLTP(enc, signal, nlsf.lpcQ12, pitchGain, conditional)
 		} else {
+			res.ltpCoeffsQ14 = make([][5]int16, e.nSubframes)
+			res.ltpScaleQ14 = silkLTPScalesTable[0]
+			res.pitchLags = make([]int, e.nSubframes)
+			for sf := range res.pitchLags {
+				res.pitchLags[sf] = pitchLag
+			}
 			// silk_find_pred_coefs_FLP: an unvoiced (or inactive) frame
 			// clears the cumulative LTP prediction gain (sum_log_gain_Q7).
 			e.ltpSumLogGainQ7 = 0

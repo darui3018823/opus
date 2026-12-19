@@ -239,8 +239,13 @@ func silkA2NLSFInit(aQ16, P, Q []int32, dd int) {
 // roots are found. The order d must be even.
 func silkA2NLSF(NLSF []int16, aQ16 []int32, d int) {
 	dd := d >> 1
-	P := make([]int32, dd+1)
-	Q := make([]int32, dd+1)
+	var pBuf, qBuf [silkMaxLPCOrder/2 + 1]int32
+	var P, Q []int32
+	if dd < len(pBuf) {
+		P, Q = pBuf[:dd+1], qBuf[:dd+1]
+	} else {
+		P, Q = make([]int32, dd+1), make([]int32, dd+1)
+	}
 	PQ := [2][]int32{P, Q}
 
 	silkA2NLSFInit(aQ16, P, Q, dd)

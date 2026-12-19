@@ -212,8 +212,19 @@ func silkVQWMatEC(xxQ17 *[ltpOrder * ltpOrder]int32, xXQ17 *[ltpOrder]int32, per
 // indices. It returns those, the updated cumulative log gain, and the LTP
 // prediction gain in dB (Q7 value scaled by 1/128 as a float32).
 func silkQuantLTPGains(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float64, subfrLen, nbSubfr int, sumLogGainQ7 int32) (perIdx int, gainIndices []int, newSumLogGainQ7 int32, predGainDB float64) {
-	xxQ17 := make([][ltpOrder * ltpOrder]int32, nbSubfr)
-	xXQ17 := make([][ltpOrder]int32, nbSubfr)
+	var xxBuf [silkMaxNbSubfr][ltpOrder * ltpOrder]int32
+	var xXBuf [silkMaxNbSubfr][ltpOrder]int32
+	var tempBuf [silkMaxNbSubfr]int
+	var xxQ17 [][ltpOrder * ltpOrder]int32
+	var xXQ17 [][ltpOrder]int32
+	var tempIdx []int
+	if nbSubfr <= silkMaxNbSubfr {
+		xxQ17, xXQ17, tempIdx = xxBuf[:nbSubfr], xXBuf[:nbSubfr], tempBuf[:nbSubfr]
+	} else {
+		xxQ17 = make([][ltpOrder * ltpOrder]int32, nbSubfr)
+		xXQ17 = make([][ltpOrder]int32, nbSubfr)
+		tempIdx = make([]int, nbSubfr)
+	}
 	for j := 0; j < nbSubfr; j++ {
 		for i := range xxQ17[j] {
 			xxQ17[j][i] = silkFloat2Int(XX[j][i] * 131072.0)
@@ -229,7 +240,6 @@ func silkQuantLTPGains(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float64
 	var resNrgQ15 int32
 	gainIndices = make([]int, nbSubfr)
 	for k := 0; k < 3; k++ {
-		tempIdx := make([]int, nbSubfr)
 		resNrgQ15Tmp := int32(0)
 		rateDistQ7 := int32(0)
 		sumLogGainTmpQ7 := sumLogGainQ7

@@ -20,8 +20,8 @@ const (
 // coding, delta symbols otherwise), prevInd is LastGainIndex, and absInd the
 // absolute index after each subframe.
 func silkGainsQuant(gainQ16 []int32, prevInd *int, conditional bool, nbSubfr int) (ind, absInd []int) {
-	ind = make([]int, nbSubfr)
-	absInd = make([]int, nbSubfr)
+	both := make([]int, 2*nbSubfr)
+	ind, absInd = both[:nbSubfr:nbSubfr], both[nbSubfr:]
 	for k := 0; k < nbSubfr; k++ {
 		// Convert to log scale, scale, floor(); the C code stores into an
 		// opus_int8, which the value range never exceeds here.
@@ -124,11 +124,12 @@ func silkProcessGainsFLP32(signalType, quantOffset int, shapeGains []float64, lt
 		gains[k] = g
 	}
 	res := silkProcessGainsResult{quantOffset: quantOffset, lastGainPrev: *prevInd}
-	res.gainsQ16 = make([]int32, nbSubfr)
+	gainsBoth := make([]int32, 2*nbSubfr)
+	res.gainsQ16 = gainsBoth[:nbSubfr:nbSubfr]
 	for k := 0; k < nbSubfr; k++ {
 		res.gainsQ16[k] = int32(f32(gains[k] * 65536)) // (opus_int32)(Gains * 65536.0f) truncates
 	}
-	res.gainsUnqQ16 = append([]int32(nil), res.gainsQ16...)
+	res.gainsUnqQ16 = append(gainsBoth[nbSubfr:nbSubfr], res.gainsQ16...)
 	res.symbols, res.absIndices = silkGainsQuant(res.gainsQ16, prevInd, conditional, nbSubfr)
 	res.gains = make([]float64, nbSubfr)
 	for k := 0; k < nbSubfr; k++ {

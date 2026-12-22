@@ -471,6 +471,7 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 			e.prefilterPre[c] = make([]float32, N+maxPeriod)
 		}
 		e.prefilterY = make([]float32, N)
+		e.prefilterY2 = make([]float32, N)
 	}
 	pre := e.prefilterPre
 	for c := 0; c < CC; c++ {
@@ -596,28 +597,33 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 	y := e.prefilterY[:N]
 	var before, after [2]float32
 	cancelPitch := false
+	// pre[c][maxPeriod:] holds float32(in[c][overlap:]), the samples the
+	// L1 norms are taken over. The sums are serial, so stereo adds both
+	// channels' sums in one loop to overlap the two chains.
+	if CC == 2 {
+		before[0], before[1] = absSum2(pre[0][maxPeriod:maxPeriod+N], pre[1][maxPeriod:maxPeriod+N])
+	} else {
+		before[0] = absSum1(pre[0][maxPeriod : maxPeriod+N])
+	}
 	for c := 0; c < CC; c++ {
-		for i := 0; i < N; i++ {
-			v := float32(in[c][overlap+i])
-			if v < 0 {
-				v = -v
-			}
-			before[c] += v
-		}
 		if offset > 0 {
 			combFilter32(y, pre[c], maxPeriod, e.prefilterPeriod, e.prefilterPeriod, offset,
 				-e.prefilterGain, -e.prefilterGain, e.prefilterTapset, e.prefilterTapset, nil, 0)
 		}
 		combFilter32(y[offset:], pre[c], maxPeriod+offset, e.prefilterPeriod, pitchIndex, N-offset,
 			-e.prefilterGain, -gain1, e.prefilterTapset, res.tapset, window, overlap)
-		for i := 0; i < N; i++ {
-			v := y[i]
-			if v < 0 {
-				v = -v
-			}
-			after[c] += v
-			in[c][overlap+i] = float64(y[i])
+		if CC == 1 {
+			after[0] = absSum1(y)
+		} else if c == 0 {
+			// Keep channel 0's output for the joint sum below.
+			copy(e.prefilterY2[:N], y)
 		}
+		for i, v := range y {
+			in[c][overlap+i] = float64(v)
+		}
+	}
+	if CC == 2 {
+		after[0], after[1] = absSum2(e.prefilterY2[:N], y)
 	}
 	if CC == 2 {
 		var thresh [2]float32
@@ -671,4 +677,25 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 	res.gain = gain1
 	res.pitchIndex = pitchIndex
 	return res
+}
+
+// absSum1 returns the float32 sum of |x[i]| in index order. The absolute
+// value clears the sign bit, which leaves the sum as the branching
+// "if v < 0 { v = -v }" leaves it: a -0 term adds nothing, and a NaN
+// gives NaN either way.
+func absSum1(x []float32) (s float32) {
+	for _, v := range x {
+		s += math.Float32frombits(math.Float32bits(v) &^ (1 << 31))
+	}
+	return s
+}
+
+// absSum2 is absSum1 for two equal-length slices, summed side by side.
+func absSum2(a, b []float32) (sa, sb float32) {
+	b = b[:len(a)]
+	for i, v := range a {
+		sa += math.Float32frombits(math.Float32bits(v) &^ (1 << 31))
+		sb += math.Float32frombits(math.Float32bits(b[i]) &^ (1 << 31))
+	}
+	return sa, sb
 }

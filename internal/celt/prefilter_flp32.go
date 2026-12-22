@@ -202,17 +202,28 @@ func pitchSearch32(xLP []float32, y []float32, length, maxPitch int) int {
 	// Coarse search with 4x decimation.
 	pitchXcorr32(xLP4, yLP4, xcorr, length>>2, maxPitch>>2)
 	findBestPitch32(xcorr, yLP4, length>>2, maxPitch>>2, &bestPitch)
-	// Finer search with 2x decimation.
-	for i := 0; i < maxPitch>>1; i++ {
-		xcorr[i] = 0
-		if abs(i-2*bestPitch[0]) > 2 && abs(i-2*bestPitch[1]) > 2 {
+	// Finer search with 2x decimation, only within two lags of the two
+	// coarse candidates. Each run of consecutive lags goes through the
+	// cross-correlation kernel, which sums every lag in index order with
+	// float32 rounding, as celt_inner_prod does, but several lags at once.
+	clear(xcorr)
+	near := func(i int) bool { return abs(i-2*bestPitch[0]) <= 2 || abs(i-2*bestPitch[1]) <= 2 }
+	for i := 0; i < maxPitch>>1; {
+		if !near(i) {
+			i++
 			continue
 		}
-		sum := innerProd32(xLP, y[i:], length>>1)
-		if sum < -1 {
-			sum = -1
+		lo := i
+		for i < maxPitch>>1 && near(i) {
+			i++
 		}
-		xcorr[i] = sum
+		run := xcorr[lo:i]
+		pitchXcorr32(xLP, y[lo:], run, length>>1, i-lo)
+		for k, sum := range run {
+			if sum < -1 {
+				run[k] = -1
+			}
+		}
 	}
 	findBestPitch32(xcorr, y, length>>1, maxPitch>>1, &bestPitch)
 	// Refine by pseudo-interpolation.

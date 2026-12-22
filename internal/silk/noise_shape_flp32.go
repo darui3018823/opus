@@ -1,6 +1,10 @@
 package silk
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // noise_shape_flp32.go ports silk_noise_shape_analysis_FLP (libopus 1.6.1,
 // silk/float/noise_shape_analysis_FLP.c) with silk_float (float32) operation
@@ -69,6 +73,28 @@ func silkWarpedAutocorrelationFLP32(corr, input []float64, warping float64, leng
 	}
 	for i, v := range c {
 		corr[i] = f32(v)
+	}
+}
+
+// silkWarpedAutocorrelation4FLP32 runs silkWarpedAutocorrelationFLP32 on the
+// first lanes (at most four) independent inputs at once. Each lane performs
+// exactly the scalar function's operations in the same order; running the
+// lanes side by side only lets them share vector instructions and overlap
+// their serial warping chains. Unused lanes run on zeros and are dropped.
+func silkWarpedAutocorrelation4FLP32(corr *[silkMaxNBSubframes][silkMaxShapeLPCOrder + 1]float64,
+	inputs *[silkMaxNBSubframes][silkMaxShapeWinLength]float64, lanes int, warping float64, length, order int) {
+	var x [silkMaxShapeWinLength][4]float64
+	for k := 0; k < lanes; k++ {
+		for n, v := range inputs[k][:length] {
+			x[n][k] = v
+		}
+	}
+	var c [kernels.MaxShapeOrder + 1][4]float64
+	kernels.WarpedAutocorr4(&c, x[:length], order, warping)
+	for k := 0; k < lanes; k++ {
+		for i := 0; i <= order; i++ {
+			corr[k][i] = f32(c[i][k])
+		}
 	}
 }
 
@@ -193,24 +219,31 @@ func silkNoiseShapeAnalysisFLP32(in silkNoiseShapeInputs, x, pitchRes []float64,
 	warping := f32(f32(float64(in.warpingQ16)/65536.0) + f32(c32(0.01)*out.codingQuality))
 
 	// Compute noise shaping AR coefs and gains
-	var xWindowed [silkMaxShapeWinLength]float64
-	var autoCorr [silkMaxShapeLPCOrder + 1]float64
+	// The subframes' windows and autocorrelations do not depend on each
+	// other, so they are computed for all subframes first (the warped
+	// autocorrelations side by side) before the per-subframe LPC steps.
+	var xWindowed [silkMaxNBSubframes][silkMaxShapeWinLength]float64
+	var autoCorrs [silkMaxNBSubframes][silkMaxShapeLPCOrder + 1]float64
 	var rc [silkMaxShapeLPCOrder + 1]float64
 	flatPart := in.fsKHz * 3
 	slopePart := (in.shapeWinLength - flatPart) / 2
 	xPtr := 0 // x already starts la_shape before the frame
 	for k := 0; k < in.nbSubfr; k++ {
+		xw := xWindowed[k][:in.shapeWinLength]
 		seg := x[xPtr : xPtr+in.shapeWinLength]
-		silkApplySineWindowFLP32(xWindowed[:slopePart], seg, 1, slopePart)
-		copy(xWindowed[slopePart:slopePart+flatPart], seg[slopePart:slopePart+flatPart])
-		silkApplySineWindowFLP32(xWindowed[slopePart+flatPart:in.shapeWinLength], seg[slopePart+flatPart:], 2, slopePart)
+		silkApplySineWindowFLP32(xw[:slopePart], seg, 1, slopePart)
+		copy(xw[slopePart:slopePart+flatPart], seg[slopePart:slopePart+flatPart])
+		silkApplySineWindowFLP32(xw[slopePart+flatPart:], seg[slopePart+flatPart:], 2, slopePart)
 		xPtr += in.subfrLength
-
-		if in.warpingQ16 > 0 {
-			silkWarpedAutocorrelationFLP32(autoCorr[:], xWindowed[:in.shapeWinLength], warping, in.shapeWinLength, in.shapingLPCOrder)
-		} else {
-			silkAutocorrelationFLP32(autoCorr[:], xWindowed[:in.shapeWinLength], in.shapeWinLength, in.shapingLPCOrder+1)
+		if in.warpingQ16 <= 0 {
+			silkAutocorrelationFLP32(autoCorrs[k][:], xw, in.shapeWinLength, in.shapingLPCOrder+1)
 		}
+	}
+	if in.warpingQ16 > 0 {
+		silkWarpedAutocorrelation4FLP32(&autoCorrs, &xWindowed, in.nbSubfr, warping, in.shapeWinLength, in.shapingLPCOrder)
+	}
+	for k := 0; k < in.nbSubfr; k++ {
+		autoCorr := &autoCorrs[k]
 		autoCorr[0] = f32(autoCorr[0] + f32(f32(autoCorr[0]*c32(shapeWhiteNoiseFraction))+1.0))
 
 		nrg := silkSchurFLP32(rc[:], autoCorr[:], in.shapingLPCOrder)

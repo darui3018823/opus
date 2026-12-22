@@ -2316,7 +2316,6 @@ func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, si
 			col = 6
 		}
 		icdfVal := silkSignICDF[signRow][col]
-		icdf2 := [2]uint8{icdfVal, 0}
 
 		blockStart := i * shellCodecFrameLength
 		end := blockStart + shellCodecFrameLength
@@ -2324,11 +2323,10 @@ func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, si
 			end = frameLen
 		}
 		for k := blockStart; k < end; k++ {
-			if pulses[k] != 0 {
-				sym := dec.DecodeIcdf(icdf2[:], 8)
-				if sym == 0 {
-					pulses[k] = -pulses[k]
-				}
+			if p := pulses[k]; p != 0 {
+				// Symbol 0 makes the pulse negative.
+				m := int16(dec.DecodeIcdf2(icdfVal, 8)) - 1
+				pulses[k] = (p ^ m) - m
 			}
 		}
 	}

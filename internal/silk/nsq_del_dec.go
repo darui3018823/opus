@@ -624,13 +624,17 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			lastIdx -= silkDecisionDelay
 		}
 
+		// The comparisons below pick among near-random rate-distortion
+		// values, so they use lane masks rather than branches that the CPU
+		// would mispredict about half the time. The first lane wins ties,
+		// as with the scalar loops.
 		winner := 0
 		rdMin := cand.RDc[0][0]
 		for k := 1; k < nStatesDelayedDecision; k++ {
-			if cand.RDc[0][k] < rdMin {
-				rdMin = cand.RDc[0][k]
-				winner = k
-			}
+			v := cand.RDc[0][k]
+			m := -nsqLess(v, rdMin)
+			rdMin ^= (rdMin ^ v) & m
+			winner ^= (winner ^ k) & int(m)
 		}
 		winnerRand := delDec[winner].randState[lastIdx]
 		for k := 0; k < nStatesDelayedDecision; k++ {
@@ -642,12 +646,14 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 		rdMax, rdMin2 := cand.RDc[0][0], cand.RDc[1][0]
 		rdMaxInd, rdMinInd := 0, 0
 		for k := 1; k < nStatesDelayedDecision; k++ {
-			if cand.RDc[0][k] > rdMax {
-				rdMax, rdMaxInd = cand.RDc[0][k], k
-			}
-			if cand.RDc[1][k] < rdMin2 {
-				rdMin2, rdMinInd = cand.RDc[1][k], k
-			}
+			v := cand.RDc[0][k]
+			m := -nsqLess(rdMax, v)
+			rdMax ^= (rdMax ^ v) & m
+			rdMaxInd ^= (rdMaxInd ^ k) & int(m)
+			v = cand.RDc[1][k]
+			m = -nsqLess(v, rdMin2)
+			rdMin2 ^= (rdMin2 ^ v) & m
+			rdMinInd ^= (rdMinInd ^ k) & int(m)
 		}
 		if rdMin2 < rdMax {
 			if useLanes {
@@ -963,4 +969,13 @@ func zeroedInt16(buf *[]int16, n int) []int16 {
 		clear(*buf)
 	}
 	return *buf
+}
+
+// nsqLess returns 1 if a < b and 0 otherwise, without a branch.
+func nsqLess(a, b int32) int32 {
+	var r int32
+	if a < b {
+		r = 1
+	}
+	return r
 }

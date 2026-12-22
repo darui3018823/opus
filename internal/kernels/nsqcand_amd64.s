@@ -92,13 +92,23 @@ GLOBL nsqK1024<>(SB), RODATA|NOPTR, $16
 	PXOR  X14, t \
 	SELECT(ovf, t, s)
 
+// LOAD4D loads four int32 at m into x with one dword load per lane. The
+// lanes are written by scalar stores (or 8-byte pair stores) just before
+// Step, and a single 16-byte load of them would miss store forwarding and
+// wait for the stores to reach the cache.
+#define LOAD4D(m, x) \
+	MOVL   m, x \
+	PINSRD $1, 4+m, x \
+	PINSRD $2, 8+m, x \
+	PINSRD $3, 12+m, x
+
 // func nsqCand4SSE41(c *NSQCand4)
 TEXT ·nsqCand4SSE41(SB), NOSPLIT, $0-8
 	MOVQ  c+0(FP), SI
 	MOVOU nsqMaxInt<>(SB), X14
 
 	// Seed = silk_RAND(Seed); X13 = lanes whose new seed is negative.
-	MOVOU  NSQCand4_Seed(SI), X0
+	LOAD4D(NSQCand4_Seed(SI), X0)
 	MOVOU  nsqRandMul<>(SB), X3
 	PMULLD X3, X0
 	MOVOU  nsqRandAdd<>(SB), X3
@@ -108,11 +118,11 @@ TEXT ·nsqCand4SSE41(SB), NOSPLIT, $0-8
 	PSRAL  $31, X13
 
 	// X2 = n_LF_Q14 = (SMULWB(Shape, LF lo) + SMULWT(LF_AR, LF hi)) << 2
-	MOVOU      NSQCand4_Shape(SI), X1
+	LOAD4D(NSQCand4_Shape(SI), X1)
 	MOVQ       NSQCand4_LFLo(SI), X12
 	PUNPCKLQDQ X12, X12
 	SMULW4(X1, X12, X2, X3)
-	MOVOU      NSQCand4_LFAR(SI), X1
+	LOAD4D(NSQCand4_LFAR(SI), X1)
 	MOVQ       NSQCand4_LFHi(SI), X12
 	PUNPCKLQDQ X12, X12
 	SMULW4(X1, X12, X3, X4)
@@ -120,7 +130,7 @@ TEXT ·nsqCand4SSE41(SB), NOSPLIT, $0-8
 	PSLLL      $2, X2
 
 	// X3 = tmp1 = ADD_SAT32(n_AR, n_LF); X1 = n_AR, X11 = LPC_pred.
-	MOVOU NSQCand4_NAR(SI), X1
+	LOAD4D(NSQCand4_NAR(SI), X1)
 	MOVO  X1, X3
 	PADDL X2, X3
 	MOVO  X1, X4
@@ -132,7 +142,7 @@ TEXT ·nsqCand4SSE41(SB), NOSPLIT, $0-8
 
 	// X4 = tmp2 = n_LTP + LPC_pred
 	BCAST32(NSQCand4_NLTP(SI), X4)
-	MOVOU NSQCand4_LPCPred(SI), X11
+	LOAD4D(NSQCand4_LPCPred(SI), X11)
 	PADDL X11, X4
 
 	// X5 = SUB_SAT32(tmp2, tmp1)
@@ -269,7 +279,7 @@ haveq:
 	MOVO    X12, X4
 	SELECT(X8, X4, X5) // X5 = rank-0 rd
 	PXOR    X5, X9     // X9 = rank-1 rd
-	MOVOU   NSQCand4_RD(SI), X4
+	LOAD4D(NSQCand4_RD(SI), X4)
 	PADDL   X4, X5
 	PADDL   X4, X9
 	MOVOU   X0, NSQCand4_Q+0(SI)

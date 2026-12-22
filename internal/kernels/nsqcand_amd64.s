@@ -50,6 +50,12 @@ DATA nsqK1024<>+8(SB)/4, $1024
 DATA nsqK1024<>+12(SB)/4, $1024
 GLOBL nsqK1024<>(SB), RODATA|NOPTR, $16
 
+DATA nsqLo16<>+0(SB)/4, $0xffff
+DATA nsqLo16<>+4(SB)/4, $0xffff
+DATA nsqLo16<>+8(SB)/4, $0xffff
+DATA nsqLo16<>+12(SB)/4, $0xffff
+GLOBL nsqLo16<>(SB), RODATA|NOPTR, $16
+
 // BCAST32 broadcasts the int32 at m to the four lanes of x.
 #define BCAST32(m, x) \
 	MOVL   m, AX \
@@ -69,11 +75,6 @@ GLOBL nsqK1024<>(SB), RODATA|NOPTR, $16
 	PMULDQ  cq, t \
 	PSLLQ   $16, t \
 	PBLENDW $0xCC, t, out
-
-// SEXT16 sign-extends the low 16 bits of each lane (as silk_SMULBB reads).
-#define SEXT16(x) \
-	PSLLL $16, x \
-	PSRAL $16, x
 
 // SELECT: x = (a & m) | (x &^ m); clobbers a.
 #define SELECT(m, a, x) \
@@ -236,33 +237,38 @@ haveq:
 	PADDL X3, X0
 	PSUBL X12, X0
 
-	// X1 is n_AR (kept), X2 n_LF (kept). X10 = Lambda16.
+	// X1 is n_AR (kept), X2 n_LF (kept). X10 = Lambda16 with the high
+	// halves cleared. SMULBB(a, b) = int16(a) * int16(b) is then PMADDWD
+	// (PMADDWL) of a with such a b: the high product is a_hi * 0. It is
+	// half the latency of sign-extending both and PMULLD.
 	BCAST32(NSQCand4_Lambda16(SI), X10)
+	MOVOU nsqLo16<>(SB), X15
+	PAND  X15, X10
 
 	// X12 = rd1 = (SMULBB(q < 0 ? -q1 : q1, lambda) + SMULBB(r-q1, r-q1)) >> 10
-	MOVO   X7, X12
-	PXOR   X9, X12
-	PSUBL  X9, X12
-	SEXT16(X12)
-	PMULLD X10, X12
-	MOVO   X6, X3
-	PSUBL  X7, X3
-	SEXT16(X3)
-	PMULLD X3, X3
-	PADDL  X3, X12
+	MOVO    X7, X12
+	PXOR    X9, X12
+	PSUBL   X9, X12
+	PMADDWL X10, X12
+	MOVO    X6, X3
+	PSUBL   X7, X3
+	MOVOU   nsqLo16<>(SB), X15
+	PAND    X3, X15
+	PMADDWL X15, X3
+	PADDL   X3, X12
 	PSRAL  $10, X12
 
 	// X5 = rd2 = (SMULBB(q < -1 ? -q2 : q2, lambda) + SMULBB(r-q2, r-q2)) >> 10
-	MOVO   X0, X5
-	PXOR   X4, X5
-	PSUBL  X4, X5
-	SEXT16(X5)
-	PMULLD X10, X5
-	MOVO   X6, X3
-	PSUBL  X0, X3
-	SEXT16(X3)
-	PMULLD X3, X3
-	PADDL  X3, X5
+	MOVO    X0, X5
+	PXOR    X4, X5
+	PSUBL   X4, X5
+	PMADDWL X10, X5
+	MOVO    X6, X3
+	PSUBL   X0, X3
+	MOVOU   nsqLo16<>(SB), X15
+	PAND    X3, X15
+	PMADDWL X15, X3
+	PADDL   X3, X5
 	PSRAL  $10, X5
 
 	// Rank: X8 = rd1 < rd2. Rank 0 takes (q1, rd1) there, else (q2, rd2);

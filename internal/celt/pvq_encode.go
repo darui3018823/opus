@@ -124,13 +124,16 @@ func opPVQSearchScratch(X []float32, iy []int, k, n int, s *pvqSearchScratch) fl
 	X, iy = X[:len(x)], iy[:len(x)]
 
 	// Get rid of the sign.
+	// Branch-free: the signs of a band are close to random. Only values
+	// below zero flip (not -0 or NaN), as with "if v < 0 { v = -v }".
 	for j := range x {
 		v := X[j]
-		signx[j] = v < 0
+		var neg uint32
 		if v < 0 {
-			v = -v
+			neg = 1
 		}
-		x[j] = v
+		signx[j] = neg != 0
+		x[j] = math.Float32frombits(math.Float32bits(v) ^ neg<<31)
 		iy[j] = 0
 		y[j] = 0
 	}
@@ -202,9 +205,11 @@ func opPVQSearchScratch(X []float32, iy []int, k, n int, s *pvqSearchScratch) fl
 
 	// Put the original sign back.
 	for j := range x {
+		var m int
 		if signx[j] {
-			iy[j] = -iy[j]
+			m = -1
 		}
+		iy[j] = (iy[j] ^ m) - m
 		X[j] = x[j]
 	}
 	return float64(yy)

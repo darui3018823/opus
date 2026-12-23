@@ -469,6 +469,125 @@ func imin(a, b int) int {
 	return b
 }
 
+// tfMaxLevels bounds the Haar levels tfBandMetric32 keeps: the unsplit
+// band, the extra transient level and lm <= 3 splits.
+const tfMaxLevels = 5
+
+// tfBandMetric32 is one band of tfAnalysis's metric loop. It computes the
+// same float32 Haar levels and L1 sums, but keeps every level in its own
+// buffer and accumulates all the levels' sums in one pass: each sum still
+// adds its terms in index order, so the values are identical, while the
+// separate chains of float additions overlap instead of running one after
+// another. The comparisons then run in tfAnalysis's order.
+func tfBandMetric32(lv *[tfMaxLevels][maxPVQN]float32, x []float64, N, lm int, isTransient, narrow bool, bias float32) int {
+	// Level slots: 0 is the band as is; with isTransient && !narrow slot 1
+	// is the extra freq-resolution level; the k loop's levels follow.
+	src := lv[0][:N]
+	for j, v := range x[:N] {
+		src[j] = float32(v)
+	}
+	var bArg [tfMaxLevels]int // l1_metric's LM argument per slot
+	var level [tfMaxLevels]int
+	n := 1
+	if isTransient {
+		bArg[0] = lm
+	}
+	if isTransient && !narrow {
+		haar1To(lv[n][:N], src, N>>uint(lm), 1<<uint(lm))
+		bArg[n], level[n] = lm+1, -1
+		n++
+	}
+	kEnd := lm
+	if !isTransient && !narrow {
+		kEnd = lm + 1
+	}
+	prev := src
+	for k := 0; k < kEnd; k++ {
+		dst := lv[n][:N]
+		haar1To(dst, prev, N>>uint(k), 1<<uint(k))
+		if isTransient {
+			bArg[n] = lm - k - 1
+		} else {
+			bArg[n] = k + 1
+		}
+		level[n] = k + 1
+		prev = dst
+		n++
+	}
+	var sums [tfMaxLevels]float32
+	l1Sums(lv, n, N, &sums)
+	bestL1 := float32(0)
+	bestLevel := 0
+	for s := 0; s < n; s++ {
+		l1 := sums[s]
+		L1 := l1 + float32(float32(float32(bArg[s])*bias)*l1)
+		if s == 0 || L1 < bestL1 {
+			bestL1 = L1
+			bestLevel = level[s]
+		}
+	}
+	var m int
+	if isTransient {
+		m = 2 * bestLevel
+	} else {
+		m = -2 * bestLevel
+	}
+	if narrow && (m == 0 || m == -2*lm) {
+		m--
+	}
+	return m
+}
+
+// haar1To is haar1 (float32) from src into dst.
+func haar1To(dst, src []float32, n0, stride int) {
+	n0 >>= 1
+	const s = float32(0.70710678)
+	for i := 0; i < stride; i++ {
+		for j := 0; j < n0; j++ {
+			a, b := stride*2*j+i, stride*(2*j+1)+i
+			t1 := float32(s * src[a])
+			t2 := float32(s * src[b])
+			dst[a] = t1 + t2
+			dst[b] = t1 - t2
+		}
+	}
+}
+
+// l1Sums sets sums[s] to the float32 sum of |lv[s][j]| for j < N, added in
+// index order, for the first n slots.
+func l1Sums(lv *[tfMaxLevels][maxPVQN]float32, n, N int, sums *[tfMaxLevels]float32) {
+	abs := func(v float32) float32 { return math.Float32frombits(math.Float32bits(v) &^ (1 << 31)) }
+	a0, a1, a2, a3, a4 := lv[0][:N], lv[1][:N], lv[2][:N], lv[3][:N], lv[4][:N]
+	var s0, s1, s2, s3, s4 float32
+	switch n {
+	case 5:
+		for j := range a0 {
+			s0 += abs(a0[j])
+			s1 += abs(a1[j])
+			s2 += abs(a2[j])
+			s3 += abs(a3[j])
+			s4 += abs(a4[j])
+		}
+	case 4:
+		for j := range a0 {
+			s0 += abs(a0[j])
+			s1 += abs(a1[j])
+			s2 += abs(a2[j])
+			s3 += abs(a3[j])
+		}
+	default:
+		for j := range a0 {
+			s0 += abs(a0[j])
+			s1 += abs(a1[j])
+			s2 += abs(a2[j])
+		}
+		if n > 3 {
+			panic("celt: l1Sums slot count")
+		}
+	}
+	*sums = [tfMaxLevels]float32{s0, s1, s2, s3, s4}
+}
+
 // tfAnalysis is the float port of libopus celt_encoder.c tf_analysis. For each
 // band it measures an L1 sparsity metric of the coefficients at several Haar
 // split depths (l1_metric after repeated haar1), picking the depth that best
@@ -508,10 +627,16 @@ func tfAnalysis(end int, isTransient bool, tfRes []int, lambda int, X []float64,
 	}
 	tmp, tmp1 = tmp[:maxN], tmp1[:maxN]
 
+	fast := maxN <= maxPVQN && lm+2 <= tfMaxLevels
+	var levels [tfMaxLevels][maxPVQN]float32
 	for i := 0; i < end; i++ {
 		bw := int(EBands48000[i+1]) - int(EBands48000[i])
 		N := bw << uint(lm)
 		narrow := bw == 1
+		if fast {
+			metric[i] = tfBandMetric32(&levels, X[tfChan*n0+(int(EBands48000[i])<<uint(lm)):][:N], N, lm, isTransient, narrow, bias)
+			continue
+		}
 		copy(tmp[:N], X[tfChan*n0+(int(EBands48000[i])<<uint(lm)):])
 
 		lmArg := 0

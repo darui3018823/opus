@@ -29,9 +29,14 @@ func warpedAR4Arch(w *WarpedAR4, diff, lfAR, out *[4]int32) bool {
 		panic("kernels: bad shaping order")
 	}
 	if w.Lanes == 2 {
-		warpedAR2SSE41(w, diff, lfAR, out)
+		// Two lanes are latency bound: the scalar IMULL chain is shorter
+		// than the PMULDQ one.
+		warpedAR2GPR(w, diff, lfAR, out)
 	} else {
 		warpedAR4SSE41(w, diff, lfAR, out)
 	}
 	return true
 }
+
+//go:noescape
+func warpedAR2GPR(w *WarpedAR4, diff, lfAR, out *[4]int32)

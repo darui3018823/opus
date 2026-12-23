@@ -1830,8 +1830,9 @@ func silkQuantizeGainIndex(targetQ16 float64) int {
 }
 
 func (e *Encoder) encodeGains(enc *entcode.Encoder, signalType int, targetIndices []int, conditional bool) []int {
-	absIndices := make([]int, e.nSubframes)
-	e.lastGainSymbols = make([]int, e.nSubframes)
+	both := make([]int, 2*e.nSubframes)
+	absIndices := both[:e.nSubframes:e.nSubframes]
+	e.lastGainSymbols = both[e.nSubframes:]
 	if sym := e.exactGainSymbols; len(sym) == e.nSubframes {
 		// silk_encode_indices with the symbols silk_gains_quant produced.
 		copy(e.lastGainSymbols, sym)

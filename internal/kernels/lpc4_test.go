@@ -60,3 +60,24 @@ func BenchmarkLPC4(b *testing.B) {
 		}
 	})
 }
+
+func TestLPC4CopyLane(t *testing.T) {
+	var p LPC4
+	for j := range p.H {
+		for k := range p.H[j] {
+			p.H[j][k] = int32(100*j + k)
+		}
+	}
+	p.CopyLane(10, 0, 2)
+	for j := range p.H {
+		for k := range p.H[j] {
+			want := int32(100*j + k)
+			if k == 0 && j >= 10 && j < 26 {
+				want = int32(100*j + 2)
+			}
+			if p.H[j][k] != want {
+				t.Fatalf("H[%d][%d] = %d, want %d", j, k, p.H[j][k], want)
+			}
+		}
+	}
+}

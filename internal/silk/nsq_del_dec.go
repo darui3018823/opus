@@ -624,13 +624,17 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			lastIdx -= silkDecisionDelay
 		}
 
+		// The comparisons below pick among near-random rate-distortion
+		// values, so they use lane masks rather than branches that the CPU
+		// would mispredict about half the time. The first lane wins ties,
+		// as with the scalar loops.
 		winner := 0
 		rdMin := cand.RDc[0][0]
 		for k := 1; k < nStatesDelayedDecision; k++ {
-			if cand.RDc[0][k] < rdMin {
-				rdMin = cand.RDc[0][k]
-				winner = k
-			}
+			v := cand.RDc[0][k]
+			m := -nsqLess(v, rdMin)
+			rdMin ^= (rdMin ^ v) & m
+			winner ^= (winner ^ k) & int(m)
 		}
 		winnerRand := delDec[winner].randState[lastIdx]
 		for k := 0; k < nStatesDelayedDecision; k++ {
@@ -642,22 +646,22 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 		rdMax, rdMin2 := cand.RDc[0][0], cand.RDc[1][0]
 		rdMaxInd, rdMinInd := 0, 0
 		for k := 1; k < nStatesDelayedDecision; k++ {
-			if cand.RDc[0][k] > rdMax {
-				rdMax, rdMaxInd = cand.RDc[0][k], k
-			}
-			if cand.RDc[1][k] < rdMin2 {
-				rdMin2, rdMinInd = cand.RDc[1][k], k
-			}
+			v := cand.RDc[0][k]
+			m := -nsqLess(rdMax, v)
+			rdMax ^= (rdMax ^ v) & m
+			rdMaxInd ^= (rdMaxInd ^ k) & int(m)
+			v = cand.RDc[1][k]
+			m = -nsqLess(v, rdMin2)
+			rdMin2 ^= (rdMin2 ^ v) & m
+			rdMinInd ^= (rdMinInd ^ k) & int(m)
 		}
 		if rdMin2 < rdMax {
-			copyDelayedDecisionSuffix(&delDec[rdMaxInd], &delDec[rdMinInd], i)
 			if useLanes {
-				for j := 0; j < shapingLPCOrder; j++ {
-					war.S[j][rdMaxInd] = war.S[j][rdMinInd]
-				}
-				for j := i; j < i+silkMaxLPCOrder; j++ {
-					lpc.H[j][rdMaxInd] = lpc.H[j][rdMinInd]
-				}
+				copyDelayedDecisionSuffixLanes(&delDec[rdMaxInd], &delDec[rdMinInd])
+				war.CopyLane(rdMaxInd, rdMinInd)
+				lpc.CopyLane(i, rdMaxInd, rdMinInd)
+			} else {
+				copyDelayedDecisionSuffix(&delDec[rdMaxInd], &delDec[rdMinInd], i)
 			}
 			cand.CopyRank(rdMaxInd, rdMinInd)
 		}
@@ -691,9 +695,10 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			xqQ14, qQ10 := cand.XQ[0][k], cand.Q[0][k]
 			dd.lfARQ14 = cand.LFOut[0][k]
 			dd.diffQ14 = cand.Diff[0][k]
-			dd.sLPCQ14[silkMaxLPCOrder+i] = xqQ14
 			if useLanes {
 				lpc.H[silkMaxLPCOrder+i][k] = xqQ14
+			} else {
+				dd.sLPCQ14[silkMaxLPCOrder+i] = xqQ14
 			}
 			dd.xqQ14[sIdx] = xqQ14
 			dd.qQ10[sIdx] = qQ10
@@ -710,6 +715,9 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 		for k := 0; k < nStatesDelayedDecision; k++ {
 			for j := range delDec[k].sAR2Q14[:shapingLPCOrder] {
 				delDec[k].sAR2Q14[j] = war.S[j][k]
+			}
+			for j := length; j < length+silkMaxLPCOrder; j++ {
+				delDec[k].sLPCQ14[j] = lpc.H[j][k]
 			}
 		}
 	}
@@ -764,6 +772,21 @@ func nsqQuantCandidates(rQ10, offsetQ10, lambdaQ10 int32) (q1Q10, q2Q10, rd1Q10,
 	rrQ10 = silkSUB32(rQ10, q2Q10)
 	rd2Q10 = silkRSHIFT32(silkSMLABB(rd2Q10, rrQ10, rrQ10), 10)
 	return
+}
+
+// copyDelayedDecisionSuffixLanes copies the fields that the lane arrays do
+// not mirror; sLPC_Q14 and sAR2_Q14 live in lpc.H and war.S on that path.
+func copyDelayedDecisionSuffixLanes(dst, src *nsqDelayedDecision) {
+	dst.randState = src.randState
+	dst.qQ10 = src.qQ10
+	dst.xqQ14 = src.xqQ14
+	dst.predQ15 = src.predQ15
+	dst.shapeQ14 = src.shapeQ14
+	dst.lfARQ14 = src.lfARQ14
+	dst.diffQ14 = src.diffQ14
+	dst.seed = src.seed
+	dst.seedInit = src.seedInit
+	dst.rdQ10 = src.rdQ10
 }
 
 func copyDelayedDecisionSuffix(dst, src *nsqDelayedDecision, sample int) {
@@ -946,4 +969,13 @@ func zeroedInt16(buf *[]int16, n int) []int16 {
 		clear(*buf)
 	}
 	return *buf
+}
+
+// nsqLess returns 1 if a < b and 0 otherwise, without a branch.
+func nsqLess(a, b int32) int32 {
+	var r int32
+	if a < b {
+		r = 1
+	}
+	return r
 }

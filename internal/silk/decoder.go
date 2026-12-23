@@ -2316,7 +2316,6 @@ func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, si
 			col = 6
 		}
 		icdfVal := silkSignICDF[signRow][col]
-		icdf2 := [2]uint8{icdfVal, 0}
 
 		blockStart := i * shellCodecFrameLength
 		end := blockStart + shellCodecFrameLength
@@ -2324,11 +2323,10 @@ func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, si
 			end = frameLen
 		}
 		for k := blockStart; k < end; k++ {
-			if pulses[k] != 0 {
-				sym := dec.DecodeIcdf(icdf2[:], 8)
-				if sym == 0 {
-					pulses[k] = -pulses[k]
-				}
+			if p := pulses[k]; p != 0 {
+				// Symbol 0 makes the pulse negative.
+				m := int16(dec.DecodeIcdf2(icdfVal, 8)) - 1
+				pulses[k] = (p ^ m) - m
 			}
 		}
 	}
@@ -2503,19 +2501,17 @@ func (d *Decoder) synthesize(
 	// if rand_seed < 0: exc = -exc
 	// rand_seed += pulses[i]   (silk_ADD32_ovflw)
 	excQ14 := zeroedInt32(&d.synthExc, d.frameSize)
-	for i := 0; i < d.frameSize; i++ {
+	// The sign tests are done with masks: the seed's sign is random, so a
+	// branch on it would be mispredicted about half the time.
+	for i, p := range pulses[:len(excQ14)] {
 		seed = 196314165*seed + 907633515 // silk_RAND: LCG first
-		excQ14[i] = int32(pulses[i]) << 14
-		if excQ14[i] > 0 {
-			excQ14[i] -= 80 << 4 // QUANT_LEVEL_ADJUST_Q10=80, <<4 to Q14
-		} else if excQ14[i] < 0 {
-			excQ14[i] += 80 << 4
-		}
-		excQ14[i] += offsetQ10 << 4
-		if seed < 0 {
-			excQ14[i] = -excQ14[i]
-		}
-		seed += int32(pulses[i]) // silk_ADD32_ovflw (wrapping)
+		e := int32(p) << 14
+		sgn := e>>31 | int32(uint32(-e)>>31) // -1, 0 or 1
+		e -= sgn * (80 << 4)                 // QUANT_LEVEL_ADJUST_Q10=80, <<4 to Q14
+		e += offsetQ10 << 4
+		m := seed >> 31
+		excQ14[i] = (e ^ m) - m
+		seed += int32(p) // silk_ADD32_ovflw (wrapping)
 	}
 	if d.trace != nil && len(d.trace.Frames) > 0 {
 		tf := &d.trace.Frames[len(d.trace.Frames)-1]

@@ -15,3 +15,7 @@ func Features() string {
 	}
 	return "generic"
 }
+
+func warpedAutocorr4Arch(c, s *[MaxShapeOrder + 1][4]float64, x [][4]float64, order int, warping float64) bool {
+	return false
+}

@@ -41,14 +41,23 @@ type Encoder struct {
 // NewEncoder creates a new range encoder. capacity is the intended packet size
 // in bytes; it sets where end-of-packet raw bits are placed (the absolute end).
 func NewEncoder(capacity int) *Encoder {
-	return &Encoder{
+	// The encoder and the first bytes of its raw tail share one allocation,
+	// so a frame's raw bits do not grow endBytes from empty.
+	type encoderBlock struct {
+		enc  Encoder
+		tail [32]byte
+	}
+	blk := new(encoderBlock)
+	blk.enc = Encoder{
 		buf:      make([]byte, 0, capacity),
+		endBytes: blk.tail[:0],
 		val:      0,
 		rng:      CodeTop, // 0x80000000
 		rem:      -1,
 		ext:      0,
 		capacity: capacity,
 	}
+	return &blk.enc
 }
 
 // Bytes returns the encoded packet. Call Flush first.

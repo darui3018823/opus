@@ -109,43 +109,26 @@ func transientAnalysis32(in [][]float64, length, C int, allowWeakTransients bool
 	if allowWeakTransients {
 		forwardDecay = 0.03125
 	}
-	tmp := scratch[:length]
 	len2 := length / 2
 	maskMetric := 0
+	// Each channel's high-pass filter, forward pass and backward pass are
+	// serial recursions. They run fused and, for stereo, with both
+	// channels in one loop, so that the CPU overlaps the independent
+	// chains; every chain keeps libopus' operation order.
+	var means, maxEs [2]float32
+	var tmps [2][]float32
 	for c := 0; c < C; c++ {
-		var mem0, mem1 float32
-		// High-pass filter: (1 - 2*z^-1 + z^-2) / (1 - z^-1 + .5*z^-2)
-		for i := 0; i < length; i++ {
-			x := float32(in[c][i])
-			y := mem0 + x
-			mem00 := mem0
-			mem0 = float32(mem0-x) + float32(float32(0.5)*mem1)
-			mem1 = x - mem00
-			tmp[i] = y
-		}
-		// First few samples are bad because we don't propagate the memory.
-		for i := 0; i < 12; i++ {
-			tmp[i] = 0
-		}
-		var mean float32
-		mem0 = 0
-		// Forward pass to compute the post-echo threshold.
-		for i := 0; i < len2; i++ {
-			x2 := float32(tmp[2*i]*tmp[2*i]) + float32(tmp[2*i+1]*tmp[2*i+1])
-			mean += x2
-			mem0 = x2 + float32(float32(1-forwardDecay)*mem0)
-			tmp[i] = forwardDecay * mem0
-		}
-		mem0 = 0
-		var maxE float32
-		// Backward pass to compute the pre-echo threshold.
-		for i := len2 - 1; i >= 0; i-- {
-			mem0 = tmp[i] + float32(float32(0.875)*mem0)
-			tmp[i] = float32(0.125) * mem0
-			if v := float32(0.125) * mem0; v > maxE {
-				maxE = v
-			}
-		}
+		tmps[c] = scratch[c*len2 : (c+1)*len2]
+	}
+	if C == 2 {
+		means[0], means[1] = transientForward2(in[0][:2*len2], in[1][:2*len2], tmps[0], tmps[1], forwardDecay)
+		maxEs[0], maxEs[1] = transientBackward2(tmps[0], tmps[1])
+	} else {
+		means[0] = transientForward1(in[0][:2*len2], tmps[0], forwardDecay)
+		maxEs[0] = transientBackward1(tmps[0])
+	}
+	for c := 0; c < C; c++ {
+		tmp, mean, maxE := tmps[c], means[c], maxEs[c]
 		// Frame energy: geometric mean of the energy and half the max
 		// (mean * maxE * .5 * len2 promotes to double after the first product).
 		mean = float32(math.Sqrt(float64(float32(mean*maxE)) * 0.5 * float64(len2)))
@@ -592,21 +575,18 @@ func spreadingDecision32(X []float64, N0, end, C, M int, average *int, lastDecis
 				continue
 			}
 			x := X[c*N0+M*int(EBands48000[i]):]
-			var tcount [3]int
-			// Compute rough CDF of |x[j]|.
-			for j := 0; j < N; j++ {
-				xj := float32(x[j])
-				x2N := float32(xj*xj) * float32(N)
-				if x2N < 0.25 {
-					tcount[0]++
-				}
-				if x2N < 0.0625 {
-					tcount[1]++
-				}
-				if x2N < 0.015625 {
-					tcount[2]++
-				}
+			// Compute rough CDF of |x[j]|. The counts are branch-free: on
+			// audio the comparisons are close to random.
+			var t0, t1, t2 int
+			fN := float32(N)
+			for _, v := range x[:N] {
+				xj := float32(v)
+				x2N := float32(xj*xj) * fN
+				t0 += b2i(x2N < 0.25)
+				t1 += b2i(x2N < 0.0625)
+				t2 += b2i(x2N < 0.015625)
 			}
+			tcount := [3]int{t0, t1, t2}
 			// Only include four last bands (8 kHz and up).
 			if i > NumBands48000-4 {
 				hfSum += 32 * (tcount[1] + tcount[0]) / N
@@ -774,4 +754,104 @@ func innerProd64as32(x, y []float64, n int) float32 {
 		xy += float32(float32(x[i]) * float32(y[i]))
 	}
 	return xy
+}
+
+// transientHP is one step of transient_analysis' high-pass filter
+// (1 - 2*z^-1 + z^-2) / (1 - z^-1 + .5*z^-2).
+func transientHP(x float32, m0, m1 *float32) float32 {
+	y := *m0 + x
+	m00 := *m0
+	*m0 = float32(*m0-x) + float32(float32(0.5)**m1)
+	*m1 = x - m00
+	return y
+}
+
+// transientForward1 runs transient_analysis' high-pass filter and forward
+// pass for one channel and returns the energy sum. The filter output is
+// not stored, as only the forward pass reads it; its first 12 samples are
+// zeroed because the memory is not propagated.
+func transientForward1(in []float64, tmp []float32, forwardDecay float32) (mean float32) {
+	var h0, h1, mem0 float32
+	in = in[:2*len(tmp)]
+	for i := range tmp {
+		y0 := transientHP(float32(in[2*i]), &h0, &h1)
+		y1 := transientHP(float32(in[2*i+1]), &h0, &h1)
+		if i < 6 {
+			y0, y1 = 0, 0
+		}
+		x2 := float32(y0*y0) + float32(y1*y1)
+		mean += x2
+		mem0 = x2 + float32(float32(1-forwardDecay)*mem0)
+		tmp[i] = forwardDecay * mem0
+	}
+	return mean
+}
+
+// transientForward2 is transientForward1 for two channels at once.
+func transientForward2(inA, inB []float64, tmpA, tmpB []float32, forwardDecay float32) (meanA, meanB float32) {
+	var ha0, ha1, hb0, hb1, memA, memB float32
+	n := len(tmpA)
+	tmpB = tmpB[:n]
+	inA, inB = inA[:2*n], inB[:2*n]
+	for i := range tmpA {
+		a0 := transientHP(float32(inA[2*i]), &ha0, &ha1)
+		b0 := transientHP(float32(inB[2*i]), &hb0, &hb1)
+		a1 := transientHP(float32(inA[2*i+1]), &ha0, &ha1)
+		b1 := transientHP(float32(inB[2*i+1]), &hb0, &hb1)
+		if i < 6 {
+			a0, a1, b0, b1 = 0, 0, 0, 0
+		}
+		xa := float32(a0*a0) + float32(a1*a1)
+		xb := float32(b0*b0) + float32(b1*b1)
+		meanA += xa
+		meanB += xb
+		memA = xa + float32(float32(1-forwardDecay)*memA)
+		memB = xb + float32(float32(1-forwardDecay)*memB)
+		tmpA[i] = forwardDecay * memA
+		tmpB[i] = forwardDecay * memB
+	}
+	return meanA, meanB
+}
+
+// transientBackward1 runs the backward pass that computes the pre-echo
+// threshold, in place, and returns its maximum.
+func transientBackward1(tmp []float32) (maxE float32) {
+	var mem0 float32
+	for i := len(tmp) - 1; i >= 0; i-- {
+		mem0 = tmp[i] + float32(float32(0.875)*mem0)
+		v := float32(0.125) * mem0
+		tmp[i] = v
+		if v > maxE {
+			maxE = v
+		}
+	}
+	return maxE
+}
+
+// transientBackward2 is transientBackward1 for two channels at once.
+func transientBackward2(tmpA, tmpB []float32) (maxA, maxB float32) {
+	var memA, memB float32
+	tmpB = tmpB[:len(tmpA)]
+	for i := len(tmpA) - 1; i >= 0; i-- {
+		memA = tmpA[i] + float32(float32(0.875)*memA)
+		memB = tmpB[i] + float32(float32(0.875)*memB)
+		va, vb := float32(0.125)*memA, float32(0.125)*memB
+		tmpA[i], tmpB[i] = va, vb
+		if va > maxA {
+			maxA = va
+		}
+		if vb > maxB {
+			maxB = vb
+		}
+	}
+	return maxA, maxB
+}
+
+// b2i returns 1 for true and 0 for false; the compiler emits SETcc.
+func b2i(b bool) int {
+	var i int
+	if b {
+		i = 1
+	}
+	return i
 }

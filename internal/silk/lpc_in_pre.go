@@ -146,8 +146,9 @@ func invGainsFromIndices(gainIndices []int) []float64 {
 
 func ltpQ14ToFloat(ltpCoeffsQ14 [][5]int16) [][]float64 {
 	out := make([][]float64, len(ltpCoeffsQ14))
+	backing := make([]float64, len(ltpCoeffsQ14)*ltpOrder)
 	for sf, coeffs := range ltpCoeffsQ14 {
-		out[sf] = make([]float64, ltpOrder)
+		out[sf] = backing[sf*ltpOrder : (sf+1)*ltpOrder : (sf+1)*ltpOrder]
 		for k := 0; k < ltpOrder; k++ {
 			out[sf][k] = float64(coeffs[k]) / 16384.0
 		}

@@ -340,7 +340,9 @@ func nlsfDelDecOutTables(quantStepSizeQ16 int32) (out0Table, out1Table [2 * nlsf
 // (len(xQ10)) with precomputed reconstruction tables.
 func silkNLSFDelDecQuantInto(raw []int, xQ10, wQ5 []int16, predCoefQ8 []uint8, ecIx []int, ecRatesQ5 []uint8, out0Table, out1Table *[2 * nlsfQuantMaxAmplitudeExt]int32, invQuantStepSizeQ6, muQ20 int32) int64 {
 	order := len(xQ10)
-	var ind [nlsfQuantDelDecStates][silkMaxLPCOrder]int
+	// Indices stay within ±(NLSF_QUANT_MAX_AMPLITUDE_EXT + 2), so int8 keeps
+	// the survivor copies to 16 bytes.
+	var ind [nlsfQuantDelDecStates][silkMaxLPCOrder]int8
 	var prevOutQ10 [2 * nlsfQuantDelDecStates]int16
 	var rdQ25 [2 * nlsfQuantDelDecStates]int32
 	nStates := 1
@@ -351,7 +353,7 @@ func silkNLSFDelDecQuantInto(raw []int, xQ10, wQ5 []int16, predCoefQ8 []uint8, e
 			resQ10 := inQ10 - predQ10
 			indTmp := int((int64(invQuantStepSizeQ6) * int64(resQ10)) >> 16)
 			indTmp = clampInt(indTmp, -nlsfQuantMaxAmplitudeExt, nlsfQuantMaxAmplitudeExt-1)
-			ind[j][i] = indTmp
+			ind[j][i] = int8(indTmp)
 
 			out0Q10 := int16(out0Table[indTmp+nlsfQuantMaxAmplitudeExt] + predQ10)
 			out1Q10 := int16(out1Table[indTmp+nlsfQuantMaxAmplitudeExt] + predQ10)
@@ -382,33 +384,32 @@ func silkNLSFDelDecQuantInto(raw []int, xQ10, wQ5 []int16, predCoefQ8 []uint8, e
 		var indSort [nlsfQuantDelDecStates]int
 		var rdMinQ25 [nlsfQuantDelDecStates]int32
 		var rdMaxQ25 [nlsfQuantDelDecStates]int32
+		// The comparisons in this sort are close to random, so the swaps
+		// and the min/max searches use masks instead of branches.
 		for j := 0; j < nlsfQuantDelDecStates; j++ {
-			if rdQ25[j] > rdQ25[j+nlsfQuantDelDecStates] {
-				rdMaxQ25[j] = rdQ25[j]
-				rdMinQ25[j] = rdQ25[j+nlsfQuantDelDecStates]
-				rdQ25[j] = rdMinQ25[j]
-				rdQ25[j+nlsfQuantDelDecStates] = rdMaxQ25[j]
-				prevOutQ10[j], prevOutQ10[j+nlsfQuantDelDecStates] = prevOutQ10[j+nlsfQuantDelDecStates], prevOutQ10[j]
-				indSort[j] = j + nlsfQuantDelDecStates
-			} else {
-				rdMinQ25[j] = rdQ25[j]
-				rdMaxQ25[j] = rdQ25[j+nlsfQuantDelDecStates]
-				indSort[j] = j
-			}
+			a, b := rdQ25[j], rdQ25[j+nlsfQuantDelDecStates]
+			m := -nlsfGreater(a, b) // all ones: swap the pair
+			d := (a ^ b) & m
+			rdQ25[j], rdQ25[j+nlsfQuantDelDecStates] = a^d, b^d
+			rdMinQ25[j], rdMaxQ25[j] = a^d, b^d
+			p, q := prevOutQ10[j], prevOutQ10[j+nlsfQuantDelDecStates]
+			dp := (p ^ q) & int16(m)
+			prevOutQ10[j], prevOutQ10[j+nlsfQuantDelDecStates] = p^dp, q^dp
+			indSort[j] = j + nlsfQuantDelDecStates&int(m)
 		}
 		for {
 			minMaxQ25 := int32(math.MaxInt32)
 			maxMinQ25 := int32(0)
 			indMinMax, indMaxMin := 0, 0
 			for j := 0; j < nlsfQuantDelDecStates; j++ {
-				if minMaxQ25 > rdMaxQ25[j] {
-					minMaxQ25 = rdMaxQ25[j]
-					indMinMax = j
-				}
-				if maxMinQ25 < rdMinQ25[j] {
-					maxMinQ25 = rdMinQ25[j]
-					indMaxMin = j
-				}
+				v := rdMaxQ25[j]
+				m := -nlsfGreater(minMaxQ25, v)
+				minMaxQ25 ^= (minMaxQ25 ^ v) & m
+				indMinMax ^= (indMinMax ^ j) & int(m)
+				v = rdMinQ25[j]
+				m = -nlsfGreater(v, maxMinQ25)
+				maxMinQ25 ^= (maxMinQ25 ^ v) & m
+				indMaxMin ^= (indMaxMin ^ j) & int(m)
 			}
 			if minMaxQ25 >= maxMinQ25 {
 				break
@@ -421,7 +422,7 @@ func silkNLSFDelDecQuantInto(raw []int, xQ10, wQ5 []int16, predCoefQ8 []uint8, e
 			ind[indMaxMin] = ind[indMinMax]
 		}
 		for j := 0; j < nlsfQuantDelDecStates; j++ {
-			ind[j][i] += indSort[j] >> nlsfQuantDelDecStatesLog2
+			ind[j][i] += int8(indSort[j] >> nlsfQuantDelDecStatesLog2)
 		}
 	}
 
@@ -433,7 +434,9 @@ func silkNLSFDelDecQuantInto(raw []int, xQ10, wQ5 []int16, predCoefQ8 []uint8, e
 			best = j
 		}
 	}
-	copy(raw, ind[best&(nlsfQuantDelDecStates-1)][:order])
+	for i, v := range ind[best&(nlsfQuantDelDecStates-1)][:order] {
+		raw[i] = int(v)
+	}
 	raw[0] += best >> nlsfQuantDelDecStatesLog2
 	return int64(minQ25)
 }
@@ -539,4 +542,13 @@ func (e *Encoder) silkProcessNLSFs(
 	}
 
 	return cb1Idx, rawIdx, nlsfQ15, predCoefQ12
+}
+
+// nlsfGreater returns 1 if a > b and 0 otherwise, without a branch.
+func nlsfGreater(a, b int32) int32 {
+	var r int32
+	if a > b {
+		r = 1
+	}
+	return r
 }

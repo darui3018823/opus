@@ -202,17 +202,28 @@ func pitchSearch32(xLP []float32, y []float32, length, maxPitch int) int {
 	// Coarse search with 4x decimation.
 	pitchXcorr32(xLP4, yLP4, xcorr, length>>2, maxPitch>>2)
 	findBestPitch32(xcorr, yLP4, length>>2, maxPitch>>2, &bestPitch)
-	// Finer search with 2x decimation.
-	for i := 0; i < maxPitch>>1; i++ {
-		xcorr[i] = 0
-		if abs(i-2*bestPitch[0]) > 2 && abs(i-2*bestPitch[1]) > 2 {
+	// Finer search with 2x decimation, only within two lags of the two
+	// coarse candidates. Each run of consecutive lags goes through the
+	// cross-correlation kernel, which sums every lag in index order with
+	// float32 rounding, as celt_inner_prod does, but several lags at once.
+	clear(xcorr)
+	near := func(i int) bool { return abs(i-2*bestPitch[0]) <= 2 || abs(i-2*bestPitch[1]) <= 2 }
+	for i := 0; i < maxPitch>>1; {
+		if !near(i) {
+			i++
 			continue
 		}
-		sum := innerProd32(xLP, y[i:], length>>1)
-		if sum < -1 {
-			sum = -1
+		lo := i
+		for i < maxPitch>>1 && near(i) {
+			i++
 		}
-		xcorr[i] = sum
+		run := xcorr[lo:i]
+		pitchXcorr32(xLP, y[lo:], run, length>>1, i-lo)
+		for k, sum := range run {
+			if sum < -1 {
+				run[k] = -1
+			}
+		}
 	}
 	findBestPitch32(xcorr, y, length>>1, maxPitch>>1, &bestPitch)
 	// Refine by pseudo-interpolation.
@@ -237,6 +248,19 @@ func dualInnerProd32(x, y01, y02 []float32, n int) (xy1, xy2 float32) {
 		xy2 += float32(x[i] * y02[i])
 	}
 	return xy1, xy2
+}
+
+// quadInnerProd32 is four celt_inner_prod sums of x against a, b, c and d,
+// side by side; each keeps its own index order.
+func quadInnerProd32(x, a, b, c, d []float32, n int) (sa, sb, sc, sd float32) {
+	x, a, b, c, d = x[:n], a[:n], b[:n], c[:n], d[:n]
+	for i, xi := range x {
+		sa += float32(xi * a[i])
+		sb += float32(xi * b[i])
+		sc += float32(xi * c[i])
+		sd += float32(xi * d[i])
+	}
+	return sa, sb, sc, sd
 }
 
 // computePitchGain32 is compute_pitch_gain (float build).
@@ -285,24 +309,42 @@ func removeDoubling32(x []float32, maxPeriod, minPeriod, N, T0 int, prevPeriod i
 	bestYY := yy
 	g0 := computePitchGain32(xy, xx, yy)
 	g := g0
-	// Look for any pitch at T/k.
-	for k := 2; k <= 15; k++ {
-		T1 := (2*T0 + k) / (2 * k)
+	// The candidate lags T/k depend only on T0, so their correlations are
+	// computed up front, four serial sums at a time; each sum keeps the
+	// index order of celt_inner_prod.
+	var t1s, t1bs [16]int
+	var xy1s, xy2s [16]float32
+	kEnd := 2
+	for ; kEnd <= 15; kEnd++ {
+		T1 := (2*T0 + kEnd) / (2 * kEnd)
 		if T1 < minPeriod {
 			break
 		}
 		// Look for another strong correlation at T1b.
 		var T1b int
-		if k == 2 {
+		if kEnd == 2 {
 			if T1+T0 > maxPeriod {
 				T1b = T0
 			} else {
 				T1b = T0 + T1
 			}
 		} else {
-			T1b = (2*secondCheck[k]*T0 + k) / (2 * k)
+			T1b = (2*secondCheck[kEnd]*T0 + kEnd) / (2 * kEnd)
 		}
-		xy1, xy2 := dualInnerProd32(xs, x[maxPeriod-T1:], x[maxPeriod-T1b:], N)
+		t1s[kEnd], t1bs[kEnd] = T1, T1b
+	}
+	for k := 2; k < kEnd; k += 2 {
+		if k+1 < kEnd {
+			xy1s[k], xy2s[k], xy1s[k+1], xy2s[k+1] = quadInnerProd32(xs,
+				x[maxPeriod-t1s[k]:], x[maxPeriod-t1bs[k]:], x[maxPeriod-t1s[k+1]:], x[maxPeriod-t1bs[k+1]:], N)
+		} else {
+			xy1s[k], xy2s[k] = dualInnerProd32(xs, x[maxPeriod-t1s[k]:], x[maxPeriod-t1bs[k]:], N)
+		}
+	}
+	// Look for any pitch at T/k.
+	for k := 2; k < kEnd; k++ {
+		T1, T1b := t1s[k], t1bs[k]
+		xy1, xy2 := xy1s[k], xy2s[k]
 		xy = float32(0.5) * (xy1 + xy2)
 		yy = float32(0.5) * (yyLookup[T1] + yyLookup[T1b])
 		g1 := computePitchGain32(xy, xx, yy)
@@ -345,10 +387,11 @@ func removeDoubling32(x []float32, maxPeriod, minPeriod, N, T0 int, prevPeriod i
 	} else {
 		pg = bestXY / (bestYY + 1)
 	}
-	var xcorr [3]float32
-	for k := 0; k < 3; k++ {
-		xcorr[k] = innerProd32(xs, x[maxPeriod-(T+k-1):], N)
-	}
+	// xcorr[k] is the correlation at lag T+k-1. The kernel's lag i starts
+	// at x[maxPeriod-T-1+i], so it yields them in reverse.
+	var rev [3]float32
+	pitchXcorr32(xs, x[maxPeriod-T-1:], rev[:], N, 3)
+	xcorr := [3]float32{rev[2], rev[1], rev[0]}
 	offset := 0
 	if (xcorr[2] - xcorr[0]) > float32(0.7)*(xcorr[1]-xcorr[0]) {
 		offset = 1
@@ -471,6 +514,7 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 			e.prefilterPre[c] = make([]float32, N+maxPeriod)
 		}
 		e.prefilterY = make([]float32, N)
+		e.prefilterY2 = make([]float32, N)
 	}
 	pre := e.prefilterPre
 	for c := 0; c < CC; c++ {
@@ -596,28 +640,33 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 	y := e.prefilterY[:N]
 	var before, after [2]float32
 	cancelPitch := false
+	// pre[c][maxPeriod:] holds float32(in[c][overlap:]), the samples the
+	// L1 norms are taken over. The sums are serial, so stereo adds both
+	// channels' sums in one loop to overlap the two chains.
+	if CC == 2 {
+		before[0], before[1] = absSum2(pre[0][maxPeriod:maxPeriod+N], pre[1][maxPeriod:maxPeriod+N])
+	} else {
+		before[0] = absSum1(pre[0][maxPeriod : maxPeriod+N])
+	}
 	for c := 0; c < CC; c++ {
-		for i := 0; i < N; i++ {
-			v := float32(in[c][overlap+i])
-			if v < 0 {
-				v = -v
-			}
-			before[c] += v
-		}
 		if offset > 0 {
 			combFilter32(y, pre[c], maxPeriod, e.prefilterPeriod, e.prefilterPeriod, offset,
 				-e.prefilterGain, -e.prefilterGain, e.prefilterTapset, e.prefilterTapset, nil, 0)
 		}
 		combFilter32(y[offset:], pre[c], maxPeriod+offset, e.prefilterPeriod, pitchIndex, N-offset,
 			-e.prefilterGain, -gain1, e.prefilterTapset, res.tapset, window, overlap)
-		for i := 0; i < N; i++ {
-			v := y[i]
-			if v < 0 {
-				v = -v
-			}
-			after[c] += v
-			in[c][overlap+i] = float64(y[i])
+		if CC == 1 {
+			after[0] = absSum1(y)
+		} else if c == 0 {
+			// Keep channel 0's output for the joint sum below.
+			copy(e.prefilterY2[:N], y)
 		}
+		for i, v := range y {
+			in[c][overlap+i] = float64(v)
+		}
+	}
+	if CC == 2 {
+		after[0], after[1] = absSum2(e.prefilterY2[:N], y)
 	}
 	if CC == 2 {
 		var thresh [2]float32
@@ -671,4 +720,25 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 	res.gain = gain1
 	res.pitchIndex = pitchIndex
 	return res
+}
+
+// absSum1 returns the float32 sum of |x[i]| in index order. The absolute
+// value clears the sign bit, which leaves the sum as the branching
+// "if v < 0 { v = -v }" leaves it: a -0 term adds nothing, and a NaN
+// gives NaN either way.
+func absSum1(x []float32) (s float32) {
+	for _, v := range x {
+		s += math.Float32frombits(math.Float32bits(v) &^ (1 << 31))
+	}
+	return s
+}
+
+// absSum2 is absSum1 for two equal-length slices, summed side by side.
+func absSum2(a, b []float32) (sa, sb float32) {
+	b = b[:len(a)]
+	for i, v := range a {
+		sa += math.Float32frombits(math.Float32bits(v) &^ (1 << 31))
+		sb += math.Float32frombits(math.Float32bits(b[i]) &^ (1 << 31))
+	}
+	return sa, sb
 }

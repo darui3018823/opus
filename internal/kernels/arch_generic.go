@@ -52,3 +52,7 @@ func f64to32Arch(dst []float32, src []float64) int { return 0 }
 func f32to64Arch(dst []float64, src []float32) int { return 0 }
 
 func lpcAnalysisArch(out []int16, in []int32, b []int16, length, order int) int { return 0 }
+
+func warpedAutocorr4Arch(c, s *[MaxShapeOrder + 1][4]float64, x [][4]float64, order int, warping float64) bool {
+	return false
+}

@@ -50,6 +50,12 @@ DATA nsqK1024<>+8(SB)/4, $1024
 DATA nsqK1024<>+12(SB)/4, $1024
 GLOBL nsqK1024<>(SB), RODATA|NOPTR, $16
 
+DATA nsqLo16<>+0(SB)/4, $0xffff
+DATA nsqLo16<>+4(SB)/4, $0xffff
+DATA nsqLo16<>+8(SB)/4, $0xffff
+DATA nsqLo16<>+12(SB)/4, $0xffff
+GLOBL nsqLo16<>(SB), RODATA|NOPTR, $16
+
 // BCAST32 broadcasts the int32 at m to the four lanes of x.
 #define BCAST32(m, x) \
 	MOVL   m, AX \
@@ -70,11 +76,6 @@ GLOBL nsqK1024<>(SB), RODATA|NOPTR, $16
 	PSLLQ   $16, t \
 	PBLENDW $0xCC, t, out
 
-// SEXT16 sign-extends the low 16 bits of each lane (as silk_SMULBB reads).
-#define SEXT16(x) \
-	PSLLL $16, x \
-	PSRAL $16, x
-
 // SELECT: x = (a & m) | (x &^ m); clobbers a.
 #define SELECT(m, a, x) \
 	PAND  m, a \
@@ -92,13 +93,23 @@ GLOBL nsqK1024<>(SB), RODATA|NOPTR, $16
 	PXOR  X14, t \
 	SELECT(ovf, t, s)
 
+// LOAD4D loads four int32 at m into x with one dword load per lane. The
+// lanes are written by scalar stores (or 8-byte pair stores) just before
+// Step, and a single 16-byte load of them would miss store forwarding and
+// wait for the stores to reach the cache.
+#define LOAD4D(m, x) \
+	MOVL   m, x \
+	PINSRD $1, 4+m, x \
+	PINSRD $2, 8+m, x \
+	PINSRD $3, 12+m, x
+
 // func nsqCand4SSE41(c *NSQCand4)
 TEXT ·nsqCand4SSE41(SB), NOSPLIT, $0-8
 	MOVQ  c+0(FP), SI
 	MOVOU nsqMaxInt<>(SB), X14
 
 	// Seed = silk_RAND(Seed); X13 = lanes whose new seed is negative.
-	MOVOU  NSQCand4_Seed(SI), X0
+	LOAD4D(NSQCand4_Seed(SI), X0)
 	MOVOU  nsqRandMul<>(SB), X3
 	PMULLD X3, X0
 	MOVOU  nsqRandAdd<>(SB), X3
@@ -108,11 +119,11 @@ TEXT ·nsqCand4SSE41(SB), NOSPLIT, $0-8
 	PSRAL  $31, X13
 
 	// X2 = n_LF_Q14 = (SMULWB(Shape, LF lo) + SMULWT(LF_AR, LF hi)) << 2
-	MOVOU      NSQCand4_Shape(SI), X1
+	LOAD4D(NSQCand4_Shape(SI), X1)
 	MOVQ       NSQCand4_LFLo(SI), X12
 	PUNPCKLQDQ X12, X12
 	SMULW4(X1, X12, X2, X3)
-	MOVOU      NSQCand4_LFAR(SI), X1
+	LOAD4D(NSQCand4_LFAR(SI), X1)
 	MOVQ       NSQCand4_LFHi(SI), X12
 	PUNPCKLQDQ X12, X12
 	SMULW4(X1, X12, X3, X4)
@@ -120,7 +131,7 @@ TEXT ·nsqCand4SSE41(SB), NOSPLIT, $0-8
 	PSLLL      $2, X2
 
 	// X3 = tmp1 = ADD_SAT32(n_AR, n_LF); X1 = n_AR, X11 = LPC_pred.
-	MOVOU NSQCand4_NAR(SI), X1
+	LOAD4D(NSQCand4_NAR(SI), X1)
 	MOVO  X1, X3
 	PADDL X2, X3
 	MOVO  X1, X4
@@ -132,7 +143,7 @@ TEXT ·nsqCand4SSE41(SB), NOSPLIT, $0-8
 
 	// X4 = tmp2 = n_LTP + LPC_pred
 	BCAST32(NSQCand4_NLTP(SI), X4)
-	MOVOU NSQCand4_LPCPred(SI), X11
+	LOAD4D(NSQCand4_LPCPred(SI), X11)
 	PADDL X11, X4
 
 	// X5 = SUB_SAT32(tmp2, tmp1)
@@ -226,33 +237,38 @@ haveq:
 	PADDL X3, X0
 	PSUBL X12, X0
 
-	// X1 is n_AR (kept), X2 n_LF (kept). X10 = Lambda16.
+	// X1 is n_AR (kept), X2 n_LF (kept). X10 = Lambda16 with the high
+	// halves cleared. SMULBB(a, b) = int16(a) * int16(b) is then PMADDWD
+	// (PMADDWL) of a with such a b: the high product is a_hi * 0. It is
+	// half the latency of sign-extending both and PMULLD.
 	BCAST32(NSQCand4_Lambda16(SI), X10)
+	MOVOU nsqLo16<>(SB), X15
+	PAND  X15, X10
 
 	// X12 = rd1 = (SMULBB(q < 0 ? -q1 : q1, lambda) + SMULBB(r-q1, r-q1)) >> 10
-	MOVO   X7, X12
-	PXOR   X9, X12
-	PSUBL  X9, X12
-	SEXT16(X12)
-	PMULLD X10, X12
-	MOVO   X6, X3
-	PSUBL  X7, X3
-	SEXT16(X3)
-	PMULLD X3, X3
-	PADDL  X3, X12
+	MOVO    X7, X12
+	PXOR    X9, X12
+	PSUBL   X9, X12
+	PMADDWL X10, X12
+	MOVO    X6, X3
+	PSUBL   X7, X3
+	MOVOU   nsqLo16<>(SB), X15
+	PAND    X3, X15
+	PMADDWL X15, X3
+	PADDL   X3, X12
 	PSRAL  $10, X12
 
 	// X5 = rd2 = (SMULBB(q < -1 ? -q2 : q2, lambda) + SMULBB(r-q2, r-q2)) >> 10
-	MOVO   X0, X5
-	PXOR   X4, X5
-	PSUBL  X4, X5
-	SEXT16(X5)
-	PMULLD X10, X5
-	MOVO   X6, X3
-	PSUBL  X0, X3
-	SEXT16(X3)
-	PMULLD X3, X3
-	PADDL  X3, X5
+	MOVO    X0, X5
+	PXOR    X4, X5
+	PSUBL   X4, X5
+	PMADDWL X10, X5
+	MOVO    X6, X3
+	PSUBL   X0, X3
+	MOVOU   nsqLo16<>(SB), X15
+	PAND    X3, X15
+	PMADDWL X15, X3
+	PADDL   X3, X5
 	PSRAL  $10, X5
 
 	// Rank: X8 = rd1 < rd2. Rank 0 takes (q1, rd1) there, else (q2, rd2);
@@ -269,7 +285,7 @@ haveq:
 	MOVO    X12, X4
 	SELECT(X8, X4, X5) // X5 = rank-0 rd
 	PXOR    X5, X9     // X9 = rank-1 rd
-	MOVOU   NSQCand4_RD(SI), X4
+	LOAD4D(NSQCand4_RD(SI), X4)
 	PADDL   X4, X5
 	PADDL   X4, X9
 	MOVOU   X0, NSQCand4_Q+0(SI)

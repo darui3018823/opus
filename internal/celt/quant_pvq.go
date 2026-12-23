@@ -790,7 +790,7 @@ func quantPartition(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, l
 	if q != 0 {
 		K := getPulses(q)
 		if ctx.encode {
-			cm = algQuant(X, n, K, spread, B, ctx.enc, gain)
+			cm = algQuant(X, n, K, spread, B, ctx.enc, gain, ctx.qs)
 		} else {
 			cm = algUnquantBuf(X, n, K, spread, B, ctx.dec, gain, &ctx.qs.iy)
 		}
@@ -1123,8 +1123,10 @@ func quantAllBandsEncodeTrace(enc *entcode.Encoder, bandE []float64, start, end 
 type quantAllBandsScratch struct {
 	norm    []float32
 	scratch []float32
-	// iy is algUnquant's pulse vector.
+	// iy is algUnquant's and algQuant's pulse vector.
 	iy [maxPVQN]int
+	// pvq is op_pvq_search's working storage.
+	pvq pvqSearchScratch
 	// The theta RDO's range coder snapshots and band copies.
 	encSave, encSave2                    entcode.Encoder
 	xSave, ySave, xSave2, ySave2, nSave2 []float32

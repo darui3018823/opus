@@ -362,6 +362,15 @@ func celtPVQU(n, k int) uint64 {
 	return celtPVQUSlow(n, k)
 }
 
+// pvqUOrdered is celtPVQU for callers that know small <= large; the table
+// lookup inlines into the PVQ index decoder.
+func pvqUOrdered(small, large int) uint64 {
+	if uint(small) < pvqUTableSmall && uint(large) < pvqUTableLarge {
+		return uint64(pvqUTable[small][large])
+	}
+	return celtPVQU(small, large)
+}
+
 // celtPVQUSlow is celtPVQU for negative arguments and for pairs outside
 // pvqUTable, memoised in uCache. It expects n <= k.
 func celtPVQUSlow(n, k int) uint64 {
@@ -445,14 +454,14 @@ func cwrsiLibopusInto(y []int, n, k int, index uint32) []int {
 	for n > 2 {
 		var p uint64
 		if k >= n {
-			p = celtPVQU(n, k+1)
+			p = pvqUOrdered(n, k+1)
 			s := 0
 			if i >= p {
 				s = -1
 				i -= p
 			}
 			k0 := k
-			q := celtPVQU(n, n)
+			q := pvqUOrdered(n, n)
 			if q > i {
 				k = n
 				if uint(n) < pvqUTableLarge && uint(n) <= pvqUTableSmall {
@@ -467,7 +476,7 @@ func cwrsiLibopusInto(y []int, n, k int, index uint32) []int {
 				} else {
 					for {
 						k--
-						p = celtPVQU(k, n)
+						p = pvqUOrdered(k, n)
 						if p <= i {
 							break
 						}
@@ -480,15 +489,15 @@ func cwrsiLibopusInto(y []int, n, k int, index uint32) []int {
 					k--
 				}
 			} else {
-				for p = celtPVQU(n, k); p > i; p = celtPVQU(n, k) {
+				for p = pvqUOrdered(n, k); p > i; p = pvqUOrdered(n, k) {
 					k--
 				}
 			}
 			i -= p
 			y[pos] = (k0 - k + s) ^ s
 		} else {
-			p = celtPVQU(k, n)
-			q := celtPVQU(k+1, n)
+			p = pvqUOrdered(k, n)
+			q := pvqUOrdered(k+1, n)
 			if p <= i && i < q {
 				i -= p
 				y[pos] = 0
@@ -511,7 +520,7 @@ func cwrsiLibopusInto(y []int, n, k int, index uint32) []int {
 				} else {
 					for {
 						k--
-						p = celtPVQU(k, n)
+						p = pvqUOrdered(k, n)
 						if p <= i {
 							break
 						}

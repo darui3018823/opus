@@ -99,3 +99,15 @@ func (w *WarpedAR4) StepGeneric(diff, lfAR, out *[4]int32) {
 		out[k] = int32(uint32(n) << 2)
 	}
 }
+
+// CopyLane copies state src into state dst for rows 0..Order-1, as the
+// delayed-decision quantizer does when it replaces its worst state. The lane
+// indices are masked so the loop runs without bounds checks.
+func (w *WarpedAR4) CopyLane(dst, src int) {
+	dst &= 3
+	src &= 3
+	for j := range w.S[:w.Order] {
+		r := &w.S[j]
+		r[dst] = r[src]
+	}
+}

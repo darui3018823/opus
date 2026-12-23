@@ -304,6 +304,7 @@ type Encoder struct {
 	window32       []float32 // the overlap window in float32 for the comb filter
 	prefilterPre   [][]float32
 	prefilterY     []float32
+	prefilterY2    []float32 // channel 0's filter output, kept for the stereo L1 sum
 	prefilterPitch []float32
 	// upsample is st->upsample (resampling_factor(Fs)): an input below 48 kHz
 	// reaches the 48 kHz mode zero-stuffed by this factor; the MDCT bins

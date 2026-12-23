@@ -1,6 +1,10 @@
 package silk
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // pitch_core_flp32.go is a float32-faithful port of libopus
 // silk/float/pitch_analysis_core_FLP.c and the helpers that
@@ -25,108 +29,6 @@ func silkFloat2ShortArray32(out []int16, in []float64) {
 // silkLog2FLP mirrors silk_log2: (silk_float)(3.32192809488736 * log10(x)).
 func silkLog2FLP(x float64) float64 {
 	return f32(3.32192809488736 * math.Log10(x))
-}
-
-// celtPitchXcorrFLP ports the float celt_pitch_xcorr_c: xcorr[i] is the
-// correlation of x with y shifted by i, accumulated in float32 with the
-// four-lag xcorr_kernel interleaving for the unrolled part and sequential
-// float32 accumulation (celt_inner_prod) for the remainder.
-func celtPitchXcorrFLP(x, y []float64, xcorr []float64, length, maxPitch int) {
-	i := 0
-	for ; i < maxPitch-3; i += 4 {
-		var sum [4]float64
-		xcorrKernelFLP(x, y[i:], &sum, length)
-		xcorr[i] = sum[0]
-		xcorr[i+1] = sum[1]
-		xcorr[i+2] = sum[2]
-		xcorr[i+3] = sum[3]
-	}
-	for ; i < maxPitch; i++ {
-		sum := 0.0
-		for j := 0; j < length; j++ {
-			sum = f32(sum + f32(x[j]*y[i+j]))
-		}
-		xcorr[i] = sum
-	}
-}
-
-// xcorrKernelFLP ports xcorr_kernel_c for the float build (MAC16_16 is a
-// float multiply-add, rounded at each step).
-func xcorrKernelFLP(x, y []float64, sum *[4]float64, length int) {
-	mac := func(acc, a, b float64) float64 { return f32(acc + f32(a*b)) }
-	xi, yi := 0, 0
-	y0 := y[yi]
-	yi++
-	y1 := y[yi]
-	yi++
-	y2 := y[yi]
-	yi++
-	y3 := 0.0
-	j := 0
-	for ; j < length-3; j += 4 {
-		tmp := x[xi]
-		xi++
-		y3 = y[yi]
-		yi++
-		sum[0] = mac(sum[0], tmp, y0)
-		sum[1] = mac(sum[1], tmp, y1)
-		sum[2] = mac(sum[2], tmp, y2)
-		sum[3] = mac(sum[3], tmp, y3)
-		tmp = x[xi]
-		xi++
-		y0 = y[yi]
-		yi++
-		sum[0] = mac(sum[0], tmp, y1)
-		sum[1] = mac(sum[1], tmp, y2)
-		sum[2] = mac(sum[2], tmp, y3)
-		sum[3] = mac(sum[3], tmp, y0)
-		tmp = x[xi]
-		xi++
-		y1 = y[yi]
-		yi++
-		sum[0] = mac(sum[0], tmp, y2)
-		sum[1] = mac(sum[1], tmp, y3)
-		sum[2] = mac(sum[2], tmp, y0)
-		sum[3] = mac(sum[3], tmp, y1)
-		tmp = x[xi]
-		xi++
-		y2 = y[yi]
-		yi++
-		sum[0] = mac(sum[0], tmp, y3)
-		sum[1] = mac(sum[1], tmp, y0)
-		sum[2] = mac(sum[2], tmp, y1)
-		sum[3] = mac(sum[3], tmp, y2)
-	}
-	if j < length {
-		j++
-		tmp := x[xi]
-		xi++
-		y3 = y[yi]
-		yi++
-		sum[0] = mac(sum[0], tmp, y0)
-		sum[1] = mac(sum[1], tmp, y1)
-		sum[2] = mac(sum[2], tmp, y2)
-		sum[3] = mac(sum[3], tmp, y3)
-	}
-	if j < length {
-		j++
-		tmp := x[xi]
-		xi++
-		y0 = y[yi]
-		yi++
-		sum[0] = mac(sum[0], tmp, y1)
-		sum[1] = mac(sum[1], tmp, y2)
-		sum[2] = mac(sum[2], tmp, y3)
-		sum[3] = mac(sum[3], tmp, y0)
-	}
-	if j < length {
-		tmp := x[xi]
-		y1 = y[yi]
-		sum[0] = mac(sum[0], tmp, y2)
-		sum[1] = mac(sum[1], tmp, y3)
-		sum[2] = mac(sum[2], tmp, y0)
-		sum[3] = mac(sum[3], tmp, y1)
-	}
 }
 
 // silkApplySineWindowFLP32 ports silk_apply_sine_window_FLP with float32
@@ -160,8 +62,18 @@ func silkAutocorrelationFLP32(results, input []float64, n, count int) {
 	if count > n {
 		count = n
 	}
+	var inBuf [lpcAnalysisF32Max]float32
+	var in []float32
+	if n <= len(inBuf) {
+		in = inBuf[:n]
+	} else {
+		in = make([]float32, n)
+	}
+	for i, v := range input[:n] {
+		in[i] = float32(v)
+	}
 	for i := 0; i < count; i++ {
-		results[i] = f32(silkInnerProductFLP32(input, input[i:], n-i))
+		results[i] = f32(silkInnerProductF32(in, in[i:], n-i))
 	}
 }
 
@@ -249,6 +161,41 @@ type pitchAnalysisScratch struct {
 	c0, xcorr, ccArr                 []float64
 	dSrch, dComp, dCompOut           []int
 	cc                               [peMaxNbSubfr][peCBufLen]float64
+	// float32 copies of the silk_float frames for the float32 kernels.
+	frame4F32, stage2F32, frameF32, xcorr32 []float32
+}
+
+// float32Copy returns *buf[:len(src)] holding float32(src[i]), growing *buf
+// when needed. The analysis frames hold silk_float values, so the copy is
+// exact; where a caller rounds every read to float32 anyway (silk_energy_FLP,
+// silk_inner_product_FLP) rounding once here gives the same values.
+func float32Copy(buf *[]float32, src []float64) []float32 {
+	if cap(*buf) < len(src) {
+		*buf = make([]float32, len(src))
+	}
+	dst := (*buf)[:len(src)]
+	for i, v := range src {
+		dst[i] = float32(v)
+	}
+	return dst
+}
+
+// pitchXcorr32Into runs celt_pitch_xcorr on float32 frames through the
+// kernel and widens the lags into xcorr. The kernel rounds each product and
+// each sum to float32 and adds the products of every lag in j order, as the
+// scalar float build does.
+func pitchXcorr32Into(s *pitchAnalysisScratch, x, y []float32, xcorr []float64, length, maxPitch int) {
+	if maxPitch <= 0 {
+		return
+	}
+	if cap(s.xcorr32) < maxPitch {
+		s.xcorr32 = make([]float32, maxPitch)
+	}
+	c := s.xcorr32[:maxPitch]
+	kernels.PitchXcorr32(x, y, c, length, maxPitch)
+	for i, v := range c {
+		xcorr[i] = float64(v)
+	}
 }
 
 // scratchSlice returns (*buf)[:n] cleared, growing *buf when needed.
@@ -317,17 +264,19 @@ func silkPitchAnalysisCoreFLP32Scratch(
 		frame4kHz[i] = float64(silkSAT16(int32(frame4kHz[i]) + int32(frame4kHz[i-1])))
 	}
 
+	frame4F32 := float32Copy(&s.frame4F32, frame4kHz)
+
 	// ── FIRST STAGE, operating in 4 kHz ──────────────────────────────────
 	c0 := scratchSlice(&s.c0, peCBufLen)
 	xcorr := scratchSlice(&s.xcorr, peMaxLagMs*4-peMinLagMs*4+1)
 	target := sfLength4kHz << 2
 	for k := 0; k < nbSubfr>>1; k++ {
 		basis := target - minLag4kHz
-		celtPitchXcorrFLP(frame4kHz[target:], frame4kHz[target-maxLag4kHz:], xcorr, sfLength8kHz, maxLag4kHz-minLag4kHz+1)
+		pitchXcorr32Into(s, frame4F32[target:], frame4F32[target-maxLag4kHz:], xcorr, sfLength8kHz, maxLag4kHz-minLag4kHz+1)
 
 		crossCorr := xcorr[maxLag4kHz-minLag4kHz]
-		normalizer := silkEnergyFLP32(frame4kHz[target:target+sfLength8kHz]) +
-			silkEnergyFLP32(frame4kHz[basis:basis+sfLength8kHz]) +
+		normalizer := silkEnergyF32(frame4F32[target:target+sfLength8kHz]) +
+			silkEnergyF32(frame4F32[basis:basis+sfLength8kHz]) +
 			f32(float64(sfLength8kHz)*4000.0)
 		c0[minLag4kHz] = f32(c0[minLag4kHz] + f32(2*crossCorr/normalizer))
 
@@ -400,14 +349,15 @@ func silkPitchAnalysisCoreFLP32Scratch(
 		stage2 = frame
 	}
 	stage2Off := peLtpMemLengthMs * 8
+	stage2F := float32Copy(&s.stage2F32, stage2[:stage2Off+nbSubfr*sfLength8kHz])
 	for k := 0; k < nbSubfr; k++ {
 		base := stage2Off + k*sfLength8kHz
-		energyTmp := silkEnergyFLP32(stage2[base:base+sfLength8kHz]) + 1.0
+		energyTmp := silkEnergyF32(stage2F[base:base+sfLength8kHz]) + 1.0
 		for j := 0; j < lengthDComp; j++ {
 			d := dCompOut[j]
-			crossCorr := silkInnerProductFLP32(stage2[base-d:], stage2[base:], sfLength8kHz)
+			crossCorr := silkInnerProductF32(stage2F[base-d:], stage2F[base:], sfLength8kHz)
 			if crossCorr > 0.0 {
-				energy := silkEnergyFLP32(stage2[base-d : base-d+sfLength8kHz])
+				energy := silkEnergyF32(stage2F[base-d : base-d+sfLength8kHz])
 				cc[k][d] = f32(2 * crossCorr / (energy + energyTmp))
 			} else {
 				cc[k][d] = 0.0
@@ -500,7 +450,7 @@ func silkPitchAnalysisCoreFLP32Scratch(
 		cbimax = 0
 		ccmax = -1000.0
 
-		corrSt3 := silkPAnaCalcCorrSt3FLP32(frame, startLag, sfLength, nbSubfr, complexity)
+		corrSt3 := silkPAnaCalcCorrSt3F32(s, float32Copy(&s.frameF32, frame[:frameLength]), startLag, sfLength, nbSubfr, complexity)
 		energiesSt3 := silkPAnaCalcEnergySt3FLP32(frame, startLag, sfLength, nbSubfr, complexity)
 
 		contourBias := f32(f32(peFlatcontourBias) / float64(lag))
@@ -555,9 +505,8 @@ func silkPitchAnalysisCoreFLP32Scratch(
 	return pitchOut, lagIndex, contourIndex, true
 }
 
-// silkPAnaCalcCorrSt3FLP32 ports silk_P_Ana_calc_corr_st3 with the float
-// celt_pitch_xcorr kernel.
-func silkPAnaCalcCorrSt3FLP32(frame []float64, startLag, sfLength, nbSubfr, complexity int) [peMaxNbSubfr][peNbCbksStage3Max][peNbStage3Lags]float64 {
+// silkPAnaCalcCorrSt3F32 ports silk_P_Ana_calc_corr_st3 on the float32 frame.
+func silkPAnaCalcCorrSt3F32(s *pitchAnalysisScratch, frame []float32, startLag, sfLength, nbSubfr, complexity int) [peMaxNbSubfr][peNbCbksStage3Max][peNbStage3Lags]float64 {
 	var crossCorr [peMaxNbSubfr][peNbCbksStage3Max][peNbStage3Lags]float64
 	var lagRange func(k, col int) int
 	var lagCB func(k, i int) int
@@ -581,7 +530,7 @@ func silkPAnaCalcCorrSt3FLP32(frame []float64, startLag, sfLength, nbSubfr, comp
 		lagCounter := 0
 		lagLow := lagRange(k, 0)
 		lagHigh := lagRange(k, 1)
-		celtPitchXcorrFLP(frame[target:], frame[target-startLag-lagHigh:], xcorr, sfLength, lagHigh-lagLow+1)
+		pitchXcorr32Into(s, frame[target:], frame[target-startLag-lagHigh:], xcorr, sfLength, lagHigh-lagLow+1)
 		for j := lagLow; j <= lagHigh; j++ {
 			scratch[lagCounter] = xcorr[lagHigh-j]
 			lagCounter++

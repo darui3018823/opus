@@ -197,6 +197,27 @@ func (dec *Decoder) DecodeIcdf(icdf []uint8, ftb int) int {
 	return ret
 }
 
+// DecodeIcdf2 is DecodeIcdf for the two-entry table {p0, 0}: it returns 0
+// or 1 and leaves the decoder in the same state. The symbol is selected with
+// masks instead of a branch, as such symbols (signs) are close to random.
+func (dec *Decoder) DecodeIcdf2(p0 uint8, ftb int) int {
+	r := dec.rng >> uint(ftb)
+	d := dec.dif
+	s1 := r * uint32(p0)
+	var one uint32
+	if d < s1 {
+		one = 1
+	}
+	m := -one
+	// ret 0: t = rng, s = s1. ret 1: t = s1, s = 0.
+	t := dec.rng ^ ((dec.rng ^ s1) & m)
+	sv := s1 &^ m
+	dec.dif = d - sv
+	dec.rng = t - sv
+	dec.normalize()
+	return int(one)
+}
+
 // DecodeBitLogp decodes a single bit with probability 1/(1<<logp) of being 1.
 // Matches ec_dec_bit_logp in libopus.
 //

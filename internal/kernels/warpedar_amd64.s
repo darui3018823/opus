@@ -246,3 +246,97 @@ tail2:
 
 	STOREPAIR(X2, 0(DI))
 	RET
+
+// func warpedAR2GPR(w *WarpedAR4, diff, lfAR, out *[4]int32)
+// Lanes 0 and 1 in general-purpose registers. The serial all-pass chain
+// uses the one-operand IMULL: EDX = high half of (s[j] - cur) * (warp << 16),
+// which is SMULWB's (b * warp) >> 16 exactly, in 6 cycles per step.
+// R8 = warp << 16, R9/R10 = cur (lanes 0/1), R13/R14 = n (lanes 0/1).
+TEXT ·warpedAR2GPR(SB), NOSPLIT, $0-32
+	MOVQ w+0(FP), SI
+	MOVQ diff+8(FP), DI
+	MOVQ WarpedAR4_Warp(SI), R8
+	SHLL $16, R8
+	MOVQ WarpedAR4_Order(SI), R11
+
+	// cur = SMLAWB(diff, s[0], warp)
+	MOVL  0(SI), AX
+	IMULL R8
+	MOVL  0(DI), R9
+	ADDL  DX, R9
+	MOVL  4(SI), AX
+	IMULL R8
+	MOVL  4(DI), R10
+	ADDL  DX, R10
+
+	// n = order >> 1
+	MOVQ R11, R13
+	SHRQ $1, R13
+	MOVQ R13, R14
+
+	MOVQ $16, R12 // byte offset of row j = 1
+	SHLQ $4, R11  // byte offset of row order
+
+step:
+	// lane 0: new = s[j-1] + SMULWB(s[j] - cur, warp); s[j-1] = cur;
+	// n += SMULWB(cur, ar[j-1])
+	MOVL  0(SI)(R12*1), AX
+	SUBL  R9, AX
+	IMULL R8
+	MOVL  -16(SI)(R12*1), CX
+	MOVL  R9, -16(SI)(R12*1)
+	MOVLQSX R9, BX
+	IMULQ WarpedAR4_Ar-16(SI)(R12*1), BX
+	SARQ  $16, BX
+	ADDL  BX, R13
+	ADDL  DX, CX
+	MOVL  CX, R9
+
+	// lane 1
+	MOVL  4(SI)(R12*1), AX
+	SUBL  R10, AX
+	IMULL R8
+	MOVL  -12(SI)(R12*1), CX
+	MOVL  R10, -12(SI)(R12*1)
+	MOVLQSX R10, BX
+	IMULQ WarpedAR4_Ar-16(SI)(R12*1), BX
+	SARQ  $16, BX
+	ADDL  BX, R14
+	ADDL  DX, CX
+	MOVL  CX, R10
+
+	ADDQ $16, R12
+	CMPQ R12, R11
+	JLT  step
+
+	// s[order-1] = cur; n += SMULWB(cur, ar[order-1])
+	MOVL    R9, -16(SI)(R12*1)
+	MOVL    R10, -12(SI)(R12*1)
+	MOVLQSX R9, BX
+	IMULQ   WarpedAR4_Ar-16(SI)(R12*1), BX
+	SARQ    $16, BX
+	ADDL    BX, R13
+	MOVLQSX R10, BX
+	IMULQ   WarpedAR4_Ar-16(SI)(R12*1), BX
+	SARQ    $16, BX
+	ADDL    BX, R14
+
+	// n = ((n << 1) + SMULWB(lfAR, tilt)) << 2
+	MOVQ    lfAR+16(FP), DI
+	MOVQ    WarpedAR4_Tilt(SI), CX
+	SHLL    $1, R13
+	SHLL    $1, R14
+	MOVLQSX 0(DI), BX
+	IMULQ   CX, BX
+	SARQ    $16, BX
+	ADDL    BX, R13
+	MOVLQSX 4(DI), BX
+	IMULQ   CX, BX
+	SARQ    $16, BX
+	ADDL    BX, R14
+	SHLL    $2, R13
+	SHLL    $2, R14
+	MOVQ    out+24(FP), DI
+	MOVL    R13, 0(DI)
+	MOVL    R14, 4(DI)
+	RET

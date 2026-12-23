@@ -30,12 +30,25 @@ func silkBurgModifiedFLP(x []float64, minInvGain float64, subfrLength, nbSubfr, 
 	CFirstRow, CLastRow, Af = CFirstRow[:D], CLastRow[:D], Af[:D]
 	CAf, CAb = CAf[:D+1], CAb[:D+1]
 
+	// libopus reads x as silk_float. Rounding it to float32 once here gives
+	// the same values the per-use rounding did, and halves the data read.
+	var xsBuf [burgFloat32Max]float32
+	var xs []float32
+	if total := nbSubfr * subfrLength; total <= len(xsBuf) {
+		xs = xsBuf[:total]
+	} else {
+		xs = make([]float32, total)
+	}
+	for i := range xs {
+		xs[i] = float32(x[i])
+	}
+
 	// Compute autocorrelations, added over subframes.
-	C0 := silkEnergyFLP32(x[:nbSubfr*subfrLength])
+	C0 := silkEnergyF32(xs)
 	for s := 0; s < nbSubfr; s++ {
-		xp := x[s*subfrLength:]
+		xp := xs[s*subfrLength:]
 		for n := 1; n < D+1; n++ {
-			CFirstRow[n-1] += silkInnerProductFLP32(xp, xp[n:], subfrLength-n)
+			CFirstRow[n-1] += silkInnerProductF32(xp, xp[n:], subfrLength-n)
 		}
 	}
 	copy(CLastRow, CFirstRow)
@@ -48,21 +61,21 @@ func silkBurgModifiedFLP(x []float64, minInvGain float64, subfrLength, nbSubfr, 
 	for n := 0; n < D; n++ {
 		// Update correlation rows and C*Af / C*flipud(Af).
 		for s := 0; s < nbSubfr; s++ {
-			xp := x[s*subfrLength:]
-			xn := silkFloat32Value(xp[n])
-			xlast := silkFloat32Value(xp[subfrLength-n-1])
-			tmp1 := xn
-			tmp2 := xlast
+			xp := xs[s*subfrLength : (s+1)*subfrLength]
+			xn32, xlast32 := xp[n], xp[subfrLength-n-1]
+			tmp1 := float64(xn32)
+			tmp2 := float64(xlast32)
 			for k := 0; k < n; k++ {
-				CFirstRow[k] -= float64(float32(xn) * float32(silkFloat32Value(xp[n-k-1])))
-				CLastRow[k] -= float64(float32(xlast) * float32(silkFloat32Value(xp[subfrLength-n+k])))
+				a, b := xp[n-k-1], xp[subfrLength-n+k]
+				CFirstRow[k] -= float64(xn32 * a)
+				CLastRow[k] -= float64(xlast32 * b)
 				atmp := Af[k]
-				tmp1 += float64(silkFloat32Value(xp[n-k-1]) * atmp)
-				tmp2 += float64(silkFloat32Value(xp[subfrLength-n+k]) * atmp)
+				tmp1 += float64(float64(a) * atmp)
+				tmp2 += float64(float64(b) * atmp)
 			}
 			for k := 0; k <= n; k++ {
-				CAf[k] -= float64(tmp1 * silkFloat32Value(xp[n-k]))
-				CAb[k] -= float64(tmp2 * silkFloat32Value(xp[subfrLength-n+k-1]))
+				CAf[k] -= float64(tmp1 * float64(xp[n-k]))
+				CAb[k] -= float64(tmp2 * float64(xp[subfrLength-n+k-1]))
 			}
 		}
 		tmp1 := CFirstRow[n]
@@ -131,7 +144,7 @@ func silkBurgModifiedFLP(x []float64, minInvGain float64, subfrLength, nbSubfr, 
 			A[k] = float64(float32(-Af[k]))
 		}
 		for s := 0; s < nbSubfr; s++ {
-			C0 -= silkEnergyFLP32(x[s*subfrLength : s*subfrLength+D])
+			C0 -= silkEnergyF32(xs[s*subfrLength : s*subfrLength+D])
 		}
 		nrgF = C0 * invGain
 	} else {
@@ -167,6 +180,45 @@ func silkEnergyFLP32(x []float64) float64 {
 	for ; i < len(x); i++ {
 		v := silkFloat32Value(x[i])
 		result += float64(v * v)
+	}
+	return result
+}
+
+// burgFloat32Max covers the Burg input of every SILK configuration
+// (MAX_NB_SUBFR * (MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER)) without allocating.
+const burgFloat32Max = 4 * (80 + 24)
+
+// silkEnergyF32 is silkEnergyFLP32 over float32 samples: the same four-sample
+// grouping and double accumulation. A float32 square is exact in float64.
+func silkEnergyF32(x []float32) float64 {
+	result := 0.0
+	i := 0
+	for ; i < len(x)-3; i += 4 {
+		xs := x[i : i+4 : i+4]
+		x0, x1, x2, x3 := float64(xs[0]), float64(xs[1]), float64(xs[2]), float64(xs[3])
+		// Each product is rounded on its own (float64(...)) so that no
+		// architecture fuses it into a multiply-add.
+		result += float64(x0*x0) + float64(x1*x1) + float64(x2*x2) + float64(x3*x3)
+	}
+	for ; i < len(x); i++ {
+		v := float64(x[i])
+		result += float64(v * v)
+	}
+	return result
+}
+
+// silkInnerProductF32 is silkInnerProductFLP32 over float32 samples.
+func silkInnerProductF32(x, y []float32, n int) float64 {
+	result := 0.0
+	i := 0
+	x, y = x[:n], y[:n]
+	for ; i < n-3; i += 4 {
+		xs, ys := x[i:i+4:i+4], y[i:i+4:i+4]
+		result += float64(float64(xs[0])*float64(ys[0])) + float64(float64(xs[1])*float64(ys[1])) +
+			float64(float64(xs[2])*float64(ys[2])) + float64(float64(xs[3])*float64(ys[3]))
+	}
+	for ; i < n; i++ {
+		result += float64(float64(x[i]) * float64(y[i]))
 	}
 	return result
 }
@@ -239,8 +291,13 @@ func silkA2NLSFInit(aQ16, P, Q []int32, dd int) {
 // roots are found. The order d must be even.
 func silkA2NLSF(NLSF []int16, aQ16 []int32, d int) {
 	dd := d >> 1
-	P := make([]int32, dd+1)
-	Q := make([]int32, dd+1)
+	var pBuf, qBuf [silkMaxLPCOrder/2 + 1]int32
+	var P, Q []int32
+	if dd < len(pBuf) {
+		P, Q = pBuf[:dd+1], qBuf[:dd+1]
+	} else {
+		P, Q = make([]int32, dd+1), make([]int32, dd+1)
+	}
 	PQ := [2][]int32{P, Q}
 
 	silkA2NLSFInit(aQ16, P, Q, dd)

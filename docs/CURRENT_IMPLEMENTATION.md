@@ -823,11 +823,31 @@ or the build. On amd64 (without the `purego` tag):
   PMADDWD over 16 taps (zero-padded for order 10); the int16 products are
   exact and the int32 sum wraps, so the term order is free.
 
+- CELT encoder: `PVQSearch` (load, greedy pulse search, signed pulses),
+  `MDCTPreRotate`/`MDCTPostRotate`, `FFTFirst4`/`FFTRadix2`, `CountBelow`
+  (spreading decision), `HalfBand2`/`FIRInPlace32` (pitch downsampling) and
+  the tonality analysis (`TonalPhase`, `TonalEnergy`, `GemmAccum`,
+  `DownmixClamp`). The pulse search divides instead of cross-multiplying and
+  hands every near tie to the scalar step, which decides as libopus does.
+- SILK encoder: `NSQDelDec` (AVX2) runs the whole delayed-decision sample
+  loop, and hands the rest of a subframe back to the Go loop when a filter
+  state nears the range where int32 arithmetic would wrap;
+  `NLSFSearch`, `LagProducts`, `LagProducts64`, `LPCResidual32`,
+  `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis.
+- CELT decoder and output: `Haar`, `StereoMerge`, `Scale`, `ScaleInt32`,
+  `TDACWindow`, `Int16ToFloat32`, `InterleaveInt16` and `WithinUnit`.
+- `MaxAbs64` and `EnergyEstimate64` serve the input checks.
+  `EnergyEstimate64` is the one function whose last bits depend on the build;
+  callers only use it to rule out cases that then need no exact sum.
+
 The CELT decoder runs the de-emphasis of both stereo channels in one loop
 (pure Go, every architecture); each channel keeps its operation order.
 
-On arm64 built with Go 1.27 or later (the module's toolchain), every
-kernel has a NEON version with the same contract; arm64 with Go 1.24 to
+On arm64 built with Go 1.27 or later (the module's toolchain), the
+kernels have NEON versions with the same contract, apart from `NSQDelDec`
+(the quantizer uses `WarpedAR4`, `LPC4` and `NSQCand4` there), `Burg`,
+`DownmixClamp`, `MaxAbs64`, `EnergyEstimate64` and the load and store of
+`PVQSearch`; arm64 with Go 1.24 to
 1.26, other architectures and `-tags purego` builds use the references. The
 SILK decoder's short-term prediction (`silkLPCPredictQ10`) sums its
 older taps as a tree and adds the newest last, on every architecture;

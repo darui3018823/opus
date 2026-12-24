@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/darui3018823/opus/internal/entcode"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // RateMode describes the packet-size contract supplied by the top-level Opus
@@ -101,7 +102,7 @@ type Encoder struct {
 	lpcState            []int32   // Encoder-side LPC synthesis state, Q14
 	ltpState            []int32   // Encoder-side LTP output history, Q0
 	nsq                 silkNSQState
-	nsqDelDec           [4]nsqDelayedDecision
+	nsqDelDec           kernels.NSQDelDec
 	nsqSeed             int32 // winning del-dec seed (silk_NSQ_del_dec writes this back to the bitstream)
 	lastFinalRange      uint32
 	// useTrellisNSQ enables the FLP noise-shape analysis + delayed-decision

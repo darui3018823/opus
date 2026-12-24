@@ -23,3 +23,27 @@ func TestCELTExp2RoundedFloat32(t *testing.T) {
 		}
 	}
 }
+
+// TestCELTExp2MatchesSlowPath compares the table and polynomial with
+// math.Exp2 plus its tie-breaking over a stride of all arguments the common
+// path takes, and at its edges. (A stride of 1 passes as well.)
+func TestCELTExp2MatchesSlowPath(t *testing.T) {
+	check := func(x float32) {
+		got, want := celtExp2RoundedFloat32(x), celtExp2Slow(x)
+		if math.Float32bits(got) != math.Float32bits(want) && !(got != got && want != want) {
+			t.Fatalf("2**%v = %v, want %v", x, got, want)
+		}
+	}
+	for _, x := range []float32{0, 119.99999, 120, 121, 128, 200, float32(math.Inf(1)), float32(math.NaN())} {
+		check(x)
+		check(-x)
+	}
+	stride := uint32(1009)
+	if testing.Short() {
+		stride = 20011
+	}
+	for b := uint32(0x30000000); b < 0x43100000; b += stride {
+		check(math.Float32frombits(b))
+		check(-math.Float32frombits(b))
+	}
+}

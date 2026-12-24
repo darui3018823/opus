@@ -304,7 +304,60 @@ func computeAllocationScratch(
 // encoder can reuse them; the returned pulses / eBits / finePriority alias
 // it until the next call.
 type allocScratch struct {
-	ints [9][NumBands48000]int
+	ints   [6][NumBands48000]int
+	limits allocLimits
+}
+
+// allocKey is everything allocLimits depends on.
+type allocKey struct {
+	valid             bool
+	end, lm, ch, trim int
+}
+
+// allocLimits holds the parts of the allocation that only depend on the
+// frame's configuration, so consecutive frames with the same trim share
+// them. All values are in Q3 bits.
+type allocLimits struct {
+	key     allocKey
+	thresh  [NumBands48000]int // minimum for coding a band's shape
+	cap     [NumBands48000]int // maximum useful allocation
+	trimOff [NumBands48000]int // allocation tilt
+	// level[k][j] is band j's allocation at BandAllocation column k with the
+	// tilt applied: C*N0*alloc<<LM>>2, plus trimOff if positive, at least 0.
+	level [numAllocLevels][NumBands48000]int
+}
+
+func (l *allocLimits) set(end, lm, ch, trim int) {
+	key := allocKey{valid: true, end: end, lm: lm, ch: ch, trim: trim}
+	if l.key == key {
+		return
+	}
+	l.key = key
+	for j := range NumBands48000 {
+		M := int(EBands48000[j+1]-EBands48000[j]) << uint(lm)
+		// max(C<<BITRES, (3*N0<<LM<<BITRES)>>4); no C factor in the second term.
+		l.thresh[j] = max(ch<<3, 3*M/2)
+		// (caps[nbEBands*(2*LM+C-1)+j] + 64) * C * N >> 2 (libopus init_caps)
+		capsIdx := NumBands48000*(2*lm+ch-1) + j
+		capVal := 255
+		if capsIdx >= 0 && capsIdx < len(CacheCaps50) {
+			capVal = int(CacheCaps50[capsIdx])
+		}
+		l.cap[j] = (capVal + 64) * ch * M >> 2
+		// C*N0*(alloc_trim-5-LM)*(end-j-1)*(1<<(LM+BITRES))>>6
+		//   = C*M*(alloc_trim-5-LM)*(end-j-1)>>3 (since M=N0<<LM, *8>>6 = >>3)
+		l.trimOff[j] = ch * M * (trim - 5 - lm) * (end - 1 - j) >> 3
+		if M == 1 { // N0<<LM == 1: subtract C<<BITRES
+			l.trimOff[j] -= ch << 3
+		}
+		for k := range l.level {
+			bits := ch * M * int(BandAllocation[j][k]) >> 2
+			if bits > 0 {
+				bits = max(0, bits+l.trimOff[j])
+			}
+			l.level[k][j] = bits
+		}
+	}
 }
 
 // computeAllocationEncodeScratch is computeAllocationEncode with reusable
@@ -386,74 +439,39 @@ func computeAllocationShared(
 		}
 	}
 
-	// Per-band threshold, cap, and trim_offset (Q3).
-	// thresh  = max(C<<BITRES, (3*N0<<LM<<BITRES)>>4) = max(C*8, 3*M/2)
-	// cap     = CacheCaps50[LM*nbEBands+j] * C * N >> 2 = same scale as bitsj
-	// trimOff = C*N0*alloc_trim_term * (end-j-1) * (1<<(LM+BITRES)) >> 6
-	//         = C * M * (alloc_trim-5-LM) * (end-j-1) >> 3
-	//         [ minus C<<BITRES if M==1 (N==1 at this LM) ]
-	thresh := sc.scratchInts(3, numBands)
-	cap := sc.scratchInts(4, numBands)
-	trimOff := sc.scratchInts(5, numBands)
-	for j := 0; j < numBands; j++ {
-		N0 := int(EBands48000[j+1] - EBands48000[j])
-		M := N0 << uint(lm)
-		// thresh
-		t1 := ch << 3   // C<<BITRES
-		t2 := 3 * M / 2 // (3*M*8)>>4 — note: no C factor per libopus formula
-		if t2 > t1 {
-			thresh[j] = t2
-		} else {
-			thresh[j] = t1
-		}
-		// cap[j] = (caps[nbEBands*(2*LM+C-1)+j] + 64) * C * N >> 2   (libopus init_caps)
-		capsIdx := NumBands48000*(2*lm+ch-1) + j
-		capVal := 255
-		if capsIdx >= 0 && capsIdx < len(CacheCaps50) {
-			capVal = int(CacheCaps50[capsIdx])
-		}
-		cap[j] = (capVal + 64) * ch * M >> 2
-		// trim_offset = C*N0*(alloc_trim-5-LM)*(end-j-1)*(1<<(LM+BITRES))>>6
-		//             = C*M*(alloc_trim-5-LM)*(end-j-1)>>3  (since M=N0<<LM, *8>>6 = >>3)
-		trimOff[j] = ch * M * (allocTrim - 5 - lm) * (end - 1 - j) >> 3
-		if M == 1 { // N0<<LM == 1: subtract C<<BITRES
-			trimOff[j] -= ch << 3
-		}
+	var lim *allocLimits
+	if sc != nil {
+		lim = &sc.limits
+	} else {
+		lim = new(allocLimits)
 	}
+	lim.set(end, lm, ch, allocTrim)
+	thresh, cap, trimOff := lim.thresh[:numBands], lim.cap[:numBands], lim.trimOff[:numBands]
 
 	allocFloor := ch << 3 // C<<BITRES = C*8 Q3-bits
 
-	// allocAtLevel returns Q3 bits for band j at BandAllocation level k with trim applied.
-	// Matches libopus: bitsj = C*N0*alloc<<LM>>2; if bitsj>0: bitsj=max(0,bitsj+trim)
-	allocAtLevel := func(j, k int) int {
-		N0 := int(EBands48000[j+1] - EBands48000[j])
-		M := N0 << uint(lm)
-		bitsj := ch * M * int(BandAllocation[j][k]) >> 2
-		if bitsj > 0 {
-			bitsj += trimOff[j]
-			if bitsj < 0 {
-				bitsj = 0
+	// allocSum totals the bands' allocations bits[j] = base[j] +
+	// scale*slope[j]>>shift as libopus' searches do, from the highest band
+	// down: a band counts in full (up to its cap) from the first one that
+	// reaches its threshold, and before that only with the floor.
+	allocSum := func(base, slope []int, scale int, shift uint) int {
+		psum := 0
+		j := end - 1
+		for ; j >= start; j-- {
+			bits := base[j] + scale*slope[j]>>shift
+			if bits >= thresh[j] {
+				break
 			}
-		}
-		return bitsj
-	}
-
-	// psumCoarse computes the total allocated Q3-bits at BandAllocation level k.
-	// Matches libopus coarse search: bitsj + offsets[j], done branch = IMIN(bitsj,cap).
-	psumCoarse := func(k int) int {
-		psum, done := 0, false
-		for j := end - 1; j >= start; j-- {
-			bitsj := allocAtLevel(j, k) + offsets[j]
-			if bitsj >= thresh[j] || done {
-				done = true
-				v := bitsj
-				if v > cap[j] {
-					v = cap[j]
-				}
-				psum += v
-			} else if bitsj >= allocFloor {
+			if bits >= allocFloor {
 				psum += allocFloor
 			}
+		}
+		if j < start {
+			return psum
+		}
+		base, slope, caps := base[start:j+1], slope[start:j+1], cap[start:j+1]
+		for i, b := range base {
+			psum += min(b+scale*slope[i]>>shift, caps[i])
 		}
 		return psum
 	}
@@ -463,7 +481,7 @@ func computeAllocationShared(
 	lo, hi := 1, numAllocLevels-1
 	for lo <= hi {
 		mid := (lo + hi) >> 1
-		if psumCoarse(mid) > total {
+		if allocSum(lim.level[mid][:], offsets, 1, 0) > total {
 			hi = mid - 1
 		} else {
 			lo = mid + 1
@@ -484,11 +502,11 @@ func computeAllocationShared(
 	// When hi >= numAllocLevels: bits2j = cap[j] (libopus: hi>=nbAllocVectors → cap).
 	// offsets are added: bits1j += offsets[j] (only if lo>0); bits2j += offsets[j] always.
 	// skip_start is advanced to last boosted band.
-	bits1 := sc.scratchInts(6, numBands)
-	bits2 := sc.scratchInts(7, numBands)
+	bits1 := sc.scratchInts(3, numBands)
+	bits2 := sc.scratchInts(4, numBands)
 	skipStart = start
 	for j := start; j < end; j++ {
-		b1 := allocAtLevel(j, lo)
+		b1 := lim.level[lo][j]
 		if lo > 0 {
 			b1 += offsets[j]
 		}
@@ -496,7 +514,7 @@ func computeAllocationShared(
 		if hi >= numAllocLevels {
 			b2 = cap[j]
 		} else {
-			b2 = allocAtLevel(j, hi)
+			b2 = lim.level[hi][j]
 		}
 		if hi >= numAllocLevels && b2 > 0 {
 			b2 += trimOff[j]
@@ -516,30 +534,12 @@ func computeAllocationShared(
 		}
 	}
 
-	// Phase 3: fine binary search in [0, 1<<AllocSteps=64].
-	// Matches libopus interp_bits2pulses fine search: iterates BACKWARD with done+threshold,
-	// same logic as psumCoarse. NOT a simple forward sum — libopus uses done flag here too.
-	psumFine := func(s int) int {
-		psum, done := 0, false
-		for j := end - 1; j >= start; j-- {
-			tmp := bits1[j] + s*bits2[j]>>AllocSteps
-			if tmp >= thresh[j] || done {
-				done = true
-				v := tmp
-				if v > cap[j] {
-					v = cap[j]
-				}
-				psum += v
-			} else if tmp >= allocFloor {
-				psum += allocFloor
-			}
-		}
-		return psum
-	}
+	// Phase 3: fine binary search in [0, 1<<AllocSteps=64] between the two
+	// levels (libopus interp_bits2pulses).
 	loF, hiF := 0, 1<<AllocSteps
 	for i := 0; i < AllocSteps; i++ {
 		mid := (loF + hiF) >> 1
-		if psumFine(mid) > total {
+		if allocSum(bits1, bits2, mid, AllocSteps) > total {
 			hiF = mid
 		} else {
 			loF = mid
@@ -550,7 +550,7 @@ func computeAllocationShared(
 	// Phase 4: compute final bandBits[j] from loF.
 	// Matches libopus interp_bits2pulses: iterates BACKWARD with done+threshold flag.
 	// Bands below threshold and below done get allocFloor or 0, not the full interpolated value.
-	bandBits := sc.scratchInts(8, numBands)
+	bandBits := sc.scratchInts(5, numBands)
 	{
 		psum, done := 0, false
 		for j := end - 1; j >= start; j-- {
@@ -875,14 +875,48 @@ func computeAllocationShared(
 	return
 }
 
-// celtBits2PulsesQ3 converts a Q3 bit budget to a pulse count for band j at LM=lm.
+// bits2PulsesQ3 tabulates celtBits2PulsesSearch: rows are the distinct
+// pulse caches, columns the bit budget. A cache entry is at most 255, so
+// every budget from 256 up is in the last column.
+var (
+	bits2PulsesRow [len(CacheIndex50)]uint8
+	bits2PulsesQ3  = func() (rows [][257]uint8) {
+		rowOf := map[int16]uint8{}
+		for idx, start := range CacheIndex50 {
+			row, ok := rowOf[int16(start)]
+			if !ok {
+				row = uint8(len(rows))
+				rowOf[int16(start)] = row
+				var t [257]uint8
+				for bits := range t {
+					t[bits] = uint8(celtBits2PulsesSearch(idx%NumBands48000, idx/NumBands48000-1, bits))
+				}
+				rows = append(rows, t)
+			}
+			bits2PulsesRow[idx] = row
+		}
+		return rows
+	}()
+)
+
+// celtBits2PulsesQ3 converts a Q3 bit budget to a pulse count for band
+// bandIdx at LM=lm (libopus bits2pulses, rate.h).
+func celtBits2PulsesQ3(bandIdx, lm, bitsQ3 int) int {
+	idx := (lm+1)*NumBands48000 + bandIdx
+	if bitsQ3 <= 0 || uint(idx) >= uint(len(bits2PulsesRow)) {
+		return 0
+	}
+	return int(bits2PulsesQ3[bits2PulsesRow[idx]][min(bitsQ3, 256)])
+}
+
+// celtBits2PulsesSearch converts a Q3 bit budget to a pulse count for band j at LM=lm.
 // Matches libopus bits2pulses (rate.h) exactly:
 //
 //	LM++; cache = CacheBits50+CacheIndex50[(LM)*nbEBands+band];
 //	lo=0; hi=cache[0]; bits--;
 //	for i in 0..LOG_MAX_PSEUDO-1: mid=(lo+hi+1)>>1; if cache[mid]>=bits: hi=mid else lo=mid
 //	if bits-cache[lo] <= cache[hi]-bits: return lo else return hi
-func celtBits2PulsesQ3(bandIdx, lm, bitsQ3 int) int {
+func celtBits2PulsesSearch(bandIdx, lm, bitsQ3 int) int {
 	if bitsQ3 <= 0 {
 		return 0
 	}

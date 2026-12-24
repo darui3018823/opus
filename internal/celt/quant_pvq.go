@@ -161,39 +161,111 @@ func normaliseResidual(iy []int32, X []float32, n int, ryy, gain float64) {
 		sqrtRyy := float32(math.Sqrt(float64(float32(ryy))))
 		g = (float32(1.0) / sqrtRyy) * float32(gain)
 	}
-	for i := 0; i < n; i++ {
-		X[i] = float32(g * float32(iy[i]))
-	}
+	kernels.ScaleInt32(X, iy[:n], g)
 }
 
-func expRotation1(X []float32, length, stride int, c, s float32) {
-	ms := -s
-	// forward
-	for i := 0; i < length-stride; i++ {
-		x1 := float32(X[i])
-		x2 := float32(X[i+stride])
-		X[i+stride] = float32(float32(c*x2) + float32(s*x1))
-		X[i] = float32(float32(c*x1) + float32(ms*x2))
-	}
-	// backward
-	for i := length - 2*stride - 1; i >= 0; i-- {
-		x1 := float32(X[i])
-		x2 := float32(X[i+stride])
-		X[i+stride] = float32(float32(c*x2) + float32(s*x1))
-		X[i] = float32(float32(c*x1) + float32(ms*x2))
-	}
-}
-
-func expRotation(X []float32, length, dir, stride, k, spread int) {
-	spreadFactor := [3]int{15, 10, 5}
-	if 2*k >= length || spread == spreadNone {
+// expRotation1 is libopus exp_rotation1 for stride > 1: a forward and a
+// backward pass of the plane rotation (c, s) over elements stride apart.
+func expRotation1(X []float32, stride int, c, s float32) {
+	if len(X) <= stride {
 		return
 	}
-	factor := spreadFactor[spread-1]
-	gain := float32(length) / float32(length+factor*k)
+	lo := X[:len(X)-stride]
+	hi := X[stride:][:len(lo)]
+	for i, x1 := range lo {
+		x2 := hi[i]
+		hi[i] = float32(c*x2) + float32(s*x1)
+		lo[i] = float32(c*x1) - float32(s*x2)
+	}
+	for i := len(lo) - stride - 1; i >= 0; i-- {
+		x1, x2 := lo[i], hi[i]
+		hi[i] = float32(c*x2) + float32(s*x1)
+		lo[i] = float32(c*x1) - float32(s*x2)
+	}
+}
+
+// expRotationAdjacent is expRotation1 for stride 1. Every rotation feeds the
+// next one, so the shared element stays in a register instead of going
+// through memory.
+func expRotationAdjacent(X []float32, c, s float32) {
+	n := len(X)
+	if n < 2 {
+		return
+	}
+	x1 := X[0]
+	for i := 1; i < len(X); i++ {
+		x2 := X[i]
+		X[i-1] = float32(c*x1) - float32(s*x2)
+		x1 = float32(c*x2) + float32(s*x1)
+	}
+	X[n-1] = x1
+	x2 := X[n-2]
+	for i := n - 2; i > 0; i-- {
+		x1 := X[i-1]
+		X[i] = float32(c*x2) + float32(s*x1)
+		x2 = float32(c*x1) - float32(s*x2)
+	}
+	X[0] = x2
+}
+
+// expRotationAdjacent2 is expRotationAdjacent on two vectors of the same
+// length. Their rotations are independent, so running both side by side
+// takes little longer than one.
+func expRotationAdjacent2(X, Y []float32, c, s float32) {
+	n := len(X)
+	if n < 2 {
+		return
+	}
+	Y = Y[:n]
+	x1, y1 := X[0], Y[0]
+	for i := 1; i < len(X); i++ {
+		x2, y2 := X[i], Y[i]
+		X[i-1] = float32(c*x1) - float32(s*x2)
+		Y[i-1] = float32(c*y1) - float32(s*y2)
+		x1 = float32(c*x2) + float32(s*x1)
+		y1 = float32(c*y2) + float32(s*y1)
+	}
+	X[n-1], Y[n-1] = x1, y1
+	x2, y2 := X[n-2], Y[n-2]
+	for i := n - 2; i > 0; i-- {
+		x1, y1 := X[i-1], Y[i-1]
+		X[i] = float32(c*x2) + float32(s*x1)
+		Y[i] = float32(c*y2) + float32(s*y1)
+		x2 = float32(c*x1) - float32(s*x2)
+		y2 = float32(c*y1) - float32(s*y2)
+	}
+	X[0], Y[0] = x2, y2
+}
+
+// rotationParams is what expRotation derives from the vector's length,
+// stride, pulse count and spread: the rotation (c, s) and the second pass's
+// stride (0 for none).
+type rotationParams struct {
+	key     uint32 // rotationKey, 0 for an empty slot
+	c, s    float32
+	stride2 int32
+}
+
+// rotationCache is a direct-mapped cache of rotationParams. A stream keeps
+// using the same few band sizes and pulse counts, and a lookup is far
+// cheaper than the two cosines.
+type rotationCache [128]rotationParams
+
+// lookup returns the parameters for a vector of the given length and stride
+// whose spread factor times pulse count is fk.
+func (rc *rotationCache) lookup(length, stride, fk int) *rotationParams {
+	key := uint32(length)<<20 | uint32(stride)<<14 | uint32(fk)
+	e := &rc[key*0x9E3779B1>>25]
+	if e.key != key {
+		*e = newRotationParams(length, stride, fk)
+		e.key = key
+	}
+	return e
+}
+
+func newRotationParams(length, stride, fk int) rotationParams {
+	gain := float32(length) / float32(length+fk)
 	theta := float32(float32(float32(0.5)*gain) * gain)
-	c := celtCosNorm(theta)
-	s := celtCosNorm(float32(1.0) - theta) // sin(theta*pi/2)
 	stride2 := 0
 	if length >= 8*stride {
 		stride2 = 1
@@ -201,19 +273,42 @@ func expRotation(X []float32, length, dir, stride, k, spread int) {
 			stride2++
 		}
 	}
+	return rotationParams{
+		c:       celtCosNorm(theta),
+		s:       celtCosNorm(float32(1.0) - theta), // sin(theta*pi/2)
+		stride2: int32(stride2),
+	}
+}
+
+// expRotation is libopus exp_rotation. rc holds the parameters of earlier
+// calls.
+func expRotation(X []float32, length, dir, stride, k, spread int, rc *rotationCache) {
+	if 2*k >= length || spread == spreadNone {
+		return
+	}
+	spreadFactor := [3]int{15, 10, 5}
+	p := rc.lookup(length, stride, spreadFactor[spread-1]*k)
+	c, s, stride2 := p.c, p.s, int(p.stride2)
 	ln := length / stride
-	for i := 0; i < stride; i++ {
-		seg := X[i*ln:]
-		if dir < 0 {
-			if stride2 != 0 {
-				expRotation1(seg, ln, stride2, s, c)
+	if dir < 0 {
+		if stride2 != 0 {
+			for i := 0; i < stride; i++ {
+				expRotation1(X[i*ln:(i+1)*ln], stride2, s, c)
 			}
-			expRotation1(seg, ln, 1, c, s)
-		} else {
-			expRotation1(seg, ln, 1, c, -s)
-			if stride2 != 0 {
-				expRotation1(seg, ln, stride2, s, -c)
-			}
+		}
+	} else {
+		s = -s
+	}
+	i := 0
+	for ; i+2 <= stride; i += 2 {
+		expRotationAdjacent2(X[i*ln:(i+1)*ln], X[(i+1)*ln:(i+2)*ln], c, s)
+	}
+	if i < stride {
+		expRotationAdjacent(X[i*ln:(i+1)*ln], c, s)
+	}
+	if dir >= 0 && stride2 != 0 {
+		for i := 0; i < stride; i++ {
+			expRotation1(X[i*ln:(i+1)*ln], stride2, -s, -c)
 		}
 	}
 }
@@ -236,49 +331,34 @@ func extractCollapseMask(iy []int32, n, b int) uint {
 	return mask
 }
 
-func algUnquant(X []float32, n, k, spread, b int, dec *entcode.Decoder, gain float64) uint {
-	var iyBuf [maxPVQN]int32
-	return algUnquantBuf(X, n, k, spread, b, dec, gain, &iyBuf)
-}
-
-// algUnquantBuf is algUnquant decoding the pulse vector into iyBuf (only
-// its first n entries are used, and cwrsi clears them), so a caller can
-// keep the buffer instead of zeroing a new one per band.
-func algUnquantBuf(X []float32, n, k, spread, b int, dec *entcode.Decoder, gain float64, iyBuf *[maxPVQN]int32) uint {
-	iy := iyBuf[:n]
+// algUnquant is libopus alg_unquant: it decodes a pulse vector and writes
+// the normalised, rotated spectrum to X. qs provides the pulse vector's
+// storage, so a band does not have to zero a new one.
+func algUnquant(X []float32, n, k, spread, b int, dec *entcode.Decoder, gain float64, qs *quantAllBandsScratch) uint {
+	iy := qs.iy[:n]
 	ryy := decodePulsesInto(iy, dec, n, k)
 	normaliseResidual(iy, X, n, ryy, gain)
-	expRotation(X, n, -1, b, k, spread)
+	expRotation(X, n, -1, b, k, spread, &qs.rot)
 	return extractCollapseMask(iy, n, b)
 }
 
-func renormaliseVector[T float32 | float64](X []T, n int, gain float64) {
+func renormaliseVector(X []float32, n int, gain float64) {
+	X = X[:n]
 	// E = EPSILON + celt_inner_prod_norm(X, X, N): the sum starts at zero
 	// and EPSILON is added last.
 	var e float32
-	for i := 0; i < n; i++ {
-		x := float32(X[i])
+	for _, x := range X {
 		e += float32(x * x)
 	}
 	e = float32(1e-15) + e
 	g := (float32(1.0) / float32(math.Sqrt(float64(e)))) * float32(gain)
-	for i := 0; i < n; i++ {
-		X[i] = T(g * float32(X[i]))
-	}
+	kernels.Scale(X, X, g)
 }
 
 // haar1 matches libopus haar1 (bands.c), float build.
-func haar1[T float32 | float64](X []T, n0, stride int) {
-	n0 >>= 1
-	const s = float32(0.70710678)
-	for i := 0; i < stride; i++ {
-		for j := 0; j < n0; j++ {
-			t1 := float32(s * float32(X[stride*2*j+i]))
-			t2 := float32(s * float32(X[stride*(2*j+1)+i]))
-			X[stride*2*j+i] = T(t1 + t2)
-			X[stride*(2*j+1)+i] = T(t1 - t2)
-		}
-	}
+func haar1(X []float32, n0, stride int) {
+	X = X[:n0*stride]
+	kernels.Haar(X, X, stride)
 }
 
 var orderyTable = []int{
@@ -793,7 +873,7 @@ func quantPartition(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, l
 		if ctx.encode {
 			cm = algQuant(X, n, K, spread, B, ctx.enc, gain, ctx.qs, ctx.resynth)
 		} else {
-			cm = algUnquantBuf(X, n, K, spread, B, ctx.dec, gain, &ctx.qs.iy)
+			cm = algUnquant(X, n, K, spread, B, ctx.dec, gain, ctx.qs)
 		}
 	} else if ctx.resynth {
 		// fill the band with folded spectrum or noise
@@ -805,21 +885,25 @@ func quantPartition(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, l
 			}
 		} else {
 			if lowband == nil {
-				for j := 0; j < n; j++ {
-					ctx.seed = celtLCGRand(ctx.seed)
-					X[j] = float32(int32(ctx.seed) >> 20)
+				seed := ctx.seed
+				for j := range X[:n] {
+					seed = celtLCGRand(seed)
+					X[j] = float32(int32(seed) >> 20)
 				}
+				ctx.seed = seed
 				cm = cmMask
 			} else {
-				for j := 0; j < n; j++ {
-					ctx.seed = celtLCGRand(ctx.seed)
-					tmp := float32(1.0 / 256.0)
-					if ctx.seed&0x8000 != 0 {
-						X[j] = float32(float32(lowband[j]) + tmp)
-					} else {
-						X[j] = float32(float32(lowband[j]) - tmp)
-					}
+				// Add 1/256 where bit 15 of the seed is set and subtract it
+				// elsewhere. The bit is random, so it goes to the sign of
+				// the addend instead of a branch.
+				const minusTmp = 0xBB800000 // float32 bits of -1/256
+				seed := ctx.seed
+				src := lowband[:n]
+				for j, x := range src {
+					seed = celtLCGRand(seed)
+					X[j] = x + math.Float32frombits(minusTmp^(seed&0x8000)<<16)
 				}
+				ctx.seed = seed
 				cm = uint(fill)
 			}
 			renormaliseVector(X, n, gain)
@@ -925,9 +1009,7 @@ func quantBand(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int
 
 	if lowbandOut != nil {
 		nrm := float32(math.Sqrt(float64(n0)))
-		for j := 0; j < n0; j++ {
-			lowbandOut[j] = float32(nrm * float32(X[j]))
-		}
+		kernels.Scale(lowbandOut, X[:n0], nrm)
 	}
 	cm &= (1 << uint(B)) - 1
 	return cm
@@ -1055,10 +1137,10 @@ func quantBandStereo(ctx *bandCtx, X, Y []float32, n, b, B int, lowband []float3
 
 // stereoMerge — float port of bands.c stereo_merge.
 func stereoMerge(X, Y []float32, mid float64, n int) {
+	X, Y = X[:n], Y[:n]
 	var xp, side float32
-	for j := 0; j < n; j++ {
-		x := float32(X[j])
-		y := float32(Y[j])
+	for j, x := range X {
+		y := Y[j]
 		xp += float32(y * x)
 		side += float32(y * y)
 	}
@@ -1073,12 +1155,7 @@ func stereoMerge(X, Y []float32, mid float64, n int) {
 	}
 	lgain := float32(float32(1.0) / float32(math.Sqrt(float64(El))))
 	rgain := float32(float32(1.0) / float32(math.Sqrt(float64(Er))))
-	for j := 0; j < n; j++ {
-		l := float32(mid32 * float32(X[j]))
-		r := float32(Y[j])
-		X[j] = float32(lgain * (l - r))
-		Y[j] = float32(rgain * (l + r))
-	}
+	kernels.StereoMerge(X, Y, mid32, lgain, rgain)
 }
 
 func boolToInt(b bool) int {
@@ -1140,6 +1217,7 @@ type quantAllBandsScratch struct {
 	iy [maxPVQN]int32
 	// pvq is op_pvq_search's working storage.
 	pvq kernels.PVQSearch
+	rot rotationCache
 	// The theta RDO's range coder snapshots and band copies.
 	encSave, encSave2                    entcode.Encoder
 	xSave, ySave, xSave2, ySave2, nSave2 []float32

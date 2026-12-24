@@ -74,3 +74,7 @@ func hasPVQ() bool { return false }
 func pvqPlaceArch(s *PVQSearch, n, pulses int, xy, yy float32) (int, float32, float32) {
 	return pulses, xy, yy
 }
+
+func haarArch(dst, src []float32, stride int) int { return 0 }
+
+func stereoMergeArch(x, y []float32, mid, lgain, rgain float32) int { return 0 }

@@ -1,6 +1,10 @@
 package celt
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // This file holds the encoder-side analysis/decision functions that feed the
 // already-correct symbol writers in celt_encode.go (tfEncode, dynallocEncode)
@@ -441,20 +445,6 @@ func dynallocAnalysis(logE, logE2 []float64, numBands, end, C, lm int, isTransie
 	return offsets, importance
 }
 
-// l1Metric is the float port of libopus celt_encoder.c l1_metric: the L1 norm of
-// the coefficients, biased upward by lm*bias*L1 so deeper (more time-resolved)
-// splits are slightly penalised when in doubt (preferring frequency resolution).
-//
-// It runs in float32 like the float build: L1 = sum|x|, then
-// L1 + (LM*bias)*L1 (MAC16_32_Q15) with the product rounded.
-func l1Metric(tmp []float64, n, lm int, bias float32) float32 {
-	var l1 float32
-	for i := 0; i < n; i++ {
-		l1 += float32(math.Abs(tmp[i]))
-	}
-	return l1 + float32(float32(float32(lm)*bias)*l1)
-}
-
 func iabs(x int) int {
 	if x < 0 {
 		return -x
@@ -493,7 +483,7 @@ func tfBandMetric32(lv *[tfMaxLevels][maxPVQN]float32, x []float64, N, lm int, i
 		bArg[0] = lm
 	}
 	if isTransient && !narrow {
-		haar1To(lv[n][:N], src, N>>uint(lm), 1<<uint(lm))
+		kernels.Haar(lv[n][:N], src, 1<<uint(lm))
 		bArg[n], level[n] = lm+1, -1
 		n++
 	}
@@ -504,7 +494,7 @@ func tfBandMetric32(lv *[tfMaxLevels][maxPVQN]float32, x []float64, N, lm int, i
 	prev := src
 	for k := 0; k < kEnd; k++ {
 		dst := lv[n][:N]
-		haar1To(dst, prev, N>>uint(k), 1<<uint(k))
+		kernels.Haar(dst, prev, 1<<uint(k))
 		if isTransient {
 			bArg[n] = lm - k - 1
 		} else {
@@ -536,21 +526,6 @@ func tfBandMetric32(lv *[tfMaxLevels][maxPVQN]float32, x []float64, N, lm int, i
 		m--
 	}
 	return m
-}
-
-// haar1To is haar1 (float32) from src into dst.
-func haar1To(dst, src []float32, n0, stride int) {
-	n0 >>= 1
-	const s = float32(0.70710678)
-	for i := 0; i < stride; i++ {
-		for j := 0; j < n0; j++ {
-			a, b := stride*2*j+i, stride*(2*j+1)+i
-			t1 := float32(s * src[a])
-			t2 := float32(s * src[b])
-			dst[a] = t1 + t2
-			dst[b] = t1 - t2
-		}
-	}
 }
 
 // l1Sums sets sums[s] to the float32 sum of |lv[s][j]| for j < N, added in
@@ -612,80 +587,19 @@ func tfAnalysis(end int, isTransient bool, tfRes []int, lambda int, X []float64,
 	// bias = .04f * MAX16(-.25f, .5f - tf_estimate), in float32.
 	bias := float32(0.04) * max(float32(-0.25), float32(0.5)-float32(tfEstimate))
 
-	// Stack buffers for the usual sizes (end <= 21 bands, maxN <= 176).
+	// Stack buffers for the usual size (end <= 21 bands).
 	var metricArr, path0Arr, path1Arr [32]int
-	var tmpArr, tmp1Arr [maxPVQN]float64
 	metric, path0, path1 := metricArr[:], path0Arr[:], path1Arr[:]
 	if end > len(metricArr) {
 		metric, path0, path1 = make([]int, end), make([]int, end), make([]int, end)
 	}
 	metric, path0, path1 = metric[:end], path0[:end], path1[:end]
-	maxN := (int(EBands48000[end]) - int(EBands48000[end-1])) << uint(lm)
-	tmp, tmp1 := tmpArr[:], tmp1Arr[:]
-	if maxN > len(tmpArr) {
-		tmp, tmp1 = make([]float64, maxN), make([]float64, maxN)
-	}
-	tmp, tmp1 = tmp[:maxN], tmp1[:maxN]
-
-	fast := maxN <= maxPVQN && lm+2 <= tfMaxLevels
 	var levels [tfMaxLevels][maxPVQN]float32
 	for i := 0; i < end; i++ {
 		bw := int(EBands48000[i+1]) - int(EBands48000[i])
 		N := bw << uint(lm)
 		narrow := bw == 1
-		if fast {
-			metric[i] = tfBandMetric32(&levels, X[tfChan*n0+(int(EBands48000[i])<<uint(lm)):][:N], N, lm, isTransient, narrow, bias)
-			continue
-		}
-		copy(tmp[:N], X[tfChan*n0+(int(EBands48000[i])<<uint(lm)):])
-
-		lmArg := 0
-		if isTransient {
-			lmArg = lm
-		}
-		L1 := l1Metric(tmp[:N], N, lmArg, bias)
-		bestL1 := L1
-		bestLevel := 0
-
-		// Check the -1 (one extra freq-resolution) case for transients.
-		if isTransient && !narrow {
-			copy(tmp1[:N], tmp[:N])
-			haar1(tmp1[:N], N>>uint(lm), 1<<uint(lm))
-			L1 = l1Metric(tmp1[:N], N, lm+1, bias)
-			if L1 < bestL1 {
-				bestL1 = L1
-				bestLevel = -1
-			}
-		}
-
-		kEnd := lm
-		if !isTransient && !narrow {
-			kEnd = lm + 1
-		}
-		for k := 0; k < kEnd; k++ {
-			var B int
-			if isTransient {
-				B = lm - k - 1
-			} else {
-				B = k + 1
-			}
-			haar1(tmp[:N], N>>uint(k), 1<<uint(k))
-			L1 = l1Metric(tmp[:N], N, B, bias)
-			if L1 < bestL1 {
-				bestL1 = L1
-				bestLevel = k + 1
-			}
-		}
-
-		// metric is in Q1 (×2) to allow a half-way point for narrow bands.
-		if isTransient {
-			metric[i] = 2 * bestLevel
-		} else {
-			metric[i] = -2 * bestLevel
-		}
-		if narrow && (metric[i] == 0 || metric[i] == -2*lm) {
-			metric[i]--
-		}
+		metric[i] = tfBandMetric32(&levels, X[tfChan*n0+(int(EBands48000[i])<<uint(lm)):][:N], N, lm, isTransient, narrow, bias)
 	}
 
 	// Choose tf_select by evaluating the full Viterbi cost for both selectors.

@@ -189,20 +189,17 @@ func opPVQSearchScratch(X []float32, iy []int32, k, n int, s *kernels.PVQSearch)
 // off the identical normalised spectrum, and returns the band collapse mask;
 // without, X is left rotated and the mask is zero.
 func algQuant(X []float32, n, k, spread, b int, enc *entcode.Encoder, gain float64, qs *quantAllBandsScratch, resynth bool) uint {
-	expRotation(X, n, 1, b, k, spread)
-	var iy []int32
-	var ps *kernels.PVQSearch
-	if qs != nil {
-		iy, ps = qs.iy[:n], &qs.pvq
-	} else {
-		iy = make([]int32, n)
+	if qs == nil {
+		qs = new(quantAllBandsScratch)
 	}
-	yy := opPVQSearchScratch(X, iy, k, n, ps)
+	expRotation(X, n, 1, b, k, spread, &qs.rot)
+	iy := qs.iy[:n]
+	yy := opPVQSearchScratch(X, iy, k, n, &qs.pvq)
 	encodePulses(enc, iy, n, k)
 	if !resynth {
 		return 0
 	}
 	normaliseResidual(iy, X, n, yy, gain)
-	expRotation(X, n, -1, b, k, spread)
+	expRotation(X, n, -1, b, k, spread, &qs.rot)
 	return extractCollapseMask(iy, n, b)
 }

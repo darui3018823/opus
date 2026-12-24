@@ -102,3 +102,7 @@ func firInPlace32Arch(x, coef []float32) int { return 0 }
 func maxAbs64Arch(x []float64) (int, float32) { return 0, 0 }
 
 func energy64Arch(x []float64) (int, float32) { return 0, 0 }
+
+func nlsfSearchArch(s *NLSFSearch, shape *NLSFShape, order int) (int32, int) {
+	return nlsfSearchGeneric(s, shape, order)
+}

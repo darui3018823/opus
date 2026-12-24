@@ -13,6 +13,14 @@ func cpuHasAVX2() bool {
 	return ebx7&(1<<5) != 0
 }
 
+// pvqIndex is the bin number of every lane.
+var pvqIndex = func() (t [PVQMaxN]uint32) {
+	for j := range t {
+		t[j] = uint32(j)
+	}
+	return t
+}()
+
 // pvqPlaceAVX2 places pulses on the blocks*8 padded lanes at s until none
 // are left or a pulse needs the scalar step, and returns how many are left.
 //

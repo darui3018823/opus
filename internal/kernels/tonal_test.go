@@ -61,30 +61,27 @@ func TestTonalBinsMatchGeneric(t *testing.T) {
 	})
 }
 
-func TestGemmAccumMatchesGeneric(t *testing.T) {
-	withPaths(t, func(t *testing.T) {
-		r := rand.New(rand.NewSource(92))
-		for trial := 0; trial < 500; trial++ {
-			rows, cols := 1+r.Intn(60), 1+r.Intn(40)
-			if trial%2 == 0 {
-				rows = []int{24, 32, 8, 2}[trial/2%4]
-			}
-			stride := rows + r.Intn(50)
-			w := make([]int8, (cols-1)*stride+rows)
-			for i := range w {
-				w[i] = int8(r.Intn(256))
-			}
-			x, a := make([]float32, cols), make([]float32, rows+1)
-			fillFloat32(r, x, trial%5 == 0)
-			fillFloat32(r, a, trial%7 == 0)
-			b := append([]float32(nil), a...)
-			GemmAccum(a, w, rows, stride, x)
-			gemmAccumGeneric(b, w, rows, stride, x, 0)
-			if i := sameSlices(a, b); i >= 0 {
-				t.Fatalf("trial %d rows %d cols %d: out[%d] got %v want %v", trial, rows, cols, i, a[i], b[i])
-			}
-		}
-	})
+func TestGemmAccumMatchesGeneric(t *testing.T) { runTrials(t, 92, 500, checkGemmAccum) }
+
+func checkGemmAccum(t *testing.T, r *rand.Rand, trial int) {
+	rows, cols := 1+r.Intn(60), 1+r.Intn(40)
+	if trial%2 == 0 {
+		rows = []int{24, 32, 8, 2}[trial/2%4]
+	}
+	stride := rows + r.Intn(50)
+	w := make([]int8, (cols-1)*stride+rows)
+	for i := range w {
+		w[i] = int8(r.Intn(256))
+	}
+	x, a := make([]float32, cols), make([]float32, rows+1)
+	fillFloat32(r, x, trial%5 == 0)
+	fillFloat32(r, a, trial%7 == 0)
+	b := append([]float32(nil), a...)
+	GemmAccum(a, w, rows, stride, x)
+	gemmAccumGeneric(b, w, rows, stride, x, 0)
+	if i := sameSlices(a, b); i >= 0 {
+		t.Fatalf("trial %d rows %d cols %d: out[%d] got %v want %v", trial, rows, cols, i, a[i], b[i])
+	}
 }
 
 func BenchmarkTonalPhase(b *testing.B) {

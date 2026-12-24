@@ -42,49 +42,43 @@ func TestIMDCTRotationsMatchGeneric(t *testing.T) {
 	})
 }
 
-func TestMDCTRotationsMatchGeneric(t *testing.T) {
-	withPaths(t, func(t *testing.T) {
-		r := rand.New(rand.NewSource(73))
-		for trial := 0; trial < 400; trial++ {
-			n4 := []int{60, 120, 240, 480, 4, 8, 13}[trial%7]
-			special := trial%3 == 0
-			x, trig := make([]float32, 2*n4), make([]float32, 2*n4)
-			fillFloat32(r, x, special)
-			fillFloat32(r, trig, special)
-			br := bitrevPerm(r, n4)
-			scale := float32(r.NormFloat64())
-			a, b := make([]float32, 2*n4), make([]float32, 2*n4)
-			MDCTPreRotate(a, x, trig, scale, NewBitRev(br), n4)
-			mdctPreGeneric(b, x, trig, scale, br, n4, 0)
-			if i := sameSlices(a, b); i >= 0 {
-				t.Fatalf("pre n4 %d trial %d: float %d got %v want %v", n4, trial, i, a[i], b[i])
-			}
-			MDCTPostRotate(a, x, trig, n4)
-			mdctPostGeneric(b, x, trig, n4, 0)
-			if i := sameSlices(a, b); i >= 0 {
-				t.Fatalf("post n4 %d trial %d: %d got %v want %v", n4, trial, i, a[i], b[i])
-			}
-		}
-	})
+func TestMDCTRotationsMatchGeneric(t *testing.T) { runTrials(t, 73, 400, checkMDCTRotations) }
+
+func checkMDCTRotations(t *testing.T, r *rand.Rand, trial int) {
+	n4 := []int{60, 120, 240, 480, 4, 8, 13}[trial%7]
+	special := trial%3 == 0
+	x, trig := make([]float32, 2*n4), make([]float32, 2*n4)
+	fillFloat32(r, x, special)
+	fillFloat32(r, trig, special)
+	br := bitrevPerm(r, n4)
+	scale := float32(r.NormFloat64())
+	a, b := make([]float32, 2*n4), make([]float32, 2*n4)
+	MDCTPreRotate(a, x, trig, scale, NewBitRev(br), n4)
+	mdctPreGeneric(b, x, trig, scale, br, n4, 0)
+	if i := sameSlices(a, b); i >= 0 {
+		t.Fatalf("pre n4 %d trial %d: float %d got %v want %v", n4, trial, i, a[i], b[i])
+	}
+	MDCTPostRotate(a, x, trig, n4)
+	mdctPostGeneric(b, x, trig, n4, 0)
+	if i := sameSlices(a, b); i >= 0 {
+		t.Fatalf("post n4 %d trial %d: %d got %v want %v", n4, trial, i, a[i], b[i])
+	}
 }
 
-func TestTDACWindowMatchesGeneric(t *testing.T) {
-	withPaths(t, func(t *testing.T) {
-		r := rand.New(rand.NewSource(72))
-		for trial := 0; trial < 300; trial++ {
-			n := 2 * r.Intn(70)
-			w := make([]float32, n)
-			a := make([]float32, n+1)
-			fillFloat32(r, w, trial%3 == 0)
-			fillFloat32(r, a, trial%3 == 0)
-			b := append([]float32(nil), a...)
-			TDACWindow(a, w)
-			tdacWindowGeneric(b, w, 0)
-			if i := sameSlices(a, b); i >= 0 {
-				t.Fatalf("n %d trial %d: %d got %v want %v", n, trial, i, a[i], b[i])
-			}
-		}
-	})
+func TestTDACWindowMatchesGeneric(t *testing.T) { runTrials(t, 72, 300, checkTDACWindow) }
+
+func checkTDACWindow(t *testing.T, r *rand.Rand, trial int) {
+	n := 2 * r.Intn(70)
+	w := make([]float32, n)
+	a := make([]float32, n+1)
+	fillFloat32(r, w, trial%3 == 0)
+	fillFloat32(r, a, trial%3 == 0)
+	b := append([]float32(nil), a...)
+	TDACWindow(a, w)
+	tdacWindowGeneric(b, w, 0)
+	if i := sameSlices(a, b); i >= 0 {
+		t.Fatalf("n %d trial %d: %d got %v want %v", n, trial, i, a[i], b[i])
+	}
 }
 
 func BenchmarkIMDCTRotations(b *testing.B) {

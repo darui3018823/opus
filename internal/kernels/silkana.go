@@ -60,8 +60,8 @@ func DecimateFold(dst []int16, buf []int32, f *FIRFold, incQ16 int32) {
 		return
 	}
 	last := int64(len(dst)-1) * int64(incQ16)
-	if incQ16 < 0 || last > 1<<31-1 {
-		panic("kernels: DecimateFold position out of range")
+	if f.order == 0 || incQ16 < 0 || last > 1<<31-1 {
+		panic("kernels: DecimateFold without a filter or position out of range")
 	}
 	buf = buf[:int(last>>16)+f.order]
 	if decimateFoldArch(dst, buf, f, incQ16) {
@@ -126,6 +126,9 @@ type Burg struct {
 // Load clears b and takes the edges of the subframes from x, which holds
 // nb subframes of n samples.
 func (b *Burg) Load(x []float32, n, nb, order int) {
+	if nb < 0 || nb > 4 || order < 0 || order > BurgOrder {
+		panic("kernels: Burg shape out of range")
+	}
 	*b = Burg{subframes: nb}
 	for s := 0; s < nb; s++ {
 		xs := x[s*n:][:n]

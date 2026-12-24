@@ -6,116 +6,107 @@ import (
 	"testing"
 )
 
-func TestCountBelowMatchesDefinition(t *testing.T) {
-	withPaths(t, func(t *testing.T) {
-		r := rand.New(rand.NewSource(91))
-		for trial := 0; trial < 500; trial++ {
-			x := make([]float32, r.Intn(200))
-			fillFloat32(r, x, trial%3 == 0)
-			scale := float32(r.Intn(180))
-			if trial%3 == 1 {
-				scale = float32(math.Exp(r.NormFloat64() * 4))
-			}
-			var want [3]int
-			for _, v := range x {
-				e := float32(v*v) * scale
-				for k, limit := range []float32{0.25, 0.0625, 0.015625} {
-					if e < limit {
-						want[k]++
-					}
-				}
-			}
-			if got := CountBelow(x, scale); got != want {
-				t.Fatalf("trial %d n %d: got %v want %v", trial, len(x), got, want)
+func TestCountBelowMatchesDefinition(t *testing.T) { runTrials(t, 91, 500, checkCountBelow) }
+
+func checkCountBelow(t *testing.T, r *rand.Rand, trial int) {
+	x := make([]float32, r.Intn(200))
+	fillFloat32(r, x, trial%3 == 0)
+	scale := float32(r.Intn(180))
+	if trial%3 == 1 {
+		scale = float32(math.Exp(r.NormFloat64() * 4))
+	}
+	var want [3]int
+	for _, v := range x {
+		e := float32(v*v) * scale
+		for k, limit := range []float32{0.25, 0.0625, 0.015625} {
+			if e < limit {
+				want[k]++
 			}
 		}
-	})
+	}
+	if got := CountBelow(x, scale); got != want {
+		t.Fatalf("trial %d n %d: got %v want %v", trial, len(x), got, want)
+	}
 }
 
-func TestDownmixClampMatchesDefinition(t *testing.T) {
-	withPaths(t, func(t *testing.T) {
-		r := rand.New(rand.NewSource(92))
-		for trial := 0; trial < 400; trial++ {
-			channels := 1 + trial%2
-			n := r.Intn(100)
-			src := make([]float64, n*channels)
-			for i := range src {
-				src[i] = r.NormFloat64() * []float64{0.3, 1.5}[trial/2%2]
-				if r.Intn(10) == 0 {
-					src[i] = []float64{0, math.Copysign(0, -1), math.NaN(), math.Inf(1), math.Inf(-1), 1e300, 1e-300, 2, -2}[r.Intn(9)]
-				}
-			}
-			got, want := make([]float32, n+1), make([]float32, n+1)
-			for i := range want[:n] {
-				v := float32(src[channels*i]) * 32768
-				if channels == 2 {
-					v += float32(float32(src[2*i+1]) * 32768)
-				}
-				switch {
-				case v < -65536:
-					v = -65536
-				case v > 65536:
-					v = 65536
-				case v != v:
-					v = 0
-				}
-				if channels == 2 {
-					v = float32(0.5) * v
-				}
-				want[i] = v
-			}
-			DownmixClamp(got[:n], src, channels == 2)
-			if i := sameSlices(got, want); i >= 0 {
-				t.Fatalf("trial %d: sample %d is %v, want %v", trial, i, got[i], want[i])
-			}
+func TestDownmixClampMatchesDefinition(t *testing.T) { runTrials(t, 92, 400, checkDownmixClamp) }
+
+func checkDownmixClamp(t *testing.T, r *rand.Rand, trial int) {
+	channels := 1 + trial%2
+	n := r.Intn(100)
+	src := make([]float64, n*channels)
+	for i := range src {
+		src[i] = r.NormFloat64() * []float64{0.3, 1.5}[trial/2%2]
+		if r.Intn(10) == 0 {
+			src[i] = []float64{0, math.Copysign(0, -1), math.NaN(), math.Inf(1), math.Inf(-1), 1e300, 1e-300, 2, -2}[r.Intn(9)]
 		}
-	})
+	}
+	got, want := make([]float32, n+1), make([]float32, n+1)
+	for i := range want[:n] {
+		v := float32(src[channels*i]) * 32768
+		if channels == 2 {
+			v += float32(float32(src[2*i+1]) * 32768)
+		}
+		switch {
+		case v < -65536:
+			v = -65536
+		case v > 65536:
+			v = 65536
+		case v != v:
+			v = 0
+		}
+		if channels == 2 {
+			v = float32(0.5) * v
+		}
+		want[i] = v
+	}
+	DownmixClamp(got[:n], src, channels == 2)
+	if i := sameSlices(got, want); i >= 0 {
+		t.Fatalf("trial %d: sample %d is %v, want %v", trial, i, got[i], want[i])
+	}
 }
 
-func TestPVQLoadAndPulses(t *testing.T) {
-	withPaths(t, func(t *testing.T) {
-		r := rand.New(rand.NewSource(93))
-		for trial := 0; trial < 1000; trial++ {
-			n := 1 + r.Intn(PVQMaxN)
-			x := make([]float32, n)
-			fillFloat32(r, x, trial%2 == 0)
-			var s PVQSearch
-			for j := range s.X {
-				s.X[j], s.Y[j] = 5, 6
-			}
-			s.Load(x)
-			for j := 0; j < (n+7)&^7; j++ {
-				wx, wy := float32(0), float32(math.Inf(1))
-				if j < n {
-					wx, wy = x[j], 0
-					if wx < 0 {
-						wx = -wx
-					}
-				}
-				if !sameBits(s.X[j], wx) || !sameBits(s.Y[j], wy) {
-					t.Fatalf("n %d lane %d: %v over %v, want %v over %v", n, j, s.X[j], s.Y[j], wx, wy)
-				}
-			}
-			iy := make([]int32, n+1)
-			iy[n] = 77
-			for j := range x {
-				s.Y[j] = float32(2 * r.Intn(300))
-			}
-			s.Pulses(iy[:n])
-			for j, v := range x {
-				want := int32(s.Y[j]) / 2
-				if v < 0 {
-					want = -want
-				}
-				if iy[j] != want {
-					t.Fatalf("n %d: pulse %d is %d, want %d", n, j, iy[j], want)
-				}
-			}
-			if iy[n] != 77 {
-				t.Fatal("wrote past the end")
+func TestPVQLoadAndPulses(t *testing.T) { runTrials(t, 93, 1000, checkPVQLoadAndPulses) }
+
+func checkPVQLoadAndPulses(t *testing.T, r *rand.Rand, trial int) {
+	n := 1 + r.Intn(PVQMaxN)
+	x := make([]float32, n)
+	fillFloat32(r, x, trial%2 == 0)
+	var s PVQSearch
+	for j := range s.X {
+		s.X[j], s.Y[j] = 5, 6
+	}
+	s.Load(x)
+	for j := 0; j < (n+7)&^7; j++ {
+		wx, wy := float32(0), float32(math.Inf(1))
+		if j < n {
+			wx, wy = x[j], 0
+			if wx < 0 {
+				wx = -wx
 			}
 		}
-	})
+		if !sameBits(s.X[j], wx) || !sameBits(s.Y[j], wy) {
+			t.Fatalf("n %d lane %d: %v over %v, want %v over %v", n, j, s.X[j], s.Y[j], wx, wy)
+		}
+	}
+	iy := make([]int32, n+1)
+	iy[n] = 77
+	for j := range x {
+		s.Y[j] = float32(2 * r.Intn(300))
+	}
+	s.Pulses(iy[:n])
+	for j, v := range x {
+		want := int32(s.Y[j]) / 2
+		if v < 0 {
+			want = -want
+		}
+		if iy[j] != want {
+			t.Fatalf("n %d: pulse %d is %d, want %d", n, j, iy[j], want)
+		}
+	}
+	if iy[n] != 77 {
+		t.Fatal("wrote past the end")
+	}
 }
 
 // fftFirst4Reference is the scalar code of the stage: kf_bfly4 for m == 1.
@@ -152,24 +143,21 @@ func fftRadix2Reference(f []float32) {
 	}
 }
 
-func TestFFTSmallStagesMatchReference(t *testing.T) {
-	withPaths(t, func(t *testing.T) {
-		r := rand.New(rand.NewSource(94))
-		for trial := 0; trial < 600; trial++ {
-			groups, size := r.Intn(40), 8+8*(trial%2)
-			got := make([]float32, groups*size+1)
-			fillFloat32(r, got, trial%4 >= 2)
-			want := append([]float32(nil), got...)
-			if size == 8 {
-				FFTFirst4(got, groups)
-				fftFirst4Reference(want[:groups*size])
-			} else {
-				FFTRadix2(got, groups)
-				fftRadix2Reference(want[:groups*size])
-			}
-			if i := sameSlices(got, want); i >= 0 {
-				t.Fatalf("size %d groups %d: float %d is %v, want %v", size, groups, i, got[i], want[i])
-			}
-		}
-	})
+func TestFFTSmallStagesMatchReference(t *testing.T) { runTrials(t, 94, 600, checkFFTSmallStages) }
+
+func checkFFTSmallStages(t *testing.T, r *rand.Rand, trial int) {
+	groups, size := r.Intn(40), 8+8*(trial%2)
+	got := make([]float32, groups*size+1)
+	fillFloat32(r, got, trial%4 >= 2)
+	want := append([]float32(nil), got...)
+	if size == 8 {
+		FFTFirst4(got, groups)
+		fftFirst4Reference(want[:groups*size])
+	} else {
+		FFTRadix2(got, groups)
+		fftRadix2Reference(want[:groups*size])
+	}
+	if i := sameSlices(got, want); i >= 0 {
+		t.Fatalf("size %d groups %d: float %d is %v, want %v", size, groups, i, got[i], want[i])
+	}
 }

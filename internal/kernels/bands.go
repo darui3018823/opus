@@ -8,6 +8,9 @@ const haarGain = float32(0.70710678)
 // without a partner is left alone. dst may be src; a partial overlap is not
 // allowed.
 func Haar(dst, src []float32, stride int) {
+	if stride <= 0 {
+		panic("kernels: bad Haar stride")
+	}
 	n := len(src) / (2 * stride) * (2 * stride)
 	src = src[:n]
 	dst = dst[:n]

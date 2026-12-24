@@ -124,3 +124,52 @@ func TestCombRejectsOverflowingPeriod(t *testing.T) {
 	mustPanic(t, "short output", func() { CombConst(long[21:], long, 20, 12, 15, 1, 1, 1) })
 	CombConst(long[20:], long, 20, 12, 15, 1, 1, 1)
 }
+
+func TestAnalysisKernelsCheckArguments(t *testing.T) {
+	f := func(n int) []float32 { return make([]float32, n) }
+	short := func(name string, fn func()) { t.Helper(); mustPanic(t, name, fn) }
+
+	short("Scale", func() { Scale(f(7), f(8), 1) })
+	short("ScaleInt32", func() { ScaleInt32(f(7), make([]int32, 8), 1) })
+	short("Int16ToFloat32", func() { Int16ToFloat32(f(7), make([]int16, 8)) })
+	short("InterleaveInt16 dst", func() { InterleaveInt16(f(15), make([]int16, 8), make([]int16, 8)) })
+	short("InterleaveInt16 r", func() { InterleaveInt16(f(16), make([]int16, 8), make([]int16, 7)) })
+	short("Haar dst", func() { Haar(f(15), f(16), 1) })
+	for _, stride := range []int{0, -4} {
+		short("Haar stride", func() { Haar(f(16), f(16), stride) })
+	}
+	short("StereoMerge", func() { StereoMerge(f(8), f(7), 1, 1, 1) })
+	short("FFTFirst4", func() { FFTFirst4(f(15), 2) })
+	short("FFTRadix2", func() { FFTRadix2(f(31), 2) })
+	short("DownmixClamp mono", func() { DownmixClamp(f(8), make([]float64, 7), false) })
+	short("DownmixClamp stereo", func() { DownmixClamp(f(8), make([]float64, 15), true) })
+	short("PVQ Load", func() { new(PVQSearch).Load(f(PVQMaxN + 1)) })
+	short("PVQ Pulses", func() { new(PVQSearch).Pulses(make([]int32, PVQMaxN+1)) })
+	short("PVQ Place", func() { new(PVQSearch).Place(PVQMaxN+1, 1, 0, 0) })
+
+	short("LagProducts lag", func() { LagProducts(f(8), f(15), []int{0, 8}, f(2)) })
+	short("LagProducts negative lag", func() { LagProducts(f(8), f(16), []int{-1}, f(1)) })
+	short("LagProducts sums", func() { LagProducts(f(8), f(16), []int{0, 8}, f(1)) })
+	short("LagProducts64", func() { LagProducts64(f(16), f(18), 4, make([]float64, 4)) })
+	short("LPCResidual32", func() { LPCResidual32(f(16), f(19), f(4)) })
+	short("HalfBand2", func() { HalfBand2(f(16), f(31), false) })
+	short("GemmAccum out", func() { GemmAccum(f(7), make([]int8, 64), 8, 8, f(8)) })
+	short("GemmAccum w", func() { GemmAccum(f(8), make([]int8, 63), 8, 8, f(8)) })
+	short("GemmAccum stride", func() { GemmAccum(f(8), make([]int8, 64), 8, -8, f(8)) })
+
+	var b [5]float32
+	short("LTPResidual32 x", func() { LTPResidual32(f(8), f(7), f(12), &b, 1) })
+	short("LTPResidual32 past", func() { LTPResidual32(f(8), f(8), f(11), &b, 1) })
+	var fold FIRFold
+	short("DecimateFold unset", func() { DecimateFold(make([]int16, 4), make([]int32, 64), &fold, 1<<16) })
+	fold.Set(make([]int16, 12), 24)
+	short("DecimateFold buf", func() { DecimateFold(make([]int16, 4), make([]int32, 26), &fold, 1<<16) })
+	short("DecimateFold step", func() { DecimateFold(make([]int16, 4), make([]int32, 64), &fold, -1) })
+	short("PolyQ16", func() { PolyQ16(new([8]int32), new([9]int32), new([9]int32), new([8]int32), 9) })
+	var burg Burg
+	short("Burg subframes", func() { burg.Load(f(500), 100, 5, 16) })
+	short("Burg order", func() { burg.Load(f(100), 100, 1, BurgOrder+1) })
+	short("Burg step", func() { burg.Step(BurgOrder) })
+	short("NLSF order", func() { new(NLSFSearch).Run(new(NLSFShape), NLSFMaxOrder+1) })
+	short("NLSF order", func() { new(NLSFSearch).Run(new(NLSFShape), 2) })
+}

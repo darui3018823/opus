@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/darui3018823/opus/internal/entcode"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // This file is a faithful Go port of the libopus CELT band-quantization decoder
@@ -124,14 +125,14 @@ func cacheSlice(lm, band int) []uint8 {
 
 // ---- vq.c (float) ----
 
-func decodePulses(dec *entcode.Decoder, n, k int) ([]int, float64) {
-	iy := make([]int, n)
+func decodePulses(dec *entcode.Decoder, n, k int) ([]int32, float64) {
+	iy := make([]int32, n)
 	return iy, decodePulsesInto(iy, dec, n, k)
 }
 
 // decodePulsesInto is decodePulses writing the pulse vector into iy (length
 // n) and returning its energy.
-func decodePulsesInto(iy []int, dec *entcode.Decoder, n, k int) float64 {
+func decodePulsesInto(iy []int32, dec *entcode.Decoder, n, k int) float64 {
 	v := cwrsV(n, k)
 	ft := uint32(v)
 	if v > uint64(0xFFFFFFFF) {
@@ -155,7 +156,7 @@ func decodePulsesInto(iy []int, dec *entcode.Decoder, n, k int) float64 {
 	return ryy
 }
 
-func normaliseResidual(iy []int, X []float32, n int, ryy, gain float64) {
+func normaliseResidual(iy []int32, X []float32, n int, ryy, gain float64) {
 	g := float32(gain)
 	if ryy > 0 {
 		sqrtRyy := float32(math.Sqrt(float64(float32(ryy))))
@@ -218,14 +219,14 @@ func expRotation(X []float32, length, dir, stride, k, spread int) {
 	}
 }
 
-func extractCollapseMask(iy []int, n, b int) uint {
+func extractCollapseMask(iy []int32, n, b int) uint {
 	if b <= 1 {
 		return 1
 	}
 	n0 := n / b
 	var mask uint
 	for i := 0; i < b; i++ {
-		tmp := 0
+		var tmp int32
 		for j := 0; j < n0; j++ {
 			tmp |= iy[i*n0+j]
 		}
@@ -237,20 +238,15 @@ func extractCollapseMask(iy []int, n, b int) uint {
 }
 
 func algUnquant(X []float32, n, k, spread, b int, dec *entcode.Decoder, gain float64) uint {
-	var iyBuf [maxPVQN]int
+	var iyBuf [maxPVQN]int32
 	return algUnquantBuf(X, n, k, spread, b, dec, gain, &iyBuf)
 }
 
 // algUnquantBuf is algUnquant decoding the pulse vector into iyBuf (only
 // its first n entries are used, and cwrsi clears them), so a caller can
 // keep the buffer instead of zeroing a new one per band.
-func algUnquantBuf(X []float32, n, k, spread, b int, dec *entcode.Decoder, gain float64, iyBuf *[maxPVQN]int) uint {
-	var iy []int
-	if n <= maxPVQN {
-		iy = iyBuf[:n]
-	} else {
-		iy = make([]int, n)
-	}
+func algUnquantBuf(X []float32, n, k, spread, b int, dec *entcode.Decoder, gain float64, iyBuf *[maxPVQN]int32) uint {
+	iy := iyBuf[:n]
 	ryy := decodePulsesInto(iy, dec, n, k)
 	normaliseResidual(iy, X, n, ryy, gain)
 	expRotation(X, n, -1, b, k, spread)
@@ -1124,9 +1120,9 @@ type quantAllBandsScratch struct {
 	norm    []float32
 	scratch []float32
 	// iy is algUnquant's and algQuant's pulse vector.
-	iy [maxPVQN]int
+	iy [maxPVQN]int32
 	// pvq is op_pvq_search's working storage.
-	pvq pvqSearchScratch
+	pvq kernels.PVQSearch
 	// The theta RDO's range coder snapshots and band copies.
 	encSave, encSave2                    entcode.Encoder
 	xSave, ySave, xSave2, ySave2, nSave2 []float32

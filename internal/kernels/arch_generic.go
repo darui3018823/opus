@@ -56,3 +56,9 @@ func lpcAnalysisArch(out []int16, in []int32, b []int16, length, order int) int 
 func warpedAutocorr4Arch(c, s *[MaxShapeOrder + 1][4]float64, x [][4]float64, order int, warping float64) bool {
 	return false
 }
+
+func hasPVQ() bool { return false }
+
+func pvqPlaceArch(s *PVQSearch, n, pulses int, xy, yy float32) (int, float32, float32) {
+	return pulses, xy, yy
+}

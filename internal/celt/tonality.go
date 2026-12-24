@@ -161,33 +161,20 @@ func downmixAndResample(x []float64, y []float32, S *[3]float32, subframe, offse
 	}
 	tmp := (*scratch)[:subframe]
 	in := x[offset*C : (offset+subframe)*C]
-	if C == 2 {
+	if capSignal {
+		// Cap signal to +6 dBFS to avoid problems in the analysis
+		// (downmix_float only: downmix_int and downmix_int24 sum the
+		// channels uncapped).
+		kernels.DownmixClamp(tmp, in, C == 2)
+	} else if C == 2 {
 		for j := range tmp {
-			v := float32(in[2*j]) * 32768
+			v := float32(float32(in[2*j]) * 32768)
 			v += float32(float32(in[2*j+1]) * 32768)
-			tmp[j] = v
+			tmp[j] = float32(0.5) * v
 		}
 	} else {
 		for j := range tmp {
 			tmp[j] = float32(in[j]) * 32768
-		}
-	}
-	// Cap signal to +6 dBFS to avoid problems in the analysis (downmix_float
-	// only: downmix_int and downmix_int24 sum the channels uncapped).
-	if capSignal {
-		for j, v := range tmp {
-			if v < -65536 {
-				tmp[j] = -65536
-			} else if v > 65536 {
-				tmp[j] = 65536
-			} else if v != v {
-				tmp[j] = 0
-			}
-		}
-	}
-	if C == 2 {
-		for j, v := range tmp {
-			tmp[j] = float32(0.5) * v
 		}
 	}
 	var ret float32

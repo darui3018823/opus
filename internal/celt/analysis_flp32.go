@@ -604,17 +604,8 @@ func spreadingDecision32(X []float32, N0, end, C, M int, average *int, lastDecis
 				continue
 			}
 			x := X[c*N0+M*int(EBands48000[i]):]
-			// Compute rough CDF of |x[j]|. The counts are branch-free: on
-			// audio the comparisons are close to random.
-			var t0, t1, t2 int
-			fN := float32(N)
-			for _, xj := range x[:N] {
-				x2N := float32(xj*xj) * fN
-				t0 += b2i(x2N < 0.25)
-				t1 += b2i(x2N < 0.0625)
-				t2 += b2i(x2N < 0.015625)
-			}
-			tcount := [3]int{t0, t1, t2}
+			// Compute rough CDF of |x[j]|.
+			tcount := kernels.CountBelow(x[:N], float32(N))
 			// Only include four last bands (8 kHz and up).
 			if i > NumBands48000-4 {
 				hfSum += 32 * (tcount[1] + tcount[0]) / N
@@ -864,13 +855,4 @@ func transientBackward2(tmpA, tmpB []float32) (maxA, maxB float32) {
 		}
 	}
 	return maxA, maxB
-}
-
-// b2i returns 1 for true and 0 for false; the compiler emits SETcc.
-func b2i(b bool) int {
-	var i int
-	if b {
-		i = 1
-	}
-	return i
 }

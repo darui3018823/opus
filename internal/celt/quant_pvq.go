@@ -497,19 +497,20 @@ func celtAtan2pNorm(y, x float32) float32 {
 func stereoIthetaF(X, Y []float32, stereo bool, n int) int {
 	var Emid, Eside float32
 	if stereo {
-		for i := 0; i < n; i++ {
-			m := float32(X[i]) + float32(Y[i])
-			s := float32(X[i]) - float32(Y[i])
+		X, Y = X[:n], Y[:n]
+		for i, x := range X {
+			y := Y[i]
+			m := float32(x + y)
+			s := float32(x - y)
 			Emid += float32(m * m)
 			Eside += float32(s * s)
 		}
 	} else {
-		for i := 0; i < n; i++ {
-			x := float32(X[i])
+		// Side by side: every addition of a sum waits for the one before.
+		X, Y = X[:n], Y[:n]
+		for i, x := range X {
+			y := Y[i]
 			Emid += float32(x * x)
-		}
-		for i := 0; i < n; i++ {
-			y := float32(Y[i])
 			Eside += float32(y * y)
 		}
 	}

@@ -20,6 +20,7 @@ func checkPVQPlace(t *testing.T, x []float32, counts []int, pulses int) {
 	t.Helper()
 	n := len(x)
 	var got, want PVQSearch
+	got.Load(x)
 	var xy, yy float32
 	for j, v := range x {
 		c := float32(counts[j])
@@ -29,7 +30,6 @@ func checkPVQPlace(t *testing.T, x []float32, counts []int, pulses int) {
 		yy += float32(c * c)
 	}
 	want = got
-	got.Pad(n)
 	gotYY := got.Place(n, pulses, xy, yy)
 	wantYY := pvqPlaceReference(&want, n, pulses, xy, yy)
 	if !sameBits(gotYY, wantYY) {
@@ -109,8 +109,7 @@ func BenchmarkPVQPlace(b *testing.B) {
 		run := func(name string, f func(*PVQSearch, int, int, float32, float32) float32) {
 			b.Run(name, func(b *testing.B) {
 				for i := 0; i < b.N; i++ {
-					clear(s.Y[:n])
-					s.Pad(n)
+					s.Load(x)
 					f(&s, n, 4, 0, 0)
 				}
 			})

@@ -1,8 +1,6 @@
 package celt
 
 import (
-	"math"
-
 	"github.com/darui3018823/opus/internal/entcode"
 	"github.com/darui3018823/opus/internal/kernels"
 )
@@ -114,20 +112,9 @@ func opPVQSearchScratch(X []float32, iy []int32, k, n int, s *kernels.PVQSearch)
 	x, y := s.X[:n], s.Y[:n]
 	// Equal-length views let the compiler drop the per-element bounds checks.
 	y = y[:len(x)]
-	X, iy = X[:len(x)], iy[:len(x)]
 
 	// Get rid of the sign.
-	// Branch-free: the signs of a band are close to random. Only values
-	// below zero flip (not -0 or NaN), as with "if v < 0 { v = -v }".
-	for j := range x {
-		v := X[j]
-		var neg uint32
-		if v < 0 {
-			neg = 1
-		}
-		x[j] = math.Float32frombits(math.Float32bits(v) ^ neg<<31)
-	}
-	clear(y)
+	s.Load(X[:n])
 
 	pulsesLeft := k
 
@@ -167,18 +154,11 @@ func opPVQSearchScratch(X []float32, iy []int32, k, n int, s *kernels.PVQSearch)
 	}
 
 	if pulsesLeft > 0 {
-		s.Pad(n)
 		yy = s.Place(n, pulsesLeft, xy, yy)
 	}
 
 	// Put the original sign back.
-	for j := range y {
-		var m int32
-		if X[j] < 0 {
-			m = -1
-		}
-		iy[j] = (int32(y[j])>>1 ^ m) - m
-	}
+	s.Pulses(iy[:n])
 	return float64(yy)
 }
 

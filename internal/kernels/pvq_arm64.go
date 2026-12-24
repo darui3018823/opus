@@ -13,3 +13,7 @@ func hasPVQ() bool { return useNEON }
 func pvqPlaceArch(s *PVQSearch, n, pulses int, xy, yy float32) (int, float32, float32) {
 	return pvqPlaceNEON(s, (n+7)/8, pulses, xy, yy)
 }
+
+func pvqLoadArch(s *PVQSearch, x []float32) bool { return false }
+
+func pvqPulsesArch(s *PVQSearch, iy []int32) bool { return false }

@@ -116,3 +116,15 @@ func hasSILKAnalysis() bool { return false }
 func polyQ16Arch(y *[8]int32, p, q *[9]int32, x *[8]int32, dd int) bool { return false }
 
 func burgStepArch(b *Burg, n int) bool { return false }
+
+func fftFirst4Arch(f []float32, groups int) int { return 0 }
+
+func fftRadix2Arch(f []float32, groups int) int { return 0 }
+
+func pvqLoadArch(s *PVQSearch, x []float32) bool { return false }
+
+func pvqPulsesArch(s *PVQSearch, iy []int32) bool { return false }
+
+func countBelowArch(x []float32, scale float32, n *[3]int) int { return 0 }
+
+func downmixClampArch(dst []float32, src []float64, stereo bool) int { return 0 }

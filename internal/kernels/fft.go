@@ -181,3 +181,42 @@ func FFTRadix5Generic(f, t []float32, yaa, ybb [2]float32, m, groups, mm int) {
 		}
 	}
 }
+
+// FFTFirst4 runs the first radix-4 stage (kf_bfly4 with m == 1), without
+// twiddles, on groups of four consecutive complex values.
+func FFTFirst4(f []float32, groups int) {
+	f = f[:8*groups]
+	for f = f[8*fftFirst4Arch(f, groups):]; len(f) >= 8; f = f[8:] {
+		x := f[:8]
+		s0r, s0i := x[0]-x[4], x[1]-x[5]
+		ar, ai := x[0]+x[4], x[1]+x[5]
+		s1r, s1i := x[2]+x[6], x[3]+x[7]
+		dr, di := x[2]-x[6], x[3]-x[7]
+		x[0], x[1] = ar+s1r, ai+s1i
+		x[4], x[5] = ar-s1r, ai-s1i
+		x[2], x[3] = s0r+di, s0i-dr
+		x[6], x[7] = s0r-di, s0i+dr
+	}
+}
+
+// fftTw8 is the real part of the radix-2 stage's twiddles 1 and 3.
+const fftTw8 = float32(0.7071067812)
+
+// FFTRadix2 runs the radix-2 stage that follows a radix-4 one (kf_bfly2,
+// m == 4) on groups of eight consecutive complex values.
+func FFTRadix2(f []float32, groups int) {
+	f = f[:16*groups]
+	for f = f[16*fftRadix2Arch(f, groups):]; len(f) >= 16; f = f[16:] {
+		a, b := f[:8], f[8:16]
+		t := [8]float32{
+			b[0], b[1],
+			(b[2] + b[3]) * fftTw8, (b[3] - b[2]) * fftTw8,
+			b[5], -b[4],
+			(b[7] - b[6]) * fftTw8, -(b[7] + b[6]) * fftTw8,
+		}
+		for i, v := range t {
+			u := a[i]
+			a[i], b[i] = u+v, u-v
+		}
+	}
+}

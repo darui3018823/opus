@@ -32,3 +32,26 @@ func hasPVQ() bool { return useAVX2 }
 func pvqPlaceArch(s *PVQSearch, n, pulses int, xy, yy float32) (int, float32, float32) {
 	return pvqPlaceAVX2(s, (n+7)/8, pulses, xy, yy)
 }
+
+//go:noescape
+func pvqLoadAVX2(s *PVQSearch, x *float32, n int)
+
+//go:noescape
+func pvqPulsesAVX2(s *PVQSearch, iy *int32, n int)
+
+func pvqLoadArch(s *PVQSearch, x []float32) bool {
+	if !useAVX2 {
+		return false
+	}
+	pvqLoadAVX2(s, &x[0], len(x))
+	return true
+}
+
+func pvqPulsesArch(s *PVQSearch, iy []int32) bool {
+	if !useAVX2 {
+		return false
+	}
+	_ = s.Y[len(iy)-1]
+	pvqPulsesAVX2(s, &iy[0], len(iy))
+	return true
+}

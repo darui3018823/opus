@@ -324,3 +324,80 @@ r5block:
 	DECQ DX
 	JNZ  r5group
 	RET
+
+// Signs of (im, -re) for complex values stored as re, im pairs.
+DATA fftConj<>+0(SB)/8, $0x8000000000000000
+DATA fftConj<>+8(SB)/8, $0x8000000000000000
+DATA fftConj<>+16(SB)/8, $0x8000000000000000
+DATA fftConj<>+24(SB)/8, $0x8000000000000000
+GLOBL fftConj<>(SB), RODATA|NOPTR, $32
+
+// The same for the odd complex values only.
+DATA fftConjOdd<>+0(SB)/8, $0
+DATA fftConjOdd<>+8(SB)/8, $0x8000000000000000
+DATA fftConjOdd<>+16(SB)/8, $0
+DATA fftConjOdd<>+24(SB)/8, $0x8000000000000000
+GLOBL fftConjOdd<>(SB), RODATA|NOPTR, $32
+
+DATA fftTw8<>+0(SB)/4, $0x3f3504f3 // float32(0.7071067812)
+GLOBL fftTw8<>(SB), RODATA|NOPTR, $4
+
+// func fftFirst4AVX(f *float32, pairs int)
+//
+// One group per 128-bit lane.
+TEXT ·fftFirst4AVX(SB), NOSPLIT, $0-16
+	MOVQ    f+0(FP), DI
+	MOVQ    pairs+8(FP), CX
+	VMOVUPS fftConjOdd<>(SB), Y7
+
+first4:
+	VMOVUPS    (DI), Y0
+	VMOVUPS    32(DI), Y1
+	VPERM2F128 $0x20, Y1, Y0, Y2    // a0 a1
+	VPERM2F128 $0x31, Y1, Y0, Y3    // a2 a3
+	VADDPS     Y3, Y2, Y4           // a0+a2, a1+a3
+	VSUBPS     Y3, Y2, Y5           // a0-a2, a1-a3
+	VUNPCKLPD  Y5, Y4, Y0           // a0+a2, a0-a2
+	VUNPCKHPD  Y5, Y4, Y1           // a1+a3, a1-a3
+	VPERMILPS  $0xb4, Y1, Y1
+	VXORPS     Y7, Y1, Y1           // a1+a3, (im, -re) of a1-a3
+	VADDPS     Y1, Y0, Y2
+	VSUBPS     Y1, Y0, Y3
+	VPERM2F128 $0x20, Y3, Y2, Y0
+	VPERM2F128 $0x31, Y3, Y2, Y1
+	VMOVUPS    Y0, (DI)
+	VMOVUPS    Y1, 32(DI)
+	ADDQ       $64, DI
+	DECQ       CX
+	JNE        first4
+	VZEROUPPER
+	RET
+
+// func fftRadix2AVX(f *float32, groups int)
+TEXT ·fftRadix2AVX(SB), NOSPLIT, $0-16
+	MOVQ         f+0(FP), DI
+	MOVQ         groups+8(FP), CX
+	VMOVUPS      fftConj<>(SB), Y7
+	VBROADCASTSS fftTw8<>(SB), Y6
+
+radix2:
+	VMOVUPS   (DI), Y0
+	VMOVUPS   32(DI), Y1
+	VPERMILPS $0xb1, Y1, Y2
+	VXORPS    Y7, Y2, Y2         // w = (im, -re), the product with -i
+	VADDPS    Y2, Y1, Y3         // u = (re+im, im-re)
+	VPERMILPS $0xb1, Y3, Y4
+	VXORPS    Y7, Y4, Y4         // (im-re, -(re+im))
+	VBLENDPS  $0xf0, Y4, Y3, Y3
+	VMULPS    Y6, Y3, Y3
+	VBLENDPS  $0xf0, Y2, Y1, Y1  // b0 . w2 .
+	VBLENDPS  $0xcc, Y3, Y1, Y1  // b0 u1*tw w2 u3*tw
+	VADDPS    Y1, Y0, Y2
+	VSUBPS    Y1, Y0, Y3
+	VMOVUPS   Y2, (DI)
+	VMOVUPS   Y3, 32(DI)
+	ADDQ      $64, DI
+	DECQ      CX
+	JNE       radix2
+	VZEROUPPER
+	RET

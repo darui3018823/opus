@@ -179,3 +179,98 @@ out:
 	VMOVSS X1, yyOut+44(FP)
 	VZEROUPPER
 	RET
+
+// Eight lanes loaded at offset 32-4*k have the first k set.
+DATA pvqLanes<>+0(SB)/8, $-1
+DATA pvqLanes<>+8(SB)/8, $-1
+DATA pvqLanes<>+16(SB)/8, $-1
+DATA pvqLanes<>+24(SB)/8, $-1
+DATA pvqLanes<>+32(SB)/8, $0
+DATA pvqLanes<>+40(SB)/8, $0
+DATA pvqLanes<>+48(SB)/8, $0
+DATA pvqLanes<>+56(SB)/8, $0
+GLOBL pvqLanes<>(SB), RODATA|NOPTR, $64
+
+DATA pvqInf<>+0(SB)/4, $0x7f800000
+GLOBL pvqInf<>(SB), RODATA|NOPTR, $4
+
+// func pvqLoadAVX2(s *PVQSearch, x *float32, n int)
+TEXT ·pvqLoadAVX2(SB), NOSPLIT, $0-24
+	MOVQ   s+0(FP), DI
+	MOVQ   x+8(FP), SI
+	MOVQ   n+16(FP), CX
+	VXORPS Y7, Y7, Y7
+	SUBQ   $8, CX
+	JLT    loadtail
+
+loadblock:
+	VMOVUPS (SI), Y0
+	VCMPPS  $1, Y7, Y0, Y1  // x < 0
+	VPSLLD  $31, Y1, Y2
+	VXORPS  Y2, Y0, Y0
+	VMOVUPS Y0, (DI)
+	VMOVUPS Y7, 704(DI)
+	VMOVDQU Y1, 1408(DI)
+	ADDQ    $32, SI
+	ADDQ    $32, DI
+	SUBQ    $8, CX
+	JGE     loadblock
+
+loadtail:
+	ADDQ         $8, CX
+	JEQ          loaddone
+	LEAQ         pvqLanes<>+32(SB), R8
+	SHLQ         $2, CX
+	SUBQ         CX, R8
+	VMOVDQU      (R8), Y3
+	VBROADCASTSS pvqInf<>(SB), Y4
+	VMASKMOVPS   (SI), Y3, Y0
+	VCMPPS       $1, Y7, Y0, Y1
+	VPSLLD       $31, Y1, Y2
+	VXORPS       Y2, Y0, Y0
+	VANDNPS      Y4, Y3, Y4      // infinity in the lanes after x
+	VMOVUPS      Y0, (DI)
+	VMOVUPS      Y4, 704(DI)
+	VMOVDQU      Y1, 1408(DI)
+
+loaddone:
+	VZEROUPPER
+	RET
+
+// func pvqPulsesAVX2(s *PVQSearch, iy *int32, n int)
+TEXT ·pvqPulsesAVX2(SB), NOSPLIT, $0-24
+	MOVQ s+0(FP), SI
+	MOVQ iy+8(FP), DI
+	MOVQ n+16(FP), CX
+	SUBQ $8, CX
+	JLT  pulsetail
+
+pulseblock:
+	VCVTTPS2DQ 704(SI), Y0
+	VMOVDQU    1408(SI), Y1
+	VPSRAD     $1, Y0, Y0
+	VPXOR      Y1, Y0, Y0
+	VPSUBD     Y1, Y0, Y0
+	VMOVDQU    Y0, (DI)
+	ADDQ       $32, SI
+	ADDQ       $32, DI
+	SUBQ       $8, CX
+	JGE        pulseblock
+
+pulsetail:
+	ADDQ       $8, CX
+	JEQ        pulsedone
+	LEAQ       pvqLanes<>+32(SB), R8
+	SHLQ       $2, CX
+	SUBQ       CX, R8
+	VMOVDQU    (R8), Y3
+	VCVTTPS2DQ 704(SI), Y0
+	VMOVDQU    1408(SI), Y1
+	VPSRAD     $1, Y0, Y0
+	VPXOR      Y1, Y0, Y0
+	VPSUBD     Y1, Y0, Y0
+	VPMASKMOVD Y0, Y3, (DI)
+
+pulsedone:
+	VZEROUPPER
+	RET

@@ -1,5 +1,7 @@
 package silk
 
+import "github.com/darui3018823/opus/internal/kernels"
+
 // SILK encoder front end (silk/enc_API.c, silk/resampler.c,
 // silk/float/encode_frame_FLP.c): libopus converts the Opus-layer float input
 // to int16 (RES2INT16 = FLOAT2INT16), runs it through silk_resampler — whose
@@ -66,6 +68,37 @@ func Float2Int16Sample(v float64) int16 {
 	return int16(silkFloat2Int(x))
 }
 
+// pcmBlock is the block size of the conversions below, whose intermediate
+// samples stay on the stack.
+const pcmBlock = 256
+
+// Float2Int16s sets dst[i] = Float2Int16Sample(src[i]) for i < len(src). src
+// must not hold NaN.
+func Float2Int16s(dst []int16, src []float64) {
+	var f [pcmBlock]float32
+	for len(src) > 0 {
+		n := min(len(src), pcmBlock)
+		kernels.Float64sToFloat32s(f[:n], src[:n])
+		kernels.Float32ToInt16(dst[:n], f[:n])
+		dst, src = dst[n:], src[n:]
+	}
+}
+
+// int16GridInto sets dst[i] = Float2Int16Sample(src[i])/32768 for
+// i < len(src).
+func int16GridInto(dst, src []float64) {
+	var f [pcmBlock]float32
+	var q [pcmBlock]int16
+	for len(src) > 0 {
+		n := min(len(src), pcmBlock)
+		kernels.Float64sToFloat32s(f[:n], src[:n])
+		kernels.Float32ToInt16(q[:n], f[:n])
+		kernels.Int16ToFloat32(f[:n], q[:n])
+		kernels.Float32sToFloat64s(dst[:n], f[:n])
+		dst, src = dst[n:], src[n:]
+	}
+}
+
 // frontEndFrame quantises one input frame to the int16 grid and delays it
 // through the front-end delay line, returning the frame the VAD sees and the
 // coder pushes into x_buf. Values stay in [-1,1] (int16 / 32768).
@@ -81,9 +114,7 @@ func (e *Encoder) frontEndFrame(input []float64, mono bool) []float64 {
 		// q is consumed below.
 		q = scratchSlice(&e.frontEndScratch, n)
 	}
-	for i, v := range input {
-		q[i] = float64(Float2Int16Sample(v)) / 32768
-	}
+	int16GridInto(q, input)
 	if d == 0 {
 		return q
 	}

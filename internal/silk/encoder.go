@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/darui3018823/opus/internal/entcode"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // RateMode describes the packet-size contract supplied by the top-level Opus
@@ -25,9 +26,9 @@ type Encoder struct {
 	pulseBlocks []pulseBlock
 	// nsqScratch holds silkNSQDelDec's work buffers.
 	nsqScratch nsqWorkBuffers
-	// lpcInPreScratch and lpcInScaled are analyzeNLSF's LPC_in_pre buffers,
+	// lpcInPreScratch holds the LPC_in_pre buffers of the current frame,
 	// fully rewritten on each use.
-	lpcInPreScratch, lpcInScaled []float64
+	lpcInPreScratch lpcInPreScratch
 	// frontEndScratch is frontEndFrame's quantised input before the delay,
 	// frontEndOut its result (valid until the next frontEndFrame call) and
 	// monoFrameRows the per-frame copies of a mono packet.
@@ -101,7 +102,7 @@ type Encoder struct {
 	lpcState            []int32   // Encoder-side LPC synthesis state, Q14
 	ltpState            []int32   // Encoder-side LTP output history, Q0
 	nsq                 silkNSQState
-	nsqDelDec           [4]nsqDelayedDecision
+	nsqDelDec           kernels.NSQDelDec
 	nsqSeed             int32 // winning del-dec seed (silk_NSQ_del_dec writes this back to the bitstream)
 	lastFinalRange      uint32
 	// useTrellisNSQ enables the FLP noise-shape analysis + delayed-decision
@@ -302,14 +303,15 @@ type lpcBurgDomain struct {
 // encoderFrameScratch holds the noise-shape, LPC_in_pre and process_gains
 // working buffers of one frame.
 type encoderFrameScratch struct {
-	nsX, nsPitchRes                []float64
-	nsPitchL                       []int
-	lpcInPreIn, lpcInPre, pgScaled []float64
-	pgA                            [2][silkMaxLPCOrder]float64
-	nsqX16                         []int16
-	vadX16                         []int16
-	xq32                           []int32
-	nsqPulses                      []int16
+	nsX, nsPitchRes []float64
+	nsPitchL        []int
+	lpcInPreIn      []float64
+	nsWindow        sineWindow32
+	pgA             [2][silkMaxLPCOrder]float64
+	nsqX16          []int16
+	vadX16          []int16
+	xq32            []int32
+	nsqPulses       []int16
 }
 
 type encoderFrameState struct {
@@ -967,7 +969,7 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 			invGains[k] = f32(1.0 / e.pendingShape32.gains[k])
 		}
 		codingQuality := e.pendingShape32.codingQuality
-		domainConfig = []lpcInPreConfig{{
+		cfg := lpcInPreConfig{
 			input:           e.lpcInPreInputInto(&e.frameScratch.lpcInPreIn, signal),
 			subframeLengths: equalSubframeLengths(e.frameSize, e.nSubframes),
 			invGains:        invGains,
@@ -976,7 +978,13 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 			ltpPredCodGain:  ltpPredCodGain,
 			codingQuality:   codingQuality,
 			voiced:          signalType == SignalTypeVoiced,
-		}}
+		}
+		// silk_find_LPC_FLP runs on LPC_in_pre in int16 scale; Burg's
+		// absolute 1e-9f regulariser makes the analysis scale-dependent,
+		// so present the same values libopus sees.
+		cfg.lpcInPre = buildLPCInPre32(&e.lpcInPreScratch, cfg.input, 32768, cfg.subframeLengths, cfg.invGains,
+			cfg.ltpCoefs, cfg.pitchLags, e.lpcOrder, cfg.voiced)
+		domainConfig = []lpcInPreConfig{cfg}
 	}
 	nlsf := e.analyzeNLSF(signal, cb, signalType, domainConfig...)
 	if len(domainConfig) == 0 {
@@ -1945,7 +1953,7 @@ func (e *Encoder) analyzeNLSF(signal []float64, cb *nlsfCBParams, signalType int
 		}
 	}
 
-	x := signal
+	var x []float32
 	subfrLength := len(signal)
 	nbSubfr := 1
 	minInvGain := lpcMinInvGain(0, 1, e.firstFrameAfterReset)
@@ -1953,11 +1961,7 @@ func (e *Encoder) analyzeNLSF(signal []float64, cb *nlsfCBParams, signalType int
 
 	if len(preConfig) > 0 {
 		cfg := preConfig[0]
-		input := signal
-		if len(cfg.input) > 0 {
-			input = cfg.input
-		}
-		lpcInPre := buildLPCInPreInto(&e.lpcInPreScratch, input, cfg.subframeLengths, cfg.invGains, cfg.ltpCoefs, cfg.pitchLags, cb.order, cfg.voiced)
+		lpcInPre := cfg.lpcInPre
 		if len(cfg.subframeLengths) > 0 && len(lpcInPre) > 0 {
 			sfLen := cfg.subframeLengths[0] + cb.order
 			uniform := sfLen > cb.order
@@ -1968,13 +1972,7 @@ func (e *Encoder) analyzeNLSF(signal []float64, cb *nlsfCBParams, signalType int
 				}
 			}
 			if uniform && len(lpcInPre) >= sfLen*len(cfg.subframeLengths) {
-				// silk_find_LPC_FLP runs on LPC_in_pre in int16 scale; Burg's
-				// absolute 1e-9f regulariser makes the analysis scale-dependent,
-				// so present the same values libopus sees.
-				x = scratchSlice(&e.lpcInScaled, len(lpcInPre))
-				for i, v := range lpcInPre {
-					x[i] = v * 32768
-				}
+				x = lpcInPre
 				subfrLength = sfLen
 				nbSubfr = len(cfg.subframeLengths)
 				minInvGain = lpcMinInvGain(cfg.ltpPredCodGain, cfg.codingQuality, e.firstFrameAfterReset)
@@ -1983,7 +1981,11 @@ func (e *Encoder) analyzeNLSF(signal []float64, cb *nlsfCBParams, signalType int
 		}
 	}
 
-	targetNLSFQ15, interpFactor := silkFindLPCFLP(x, minInvGain, subfrLength, nbSubfr, cb.order, useInterpolated, e.firstFrameAfterReset, e.prevNLSFQ15)
+	if x == nil {
+		x = float32Copy(&e.lpcInPreScratch.x, signal)
+	}
+
+	targetNLSFQ15, interpFactor := silkFindLPCF32(x, minInvGain, subfrLength, nbSubfr, cb.order, useInterpolated, e.firstFrameAfterReset, e.prevNLSFQ15)
 	e.traceNLSFTargetQ15 = append(e.traceNLSFTargetQ15[:0], targetNLSFQ15...)
 	e.traceMinInvGain = minInvGain
 	cb1Idx, rawIdx, nlsfQ15, predCoefQ12 := e.silkProcessNLSFs(cb, targetNLSFQ15, e.prevNLSFQ15, interpFactor, signalType)

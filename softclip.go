@@ -1,6 +1,10 @@
 package opus
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // SoftClipFloat32 applies libopus-style soft clipping (opus_pcm_soft_clip) to
 // interleaved float PCM in place, folding samples outside [-1, 1] back into
@@ -134,13 +138,8 @@ func softClipIsIdentity(pcm, mem []float32) bool {
 			return false
 		}
 	}
-	for _, v := range pcm {
-		// NaN fails this test too and takes the full path.
-		if !(v >= -1 && v <= 1) {
-			return false
-		}
-	}
-	return true
+	// NaN fails this test too and takes the full path.
+	return kernels.WithinUnit(pcm)
 }
 
 func abs32(v float32) float32 {

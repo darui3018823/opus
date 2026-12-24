@@ -258,43 +258,12 @@ func opusBfly2(fout []opusComplex, m, groups int) {
 	if m != 4 {
 		panic("opus FFT radix-2 stage requires m=4")
 	}
-	const tw = float32(0.7071067812)
-	for group := 0; group < groups; group++ {
-		base := group * 8
-		for j := 0; j < 4; j++ {
-			a := fout[base+j]
-			b := fout[base+4+j]
-			var t opusComplex
-			switch j {
-			case 0:
-				t = b
-			case 1:
-				t = opusComplex{r: (b.r + b.i) * tw, i: (b.i - b.r) * tw}
-			case 2:
-				t = opusComplex{r: b.i, i: -b.r}
-			case 3:
-				t = opusComplex{r: (b.i - b.r) * tw, i: -(b.i + b.r) * tw}
-			}
-			fout[base+j] = opusCAdd(a, t)
-			fout[base+4+j] = opusCSub(a, t)
-		}
-	}
+	kernels.FFTRadix2(floats(fout), groups)
 }
 
 func (p *opusFFTPlan) bfly4(fout []opusComplex, fstride, m, groups, mm int) {
 	if m == 1 {
-		for group := 0; group < groups; group++ {
-			base := group * 4
-			a0, a1, a2, a3 := fout[base], fout[base+1], fout[base+2], fout[base+3]
-			s0 := opusCSub(a0, a2)
-			a0 = opusCAdd(a0, a2)
-			s1 := opusCAdd(a1, a3)
-			fout[base] = opusCAdd(a0, s1)
-			fout[base+2] = opusCSub(a0, s1)
-			s1 = opusCSub(a1, a3)
-			fout[base+1] = opusComplex{r: s0.r + s1.i, i: s0.i - s1.r}
-			fout[base+3] = opusComplex{r: s0.r - s1.i, i: s0.i + s1.r}
-		}
+		kernels.FFTFirst4(floats(fout), groups)
 		return
 	}
 	for group := 0; group < groups; group++ {

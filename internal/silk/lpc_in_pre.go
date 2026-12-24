@@ -1,6 +1,10 @@
 package silk
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 const (
 	maxPredictionPowerGain           = 1e4
@@ -16,6 +20,8 @@ type lpcInPreConfig struct {
 	ltpPredCodGain  float64
 	codingQuality   float64
 	voiced          bool
+	// lpcInPre is LPC_in_pre in int16 scale, built from the fields above.
+	lpcInPre []float32
 }
 
 func lpcMinInvGain(ltpPredCodGain, codingQuality float64, firstFrameAfterReset bool) float64 {
@@ -34,89 +40,89 @@ func lpcMinInvGain(ltpPredCodGain, codingQuality float64, firstFrameAfterReset b
 	return f32(g / denom)
 }
 
+// lpcInPreScratch holds the buffers of buildLPCInPre32.
+type lpcInPreScratch struct {
+	x, out []float32
+}
+
 // buildLPCInPre builds the input domain used by libopus find_LPC_FLP. The input
 // x is preceding history followed by the current frame; each output subframe is
 // order warm-up samples plus the subframe, scaled by the matching inverse gain.
 func buildLPCInPre(x []float64, subframeLengths []int, invGains []float64, ltpCoefs [][]float64, pitchLags []int, order int, voiced bool) []float64 {
-	return buildLPCInPreInto(nil, x, subframeLengths, invGains, ltpCoefs, pitchLags, order, voiced)
+	pre := buildLPCInPre32(new(lpcInPreScratch), x, 1, subframeLengths, invGains, ltpCoefs, pitchLags, order, voiced)
+	if pre == nil {
+		return nil
+	}
+	out := make([]float64, len(pre))
+	kernels.Float32sToFloat64s(out, pre)
+	return out
 }
 
-// buildLPCInPreInto is buildLPCInPre writing into *buf (grown as needed);
-// a nil buf allocates. The result aliases *buf.
-func buildLPCInPreInto(buf *[]float64, x []float64, subframeLengths []int, invGains []float64, ltpCoefs [][]float64, pitchLags []int, order int, voiced bool) []float64 {
-	if order < 0 {
-		order = 0
-	}
-	frameLen := 0
+// buildLPCInPre32 is buildLPCInPre in silk_float, with x multiplied by scale,
+// a power of two, first. The result lives in s.
+func buildLPCInPre32(s *lpcInPreScratch, x []float64, scale float32, subframeLengths []int, invGains []float64, ltpCoefs [][]float64, pitchLags []int, order int, voiced bool) []float32 {
+	order = max(order, 0)
+	frameLen, maxLag := 0, 0
 	for _, n := range subframeLengths {
-		if n > 0 {
-			frameLen += n
-		}
+		frameLen += max(n, 0)
 	}
 	if frameLen == 0 {
 		return nil
 	}
-	frameStart := len(x) - frameLen
-	if frameStart < 0 {
-		frameStart = 0
-	}
-	outLen := frameLen + order*len(subframeLengths)
-	var out []float64
-	if buf == nil {
-		out = make([]float64, outLen)
-	} else {
-		out = scratchSlice(buf, outLen)
-	}
-	dst := 0
-	cum := 0
-	for sf, subLen := range subframeLengths {
-		if subLen < 0 {
-			subLen = 0
+	if voiced {
+		for _, lag := range pitchLags {
+			maxLag = max(maxLag, lag)
 		}
+	}
+	// Samples outside of x read as zero: before it down to the largest lag
+	// of the first warm-up, after it for the two taps ahead of a short lag.
+	frameStart := max(len(x)-frameLen, 0)
+	lead := max(order+maxLag+ltpOrder/2-frameStart, 0)
+	need := lead + max(len(x), frameStart+frameLen) + ltpOrder/2
+	if cap(s.x) < need {
+		s.x = make([]float32, need)
+	}
+	x32 := s.x[:need]
+	clear(x32[:lead])
+	clear(x32[lead+len(x):])
+	kernels.Float64sToFloat32s(x32[lead:lead+len(x)], x)
+	if scale != 1 {
+		kernels.Scale(x32, x32, scale)
+	}
+
+	outLen := frameLen + order*len(subframeLengths)
+	if cap(s.out) < outLen {
+		s.out = make([]float32, outLen)
+	}
+	s.out = s.out[:outLen]
+	out := s.out
+	pos := lead + frameStart - order
+	for sf, subLen := range subframeLengths {
+		subLen = max(subLen, 0)
+		n := subLen + order
 		invGain := float32(1.0)
 		if sf < len(invGains) && invGains[sf] != 0 {
 			invGain = float32(invGains[sf])
 		}
-		xPtr := frameStart + cum - order
-		if !voiced {
-			for i := 0; i < subLen+order; i++ {
-				out[dst+i] = float64(float32(sampleAt(x, xPtr+i)) * invGain)
-			}
-		} else {
-			lag := 0
-			if sf < len(pitchLags) {
-				lag = pitchLags[sf]
-			}
-			coefs := []float64(nil)
-			if sf < len(ltpCoefs) {
-				coefs = ltpCoefs[sf]
-			}
-			for i := 0; i < subLen+order; i++ {
-				v := float32(sampleAt(x, xPtr+i))
-				if lag > 0 {
-					lagPtr := xPtr - lag + i
-					for j := 0; j < ltpOrder; j++ {
-						b := float32(0.0)
-						if j < len(coefs) {
-							b = float32(coefs[j])
-						}
-						v -= float32(b * float32(sampleAt(x, lagPtr+ltpOrder/2-j)))
-					}
-				}
-				out[dst+i] = float64(v * invGain)
-			}
+		lag := 0
+		if voiced && sf < len(pitchLags) {
+			lag = pitchLags[sf]
 		}
-		dst += subLen + order
-		cum += subLen
+		if lag > 0 {
+			var b [ltpOrder]float32
+			if sf < len(ltpCoefs) {
+				for j := range min(ltpOrder, len(ltpCoefs[sf])) {
+					b[j] = float32(ltpCoefs[sf][j])
+				}
+			}
+			kernels.LTPResidual32(out[:n], x32[pos:], x32[pos-lag-ltpOrder/2:], &b, invGain)
+		} else {
+			kernels.Scale(out[:n], x32[pos:pos+n], invGain)
+		}
+		out = out[n:]
+		pos += subLen
 	}
-	return out
-}
-
-func sampleAt(x []float64, idx int) float64 {
-	if idx < 0 || idx >= len(x) {
-		return 0
-	}
-	return x[idx]
+	return s.out
 }
 
 func equalSubframeLengths(frameSize, nSubframes int) []int {

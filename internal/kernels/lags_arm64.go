@@ -1,0 +1,48 @@
+//go:build arm64 && go1.27 && !purego
+
+package kernels
+
+//go:noescape
+func lag8NEON(x, y *float32, lags *int, blocks int, sums *float32)
+
+//go:noescape
+func lag64x4NEON(x, y *float32, groups int, sums *float64)
+
+//go:noescape
+func lpcRes16NEON(dst, s, coef *float32, order, blocks int)
+
+func lagProductsArch(x, y []float32, lags []int, sums []float32) int {
+	blocks := len(x) / 4
+	if !useNEON || blocks == 0 {
+		return 0
+	}
+	for k := 0; k < len(lags); k += lagGroup {
+		l, s, m := lagPad(lags[k:], sums[k:])
+		lag8NEON(&x[0], &y[0], &l[0], blocks, &s[0])
+		if m > 8 {
+			lag8NEON(&x[0], &y[0], &l[8], blocks, &s[8])
+		}
+		copy(sums[k:], s[:m])
+	}
+	return blocks * 4
+}
+
+func lagProducts64Arch(x, y []float32, groups int, sums []float64) int {
+	if !useNEON {
+		return 0
+	}
+	k := 0
+	for ; k+4 <= len(sums); k += 4 {
+		lag64x4NEON(&x[0], &y[k], groups, &sums[k])
+	}
+	return k
+}
+
+func lpcResidual32Arch(dst, s, coef []float32) int {
+	blocks := len(dst) / 16
+	if !useNEON || blocks == 0 {
+		return 0
+	}
+	lpcRes16NEON(&dst[0], &s[len(coef)], &coef[0], len(coef), blocks)
+	return blocks * 16
+}

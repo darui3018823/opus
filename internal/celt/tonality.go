@@ -4,6 +4,7 @@ import (
 	"math"
 
 	"github.com/darui3018823/opus/internal/dsp"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // Float32-faithful port of the libopus 1.6.1 tonality / music analysis
@@ -52,16 +53,16 @@ type TonalityAnalysis struct {
 	// integerInput selects downmix_int / downmix_int24 (opus_encode,
 	// opus_encode24) over downmix_float: no +6 dBFS cap.
 	integerInput     bool
-	angle            [240]float32
-	dAngle           [240]float32
-	d2Angle          [240]float32
+	bins             kernels.TonalBins
 	inmem            [analysisBufSize]float32
 	memFill          int
 	prevBandTonality [analysisNBTBands]float32
 	prevTonality     float32
 	prevBandwidth    int
 	e                [analysisNBFrames][analysisNBTBands]float32
+	sqrtE            [analysisNBFrames][analysisNBTBands]float32 // float32(sqrt(e))
 	logE             [analysisNBFrames][analysisNBTBands]float32
+	logDist          [analysisNBFrames][analysisNBFrames]float32 // squared distances between logE's rows
 	lowE             [analysisNBTBands]float32
 	highE            [analysisNBTBands]float32
 	meanE            [analysisNBTBands + 1]float32
@@ -81,8 +82,7 @@ type TonalityAnalysis struct {
 	rnnState         [analysisMaxNeurons]float32
 	downmixState     [3]float32
 	info             [analysisDetectSize]AnalysisInfo
-	fftRe, fftIm     []float32
-	tonality, noisin []float32
+	fftRe, fftIm     [480]float32
 	dmTmp            []float32 // downmix scratch
 }
 
@@ -96,12 +96,7 @@ func NewTonalityAnalysis(fs int) *TonalityAnalysis {
 
 // Reset is tonality_analysis_reset: everything but the sample rate.
 func (t *TonalityAnalysis) Reset() {
-	fs := t.fs
-	*t = TonalityAnalysis{fs: fs}
-	t.fftRe = make([]float32, 480)
-	t.fftIm = make([]float32, 480)
-	t.tonality = make([]float32, 240)
-	t.noisin = make([]float32, 240)
+	*t = TonalityAnalysis{fs: t.fs}
 }
 
 // Initialized reports whether the analysis has consumed input since the
@@ -165,30 +160,21 @@ func downmixAndResample(x []float64, y []float32, S *[3]float32, subframe, offse
 		*scratch = make([]float32, 4*subframe)
 	}
 	tmp := (*scratch)[:subframe]
-	for j := 0; j < subframe; j++ {
-		tmp[j] = float32(x[(j+offset)*C]) * 32768
-	}
-	for c := 1; c < C; c++ {
-		for j := 0; j < subframe; j++ {
-			tmp[j] += float32(float32(x[(j+offset)*C+c]) * 32768)
+	in := x[offset*C : (offset+subframe)*C]
+	if capSignal {
+		// Cap signal to +6 dBFS to avoid problems in the analysis
+		// (downmix_float only: downmix_int and downmix_int24 sum the
+		// channels uncapped).
+		kernels.DownmixClamp(tmp, in, C == 2)
+	} else if C == 2 {
+		for j := range tmp {
+			v := float32(float32(in[2*j]) * 32768)
+			v += float32(float32(in[2*j+1]) * 32768)
+			tmp[j] = float32(0.5) * v
 		}
-	}
-	// Cap signal to +6 dBFS to avoid problems in the analysis (downmix_float
-	// only: downmix_int and downmix_int24 sum the channels uncapped).
-	for j := 0; j < subframe && capSignal; j++ {
-		if tmp[j] < -65536 {
-			tmp[j] = -65536
-		}
-		if tmp[j] > 65536 {
-			tmp[j] = 65536
-		}
-		if tmp[j] != tmp[j] {
-			tmp[j] = 0
-		}
-	}
-	if C == 2 {
-		for j := 0; j < subframe; j++ {
-			tmp[j] = float32(0.5) * tmp[j]
+	} else {
+		for j := range tmp {
+			tmp[j] = float32(in[j]) * 32768
 		}
 	}
 	var ret float32
@@ -210,60 +196,14 @@ func downmixAndResample(x []float64, y []float32, S *[3]float32, subframe, offse
 	return ret
 }
 
-// fastAtan2f is libopus fast_atan2f.
-func fastAtan2f(y, x float32) float32 {
-	const (
-		cA = float32(0.43157974)
-		cB = float32(0.67848403)
-		cC = float32(0.08595542)
-		cE = float32(math.Pi / 2)
-	)
-	x2 := float32(x * x)
-	y2 := float32(y * y)
-	// For very small values, we don't care about the answer, so we can just
-	// return 0.
-	if x2+y2 < 1e-18 {
-		return 0
-	}
-	if x2 < y2 {
-		den := float32(float32(y2+float32(cB*x2)) * float32(y2+float32(cC*x2)))
-		s := cE
-		if y < 0 {
-			s = -cE
-		}
-		return float32(float32(float32(-x*y)*float32(y2+float32(cA*x2)))/den) + s
-	}
-	den := float32(float32(x2+float32(cB*y2)) * float32(x2+float32(cC*y2)))
-	s := cE
-	if y < 0 {
-		s = -cE
-	}
-	t := float32(0)
-	if float32(x*y) < 0 {
-		t = -cE
-	} else {
-		t = cE
-	}
-	return float32(float32(float32(float32(x*y)*float32(x2+float32(cA*y2)))/den)+s) - t
-}
-
-// float2int is libopus float2int (lrintf / cvtss2si): round to nearest,
-// ties to even.
-func float2int(x float32) int {
-	return int(math.RoundToEven(float64(x)))
-}
-
 func isDigitalSilence32(pcm []float32, lsbDepth int) bool {
-	var sampleMax float32
+	limit := float32(1) / float32(int32(1)<<uint(lsbDepth))
 	for _, v := range pcm {
-		if v < 0 {
-			v = -v
-		}
-		if v > sampleMax {
-			sampleMax = v
+		if v > limit || v < -limit {
+			return false
 		}
 	}
-	return sampleMax <= float32(1)/float32(int32(1)<<uint(lsbDepth))
+	return true
 }
 
 // tonalityAnalysis is tonality_analysis for one 20 ms (at the input rate)
@@ -271,18 +211,11 @@ func isDigitalSilence32(pcm []float32, lsbDepth int) bool {
 func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbDepth int) {
 	const N = 480
 	const N2 = 240
-	A := t.angle[:]
-	dA := t.dAngle[:]
-	d2A := t.d2Angle[:]
-	tonality := t.tonality
-	noisiness := t.noisin
 	var bandTonality [analysisNBTBands]float32
 	var logE [analysisNBTBands]float32
 	var BFCC [8]float32
 	var features [25]float32
-	pi4 := float32(math.Pi * math.Pi * math.Pi * math.Pi)
 	var slope float32
-	var tonality2 [240]float32
 	var midE [8]float32
 	var bandLog2 [analysisNBTBands + 1]float32
 	var leakageFrom, leakageTo [analysisNBTBands + 1]float32
@@ -322,7 +255,7 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 	}
 	isSilence := isDigitalSilence32(t.inmem[:], lsbDepth)
 
-	re, im := t.fftRe, t.fftIm
+	re, im := &t.fftRe, &t.fftIm
 	for i := 0; i < N2; i++ {
 		w := analysisWindow[i]
 		re[i] = float32(w * t.inmem[i])
@@ -344,53 +277,13 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 		*info = t.info[prevPos]
 		return
 	}
-	dsp.OpusFFTScaled32(re, im)
+	dsp.OpusFFTScaled32(re[:], im[:])
 	if re[0] != re[0] {
 		info.Valid = false
 		return
 	}
-	halfOverPi := float32(0.5 / math.Pi)
-	for i := 1; i < N2; i++ {
-		X1r := re[i] + re[N-i]
-		X1i := im[i] - im[N-i]
-		X2r := im[i] + im[N-i]
-		X2i := re[N-i] - re[i]
-
-		angle := float32(halfOverPi * fastAtan2f(X1i, X1r))
-		dAngle := angle - A[i]
-		d2Angle := dAngle - dA[i]
-
-		angle2 := float32(halfOverPi * fastAtan2f(X2i, X2r))
-		dAngle2 := angle2 - angle
-		d2Angle2 := dAngle2 - dAngle
-
-		mod1 := d2Angle - float32(float2int(d2Angle))
-		noisiness[i] = abs32(mod1)
-		mod1 = float32(mod1 * mod1)
-		mod1 = float32(mod1 * mod1)
-
-		mod2 := d2Angle2 - float32(float2int(d2Angle2))
-		noisiness[i] += abs32(mod2)
-		mod2 = float32(mod2 * mod2)
-		mod2 = float32(mod2 * mod2)
-
-		avgMod := float32(float32(0.25) * float32(float32(d2A[i]+mod1)+float32(2*mod2)))
-		// This introduces an extra delay of 2 frames in the detection.
-		tonality[i] = float32(float32(1)/(1+float32(float32(float32(40*16)*pi4)*avgMod))) - float32(0.015)
-		// No delay on this detection, but it's less reliable.
-		tonality2[i] = float32(float32(1)/(1+float32(float32(float32(40*16)*pi4)*mod2))) - float32(0.015)
-
-		A[i] = angle2
-		dA[i] = dAngle2
-		d2A[i] = mod2
-	}
-	for i := 2; i < N2-1; i++ {
-		tt := tonality2[i]
-		if m := max32(tonality2[i-1], tonality2[i+1]); m < tt {
-			tt = m
-		}
-		tonality[i] = float32(float32(0.9) * max32(tonality[i], tt-float32(0.1)))
-	}
+	kernels.TonalPhase(&t.bins, re, im)
+	kernels.TonalEnergy(&t.bins, re, im)
 	var frameTonality, maxFrameTonality float32
 	info.Activity = 0
 	var frameNoisiness, frameStationarity float32
@@ -401,9 +294,6 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 		}
 	}
 	var relativeE, frameLoudness float32
-	binEnergy := func(i int) float32 {
-		return float32(float32(float32(re[i]*re[i])+float32(re[N-i]*re[N-i]))+float32(im[i]*im[i])) + float32(im[N-i]*im[N-i])
-	}
 	const scaleEner = float32(1.0 / 32768 / 32768)
 	// The energy of the very first band is special because of DC.
 	{
@@ -411,31 +301,54 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 		X2r := float32(2 * im[0])
 		E := float32(X1r*X1r) + float32(X2r*X2r)
 		for i := 1; i < 4; i++ {
-			E += binEnergy(i)
+			E += t.bins.Energy[i]
 		}
 		E = float32(scaleEner * E)
-		bandLog2[0] = float32(float32(0.5*1.442695) * float32(math.Log(float64(E+1e-10))))
+		bandLog2[0] = float32(float32(0.5*1.442695) * scaledLog32(1, E+1e-10))
+	}
+	// The bands' sums of the bin energies, in and out of the [-1, 1]
+	// domain, and of their products with the tonality and the noisiness.
+	// A band's four chains of additions run side by side.
+	var bandE, bandRawE, bandTE, bandNE [analysisNBTBands]float32
+	sqrtE := &t.sqrtE[t.eCount]
+	for b := range bandE {
+		lo, hi := analysisTBands[b], analysisTBands[b+1]
+		scaled := t.bins.Scaled[lo:hi]
+		raw := t.bins.Energy[lo:hi][:len(scaled)]
+		tonal := t.bins.Tonal[lo:hi][:len(scaled)]
+		noisy := t.bins.Noisy[lo:hi][:len(scaled)]
+		var E, rawE, tE, nE float32
+		for i, v := range scaled {
+			E += v
+			rawE += raw[i]
+			tE += tonal[i]
+			nE += noisy[i]
+		}
+		bandE[b], bandRawE[b], bandTE[b], bandNE[b] = E, rawE, tE, nE
+		sqrtE[b] = float32(math.Sqrt(float64(E)))
+	}
+	t.e[t.eCount] = bandE
+	// Each band's sums over the last frames, oldest slot first.
+	var bandL1, bandL2 [analysisNBTBands]float32
+	for i := range t.e {
+		e, r := &t.e[i], &t.sqrtE[i]
+		for b := range bandL1 {
+			bandL1[b] += r[b]
+			bandL2[b] += e[b]
+		}
 	}
 	for b := 0; b < analysisNBTBands; b++ {
-		var E, tE, nE float32
-		for i := analysisTBands[b]; i < analysisTBands[b+1]; i++ {
-			binE := binEnergy(i)
-			binE = float32(scaleEner * binE)
-			E += binE
-			tE += float32(binE * max32(0, tonality[i]))
-			nE += float32(float32(binE*2) * (float32(0.5) - noisiness[i]))
-		}
+		E, tE, nE := bandE[b], bandTE[b], bandNE[b]
 		// Check for extreme band energies that could cause NaNs later.
 		if !(E < 1e9) || E != E {
 			info.Valid = false
 			return
 		}
-		t.e[t.eCount][b] = E
 		frameNoisiness += float32(nE / (float32(1e-15) + E))
 
 		frameLoudness += float32(math.Sqrt(float64(E + 1e-10)))
-		logE[b] = float32(math.Log(float64(E + 1e-10)))
-		bandLog2[b+1] = float32(float32(0.5*1.442695) * float32(math.Log(float64(E+1e-10))))
+		logE[b] = scaledLog32(1, E+1e-10)
+		bandLog2[b+1] = float32(float32(0.5*1.442695) * logE[b])
 		t.logE[t.eCount][b] = logE[b]
 		if t.count == 0 {
 			t.highE[b] = logE[b]
@@ -457,11 +370,7 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 		}
 		relativeE += float32((logE[b] - t.lowE[b]) / (float32(1e-5) + (t.highE[b] - t.lowE[b])))
 
-		var L1, L2 float32
-		for i := 0; i < analysisNBFrames; i++ {
-			L1 += float32(math.Sqrt(float64(t.e[i][b])))
-			L2 += t.e[i][b]
-		}
+		L1, L2 := bandL1[b], bandL2[b]
 		stationarity := float32(L1 / float32(math.Sqrt(1e-15+float64(float32(analysisNBFrames)*L2))))
 		if stationarity > 0.99 {
 			stationarity = 0.99
@@ -508,17 +417,24 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 		info.LeakBoost[b] = uint8(v)
 	}
 
+	// Only this frame's row of logE is new, and the distances are symmetric.
+	var dist [analysisNBFrames]float32
+	for k, v := range logE {
+		for j := range dist {
+			tmp := v - t.logE[j][k]
+			dist[j] += float32(tmp * tmp)
+		}
+	}
+	t.logDist[t.eCount] = dist
+	for j, d := range dist {
+		t.logDist[j][t.eCount] = d
+	}
 	var specVariability float32
-	for i := 0; i < analysisNBFrames; i++ {
+	for i := range t.logDist {
 		mindist := float32(1e15)
-		for j := 0; j < analysisNBFrames; j++ {
-			var dist float32
-			for k := 0; k < analysisNBTBands; k++ {
-				tmp := t.logE[i][k] - t.logE[j][k]
-				dist += float32(tmp * tmp)
-			}
+		for j, d := range t.logDist[i] {
 			if j != i {
-				mindist = min32(mindist, dist)
+				mindist = min32(mindist, d)
 			}
 		}
 		specVariability += mindist
@@ -532,13 +448,9 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 	var belowMaxPitch, aboveMaxPitch float32
 	b := 0
 	for ; b < analysisNBTBands; b++ {
-		var E float32
 		bandStart := analysisTBands[b]
 		bandEnd := analysisTBands[b+1]
-		for i := bandStart; i < bandEnd; i++ {
-			E += binEnergy(i)
-		}
-		E = float32(scaleEner * E)
+		E := float32(scaleEner * bandRawE[b])
 		maxE = max32(maxE, E)
 		if bandStart < 64 {
 			belowMaxPitch += E
@@ -921,21 +833,13 @@ func sigmoidApprox(x float32) float32 {
 	return float32(0.5) + float32(float32(0.5)*tansigApprox(float32(0.5)*x))
 }
 
-func gemmAccum(out []float32, weights []int8, rows, cols, colStride int, x []float32) {
-	for i := 0; i < rows; i++ {
-		for j := 0; j < cols; j++ {
-			out[i] += float32(float32(weights[j*colStride+i]) * x[j])
-		}
-	}
-}
-
 func analysisComputeDense(layer *analysisDenseLayer, output, input []float32) {
 	M := layer.nbInputs
 	N := layer.nbNeurons
 	for i := 0; i < N; i++ {
 		output[i] = float32(layer.bias[i])
 	}
-	gemmAccum(output, layer.inputWeights, N, M, N, input)
+	kernels.GemmAccum(output, layer.inputWeights, N, N, input[:M])
 	for i := 0; i < N; i++ {
 		output[i] *= mlpWeightsScale
 	}
@@ -959,8 +863,8 @@ func analysisComputeGRU(gru *analysisGRULayer, state, input []float32) {
 	for i := 0; i < N; i++ {
 		z[i] = float32(gru.bias[i])
 	}
-	gemmAccum(z[:], gru.inputWeights, N, M, stride, input)
-	gemmAccum(z[:], gru.recurrentWeights, N, N, stride, state)
+	kernels.GemmAccum(z[:], gru.inputWeights, N, stride, input[:M])
+	kernels.GemmAccum(z[:], gru.recurrentWeights, N, stride, state[:N])
 	for i := 0; i < N; i++ {
 		z[i] = sigmoidApprox(mlpWeightsScale * z[i])
 	}
@@ -968,8 +872,8 @@ func analysisComputeGRU(gru *analysisGRULayer, state, input []float32) {
 	for i := 0; i < N; i++ {
 		r[i] = float32(gru.bias[N+i])
 	}
-	gemmAccum(r[:], gru.inputWeights[N:], N, M, stride, input)
-	gemmAccum(r[:], gru.recurrentWeights[N:], N, N, stride, state)
+	kernels.GemmAccum(r[:], gru.inputWeights[N:], N, stride, input[:M])
+	kernels.GemmAccum(r[:], gru.recurrentWeights[N:], N, stride, state[:N])
 	for i := 0; i < N; i++ {
 		r[i] = sigmoidApprox(mlpWeightsScale * r[i])
 	}
@@ -980,8 +884,8 @@ func analysisComputeGRU(gru *analysisGRULayer, state, input []float32) {
 	for i := 0; i < N; i++ {
 		tmp[i] = state[i] * r[i]
 	}
-	gemmAccum(h[:], gru.inputWeights[2*N:], N, M, stride, input)
-	gemmAccum(h[:], gru.recurrentWeights[2*N:], N, N, stride, tmp[:])
+	kernels.GemmAccum(h[:], gru.inputWeights[2*N:], N, stride, input[:M])
+	kernels.GemmAccum(h[:], gru.recurrentWeights[2*N:], N, stride, tmp[:N])
 	for i := 0; i < N; i++ {
 		h[i] = float32(z[i]*state[i]) + float32((1-z[i])*tansigApprox(mlpWeightsScale*h[i]))
 	}

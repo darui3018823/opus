@@ -1,9 +1,8 @@
 package celt
 
 import (
-	"math"
-
 	"github.com/darui3018823/opus/internal/entcode"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // This file is the encoder-side counterpart to the decoder PVQ path in
@@ -33,12 +32,20 @@ import (
 // where U is celtPVQU (symmetric). The n==2 tail uses the closed-form
 // (2k0+1) sign offset and (2*kAfter-1) magnitude offset, and the final n==1
 // element contributes its sign bit as the residual index.
-func icwrsLibopus(n, k int, y []int) uint32 {
+func icwrsLibopus(n, k int, y []int32) uint32 {
+	if n >= 2 && pvqURowsCover(n, k) {
+		return icwrsRows(y[:n], k)
+	}
+	return icwrsWide(n, k, y)
+}
+
+// icwrsWide is icwrsLibopus for any codebook size.
+func icwrsWide(n, k int, y []int32) uint32 {
 	var idx uint64
 	pos := 0
 
 	for n > 2 {
-		m := y[pos]
+		m := int(y[pos])
 		sign := m < 0
 		if sign {
 			m = -m
@@ -54,8 +61,8 @@ func icwrsLibopus(n, k int, y []int) uint32 {
 	}
 
 	// n == 2 tail: y[pos] is the 2-D element, y[pos+1] the trailing 1-D sign.
-	a := y[pos]
-	b := y[pos+1]
+	a := int(y[pos])
+	b := int(y[pos+1])
 	m2 := a
 	if m2 < 0 {
 		m2 = -m2
@@ -73,70 +80,41 @@ func icwrsLibopus(n, k int, y []int) uint32 {
 
 // encodePulses range-codes the pulse vector iy, mirroring decodePulses. ft is
 // computed identically (clamped V(n,k)); idx = icwrsLibopus(n, iy) is < ft.
-func encodePulses(enc *entcode.Encoder, iy []int, n, k int) {
+func encodePulses(enc *entcode.Encoder, iy []int32, n, k int) {
 	if k == 0 {
 		return
 	}
-	v := cwrsV(n, k)
-	ft := uint32(v)
-	if v > uint64(0xFFFFFFFF) {
-		ft = 0xFFFFFFFF
-	}
-	idx := icwrsLibopus(n, k, iy)
-	enc.EncodeUint(idx, ft)
+	enc.EncodeUint(icwrsLibopus(n, k, iy), pvqV(n, k))
 }
 
 // opPVQSearch finds an integer pulse vector iy (length n, sum(|iy|)=k) that
 // approximately maximizes the projection of the unit-norm target X onto the
 // quantized direction. Faithful float port of libopus op_pvq_search_c
-// (celt/vq.c). It mutates X (takes absolute values / pre-search scratch) and
-// returns yy = sum(iy[j]^2), which normalise_residual needs as 1/sqrt(yy).
-func opPVQSearch(X []float32, iy []int, k, n int) float64 {
+// (celt/vq.c). It returns yy = sum(iy[j]^2), which normalise_residual needs as
+// 1/sqrt(yy). Unlike the C function it leaves X alone: every caller
+// overwrites it with the quantised vector next.
+func opPVQSearch(X []float32, iy []int32, k, n int) float64 {
 	return opPVQSearchScratch(X, iy, k, n, nil)
-}
-
-// pvqSearchScratch is op_pvq_search's working storage. The search writes
-// every element it reads, so the buffers are reused without clearing.
-type pvqSearchScratch struct {
-	x, y  [maxPVQN]float32
-	signx [maxPVQN]bool
 }
 
 // opPVQSearchScratch is opPVQSearch with caller-owned working storage; a nil
 // s allocates.
-func opPVQSearchScratch(X []float32, iy []int, k, n int, s *pvqSearchScratch) float64 {
+func opPVQSearchScratch(X []float32, iy []int32, k, n int, s *kernels.PVQSearch) float64 {
 	// Float32 port of libopus op_pvq_search_c (float build): every sum,
 	// product and comparison rounds to float32 exactly as opus_val16 /
 	// opus_val32 do there.
-	var y, x []float32
-	var signx []bool
-	if n <= maxPVQN {
-		if s == nil {
-			s = new(pvqSearchScratch)
-		}
-		y, x, signx = s.y[:n], s.x[:n], s.signx[:n]
-	} else {
-		y, x, signx = make([]float32, n), make([]float32, n), make([]bool, n)
+	if s == nil {
+		s = new(kernels.PVQSearch)
 	}
 	var sum, xy, yy float32
+	// y holds 2*iy, which a float32 represents exactly, so the pulse counts
+	// are only written out at the end.
+	x, y := s.X[:n], s.Y[:n]
 	// Equal-length views let the compiler drop the per-element bounds checks.
-	y, signx = y[:len(x)], signx[:len(x)]
-	X, iy = X[:len(x)], iy[:len(x)]
+	y = y[:len(x)]
 
 	// Get rid of the sign.
-	// Branch-free: the signs of a band are close to random. Only values
-	// below zero flip (not -0 or NaN), as with "if v < 0 { v = -v }".
-	for j := range x {
-		v := X[j]
-		var neg uint32
-		if v < 0 {
-			neg = 1
-		}
-		signx[j] = neg != 0
-		x[j] = math.Float32frombits(math.Float32bits(v) ^ neg<<31)
-		iy[j] = 0
-		y[j] = 0
-	}
+	s.Load(X[:n])
 
 	pulsesLeft := k
 
@@ -155,12 +133,13 @@ func opPVQSearchScratch(X []float32, iy []int, k, n int, s *pvqSearchScratch) fl
 		// Using K+e with e < 1 guarantees we cannot get more than K pulses.
 		rcp := float32(float32(k)+float32(0.8)) * (float32(1) / sum)
 		for j := range x {
-			iy[j] = int(math.Floor(float64(float32(rcp * x[j]))))
-			y[j] = float32(iy[j])
-			yy += float32(y[j] * y[j])
-			xy += float32(x[j] * y[j])
-			y[j] *= 2
-			pulsesLeft -= iy[j]
+			// The product is not negative, so the conversion is floor.
+			count := int32(float32(rcp * x[j]))
+			v := float32(count)
+			yy += float32(v * v)
+			xy += float32(x[j] * v)
+			y[j] = 2 * v
+			pulsesLeft -= int(count)
 		}
 	}
 
@@ -170,71 +149,37 @@ func opPVQSearchScratch(X []float32, iy []int, k, n int, s *pvqSearchScratch) fl
 		tmp := float32(pulsesLeft)
 		yy += float32(tmp * tmp)
 		yy += float32(tmp * y[0])
-		iy[0] += pulsesLeft
+		y[0] += 2 * tmp
 		pulsesLeft = 0
 	}
 
-	for i := 0; i < pulsesLeft; i++ {
-		// The squared magnitude term gets added anyway, so we might as well
-		// add it outside the loop.
-		yy += 1
-		bestID := 0
-		rxy := xy + x[0]
-		ryy := yy + y[0]
-		// Approximate score: we maximise Rxy/sqrt(Ryy) (we're guaranteed
-		// that Rxy is positive because the sign is pre-computed).
-		rxy = float32(rxy * rxy)
-		bestDen := ryy
-		bestNum := rxy
-		for j := 1; j < len(x); j++ {
-			rxy = xy + x[j]
-			ryy = yy + y[j]
-			rxy = float32(rxy * rxy)
-			// num/den >= best_num/best_den without any division.
-			if float32(bestDen*rxy) > float32(ryy*bestNum) {
-				bestDen = ryy
-				bestNum = rxy
-				bestID = j
-			}
-		}
-		xy += x[bestID]
-		yy += y[bestID]
-		y[bestID] += 2
-		iy[bestID]++
+	if pulsesLeft > 0 {
+		yy = s.Place(n, pulsesLeft, xy, yy)
 	}
 
 	// Put the original sign back.
-	for j := range x {
-		var m int
-		if signx[j] {
-			m = -1
-		}
-		iy[j] = (iy[j] ^ m) - m
-		X[j] = x[j]
-	}
+	s.Pulses(iy[:n])
 	return float64(yy)
 }
 
 // algQuant is the encoder-side counterpart of algUnquant (celt/vq.c alg_quant,
-// float build with resynth). It forward-rotates X, searches for the pulse
-// vector, range-codes it, then reconstructs X exactly as the decoder will
-// (normalise_residual + inverse rotation) so that subsequent bands fold off the
-// identical normalised spectrum. Returns the band collapse mask.
-func algQuant(X []float32, n, k, spread, b int, enc *entcode.Encoder, gain float64, qs *quantAllBandsScratch) uint {
-	expRotation(X, n, 1, b, k, spread)
-	var iy []int
-	var ps *pvqSearchScratch
-	switch {
-	case n > maxPVQN:
-		iy = make([]int, n)
-	case qs != nil:
-		iy, ps = qs.iy[:n], &qs.pvq
-	default:
-		iy = make([]int, n)
+// float build). It forward-rotates X, searches for the pulse vector and
+// range-codes it. With resynth it then reconstructs X exactly as the decoder
+// will (normalise_residual + inverse rotation), so that subsequent bands fold
+// off the identical normalised spectrum, and returns the band collapse mask;
+// without, X is left rotated and the mask is zero.
+func algQuant(X []float32, n, k, spread, b int, enc *entcode.Encoder, gain float64, qs *quantAllBandsScratch, resynth bool) uint {
+	if qs == nil {
+		qs = new(quantAllBandsScratch)
 	}
-	yy := opPVQSearchScratch(X, iy, k, n, ps)
+	expRotation(X, n, 1, b, k, spread, &qs.rot)
+	iy := qs.iy[:n]
+	yy := opPVQSearchScratch(X, iy, k, n, &qs.pvq)
 	encodePulses(enc, iy, n, k)
+	if !resynth {
+		return 0
+	}
 	normaliseResidual(iy, X, n, yy, gain)
-	expRotation(X, n, -1, b, k, spread)
+	expRotation(X, n, -1, b, k, spread, &qs.rot)
 	return extractCollapseMask(iy, n, b)
 }

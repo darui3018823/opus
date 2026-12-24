@@ -3,6 +3,7 @@ package opus
 import (
 	framing "github.com/darui3018823/opus/internal"
 	"github.com/darui3018823/opus/internal/celt"
+	"github.com/darui3018823/opus/internal/kernels"
 	"github.com/darui3018823/opus/internal/silk"
 )
 
@@ -57,12 +58,18 @@ func frameEnergy(pcm []float64) float32 {
 	if len(pcm) == 0 {
 		return 0
 	}
+	return sumSquares(pcm) / float32(len(pcm))
+}
+
+// sumSquares is celt_inner_prod of the float32 samples in pcm with
+// themselves.
+func sumSquares(pcm []float64) float32 {
 	var acc float32
 	for _, v := range pcm {
 		x := float32(v)
 		acc = acc + float32(x*x)
 	}
-	return acc / float32(len(pcm))
+	return acc
 }
 
 // trackPeakSignalEnergy follows st->peak_signal_energy over the packet's
@@ -77,6 +84,11 @@ func (e *Encoder) trackPeakSignalEnergy(pcm []float64, isSilence bool, analysis 
 	// MAX32(a, b) is (a > b ? a : b): a NaN frame energy replaces the
 	// peak, which the next frame's energy then replaces in turn.
 	decayed := float32(float32(0.999) * e.peakSignalEnergy)
+	// An estimate clearly below the decayed peak settles the comparison.
+	if n := len(pcm); n > 0 && kernels.EnergyEstimate64(pcm)/float32(n) < 0.99*decayed {
+		e.peakSignalEnergy = decayed
+		return
+	}
 	if en := frameEnergy(pcm); !(decayed > en) {
 		decayed = en
 	}

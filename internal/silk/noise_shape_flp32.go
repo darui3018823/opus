@@ -14,6 +14,7 @@ import (
 
 // silkNoiseShapeInputs are the encoder-state fields the analysis reads.
 type silkNoiseShapeInputs struct {
+	window                      *sineWindow32 // kept between frames
 	fsKHz, nbSubfr, subfrLength int
 	shapingLPCOrder, laShape    int
 	shapeWinLength              int
@@ -77,20 +78,15 @@ func silkWarpedAutocorrelationFLP32(corr, input []float64, warping float64, leng
 }
 
 // silkWarpedAutocorrelation4FLP32 runs silkWarpedAutocorrelationFLP32 on the
-// first lanes (at most four) independent inputs at once. Each lane performs
-// exactly the scalar function's operations in the same order; running the
-// lanes side by side only lets them share vector instructions and overlap
-// their serial warping chains. Unused lanes run on zeros and are dropped.
+// first lanes (at most four) independent inputs, the columns of x, at once.
+// Each lane performs exactly the scalar function's operations in the same
+// order; running the lanes side by side only lets them share vector
+// instructions and overlap their serial warping chains. Unused lanes hold
+// zeros and are dropped.
 func silkWarpedAutocorrelation4FLP32(corr *[silkMaxNBSubframes][silkMaxShapeLPCOrder + 1]float64,
-	inputs *[silkMaxNBSubframes][silkMaxShapeWinLength]float64, lanes int, warping float64, length, order int) {
-	var x [silkMaxShapeWinLength][4]float64
-	for k := 0; k < lanes; k++ {
-		for n, v := range inputs[k][:length] {
-			x[n][k] = v
-		}
-	}
+	x [][4]float64, lanes int, warping float64, order int) {
 	var c [kernels.MaxShapeOrder + 1][4]float64
-	kernels.WarpedAutocorr4(&c, x[:length], order, warping)
+	kernels.WarpedAutocorr4(&c, x, order, warping)
 	for k := 0; k < lanes; k++ {
 		for i := 0; i <= order; i++ {
 			corr[k][i] = f32(c[i][k])
@@ -222,25 +218,34 @@ func silkNoiseShapeAnalysisFLP32(in silkNoiseShapeInputs, x, pitchRes []float64,
 	// The subframes' windows and autocorrelations do not depend on each
 	// other, so they are computed for all subframes first (the warped
 	// autocorrelations side by side) before the per-subframe LPC steps.
-	var xWindowed [silkMaxNBSubframes][silkMaxShapeWinLength]float64
 	var autoCorrs [silkMaxNBSubframes][silkMaxShapeLPCOrder + 1]float64
 	var rc [silkMaxShapeLPCOrder + 1]float64
 	flatPart := in.fsKHz * 3
 	slopePart := (in.shapeWinLength - flatPart) / 2
-	xPtr := 0 // x already starts la_shape before the frame
-	for k := 0; k < in.nbSubfr; k++ {
-		xw := xWindowed[k][:in.shapeWinLength]
-		seg := x[xPtr : xPtr+in.shapeWinLength]
-		silkApplySineWindowFLP32(xw[:slopePart], seg, 1, slopePart)
-		copy(xw[slopePart:slopePart+flatPart], seg[slopePart:slopePart+flatPart])
-		silkApplySineWindowFLP32(xw[slopePart+flatPart:], seg[slopePart+flatPart:], 2, slopePart)
-		xPtr += in.subfrLength
-		if in.warpingQ16 <= 0 {
-			silkAutocorrelationFLP32(autoCorrs[k][:], xw, in.shapeWinLength, in.shapingLPCOrder+1)
-		}
-	}
+	win := in.window.weights(slopePart, in.shapeWinLength)
+	// x already starts la_shape before the frame.
 	if in.warpingQ16 > 0 {
-		silkWarpedAutocorrelation4FLP32(&autoCorrs, &xWindowed, in.nbSubfr, warping, in.shapeWinLength, in.shapingLPCOrder)
+		var xw [silkMaxShapeWinLength][4]float64
+		for k := 0; k < in.nbSubfr; k++ {
+			seg := x[k*in.subfrLength:][:len(win)]
+			for n, w := range win {
+				xw[n][k&3] = float64(float32(seg[n]) * w)
+			}
+		}
+		silkWarpedAutocorrelation4FLP32(&autoCorrs, xw[:len(win)], in.nbSubfr, warping, in.shapingLPCOrder)
+	} else {
+		var xw [silkMaxShapeWinLength]float32
+		for k := 0; k < in.nbSubfr; k++ {
+			seg := x[k*in.subfrLength:][:len(win)]
+			for n, w := range win {
+				xw[n] = float32(seg[n]) * w
+			}
+			corr := autoCorrs[k][:in.shapingLPCOrder+1]
+			silkAutocorrLagsF32(xw[:len(win)], 0, corr)
+			for i, v := range corr {
+				corr[i] = f32(v)
+			}
+		}
 	}
 	for k := 0; k < in.nbSubfr; k++ {
 		autoCorr := &autoCorrs[k]
@@ -370,6 +375,7 @@ func (e *Encoder) noiseShapeFLP32Trace(signal []float64, signalType int, pitchLa
 		}
 	}
 	in := silkNoiseShapeInputs{
+		window:              &sc.nsWindow,
 		fsKHz:               fsKHz,
 		nbSubfr:             e.nSubframes,
 		subfrLength:         e.frameSize / e.nSubframes,

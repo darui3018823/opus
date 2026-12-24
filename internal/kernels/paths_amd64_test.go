@@ -4,12 +4,13 @@ package kernels
 
 import "testing"
 
-// disableAVXForTest reruns f with AVX off (SSE kernels) and with every
+// disableAVXForTest reruns f with AVX and AVX2 off (SSE kernels) and with every
 // kernel off (pure Go fallback through the public entry point).
 func disableAVXForTest(t *testing.T, f func(t *testing.T)) {
 	t.Helper()
-	avx, sse, sse41 := useAVX, useSSE, useSSE41
-	defer func() { useAVX, useSSE, useSSE41 = avx, sse, sse41 }()
+	avx, avx2, sse, sse41 := useAVX, useAVX2, useSSE, useSSE41
+	defer func() { useAVX, useAVX2, useSSE, useSSE41 = avx, avx2, sse, sse41 }()
+	useAVX2 = false
 	if avx {
 		useAVX = false
 		t.Run("sse", f)

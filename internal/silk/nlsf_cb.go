@@ -1,5 +1,7 @@
 package silk
 
+import "sync"
+
 // nlsf_cb.go — NLSF codebook data ported verbatim from libopus
 // silk/tables_NLSF_CB_NB_MB.c and silk/tables_NLSF_CB_WB.c
 
@@ -340,6 +342,9 @@ type nlsfCBParams struct {
 	cb2Select          []uint8 // stage-2 selection table
 	predQ8             []uint8 // NLSF prediction coefficients
 	deltaMinQ15        []int16 // minimum delta constraints
+
+	vectorsOnce sync.Once
+	vectors     []nlsfSearchVector // see searchVectors
 }
 
 // nlsfCBNBMB is the NB/MB codebook (order=10).

@@ -82,8 +82,57 @@ func (s *fuzzSource) f32s(n int) []float32 {
 	return out
 }
 
+// Int63, Uint64 and Seed make fuzzSource a rand.Source64, for the checks
+// that the tests run on generated input.
+func (s *fuzzSource) Int63() int64   { return int64(s.Uint64() >> 1) }
+func (s *fuzzSource) Uint64() uint64 { return uint64(s.u32())<<32 | uint64(s.u32()) }
+func (s *fuzzSource) Seed(int64)     {}
+
+// kernelCheck compares a kernel with its reference on input drawn from r;
+// trial selects the kind of input.
+type kernelCheck func(t *testing.T, r *rand.Rand, trial int)
+
+// runTrials runs a check on every path this build has.
+func runTrials(t *testing.T, seed int64, trials int, check kernelCheck) {
+	withPaths(t, func(t *testing.T) {
+		r := rand.New(rand.NewSource(seed))
+		for trial := 0; trial < trials; trial++ {
+			check(t, r, trial)
+		}
+	})
+}
+
+var floatChecks = []kernelCheck{
+	checkScale, checkHaar, checkStereoMerge, checkCountBelow, checkDownmixClamp,
+	checkPVQLoadAndPulses, checkFFTSmallStages, checkInt16Conversions,
+	checkLagProducts, checkLagProducts64, checkLPCResidual32,
+	checkMDCTRotations, checkTDACWindow, checkHalfBand2, checkFIRInPlace32,
+	checkMaxAbs64, checkLTPResidual32, checkBurgStep, checkGemmAccum,
+	func(t *testing.T, r *rand.Rand, trial int) {
+		x := pvqTestVector(r, 1+r.Intn(PVQMaxN), trial%7)
+		checkPVQPlace(t, x, make([]int, len(x)), r.Intn(len(x)+4))
+	},
+	func(t *testing.T, r *rand.Rand, trial int) {
+		var a, b TonalBins
+		var re, im [480]float32
+		for frame := 0; frame < 3; frame++ {
+			fillFloat32(r, re[:], trial%4 == 3)
+			fillFloat32(r, im[:], trial%4 == 3)
+			TonalPhase(&a, &re, &im)
+			tonalPhaseGeneric(&b, &re, &im)
+			sameTonalBins(t, "phase", trial, &a, &b)
+		}
+	},
+}
+
+var fixedChecks = []kernelCheck{
+	checkDecimateFold, checkPolyQ16,
+	func(t *testing.T, r *rand.Rand, _ int) { checkNLSFSearch(t, r.Intn) },
+	func(t *testing.T, r *rand.Rand, _ int) { checkNSQDelDec(t, r) },
+}
+
 func FuzzKernelsFloat(f *testing.F) {
-	for i := byte(0); i < 6; i++ {
+	for i := byte(0); i < byte(6+len(floatChecks)); i++ {
 		f.Add([]byte{i, 1, 2, 3, 4, 5, 6, 7})
 		f.Add([]byte{i, 0xff, 0xff, 0x7f, 0x7f, 0, 0, 0x80, 0xff})
 	}
@@ -91,7 +140,7 @@ func FuzzKernelsFloat(f *testing.F) {
 		if len(data) == 0 {
 			return
 		}
-		which := data[0] % 6
+		which := int(data[0]) % (6 + len(floatChecks))
 		withPaths(t, func(t *testing.T) {
 			s := newFuzzSource(data[1:])
 			switch which {
@@ -107,13 +156,16 @@ func FuzzKernelsFloat(f *testing.F) {
 				fuzzPCM(t, s)
 			case 5:
 				fuzzConversions(t, s)
+			default:
+				trial := s.intn(1 << 10)
+				floatChecks[which-6](t, rand.New(s), trial)
 			}
 		})
 	})
 }
 
 func FuzzKernelsFixed(f *testing.F) {
-	for i := byte(0); i < 5; i++ {
+	for i := byte(0); i < byte(5+len(fixedChecks)); i++ {
 		f.Add([]byte{i, 1, 2, 3, 4, 5, 6, 7})
 		f.Add([]byte{i, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0x80})
 	}
@@ -121,7 +173,7 @@ func FuzzKernelsFixed(f *testing.F) {
 		if len(data) == 0 {
 			return
 		}
-		which := data[0] % 5
+		which := int(data[0]) % (5 + len(fixedChecks))
 		withPaths(t, func(t *testing.T) {
 			s := newFuzzSource(data[1:])
 			switch which {
@@ -135,6 +187,9 @@ func FuzzKernelsFixed(f *testing.F) {
 				fuzzNSQCand(t, s)
 			case 4:
 				fuzzLPCAnalysis(t, s)
+			default:
+				trial := s.intn(1 << 10)
+				fixedChecks[which-5](t, rand.New(s), trial)
 			}
 		})
 	})
@@ -168,11 +223,11 @@ func fuzzComb(t *testing.T, s *fuzzSource) {
 	a := append([]float32(nil), x...)
 	b := append([]float32(nil), x...)
 	if s.intn(2) == 0 {
-		CombConst(a, start, n, p1, g[3], g[4], g[5])
-		CombConstGeneric(b, start, n, p1, g[3], g[4], g[5])
+		CombConst(a[start:], a, start, n, p1, g[3], g[4], g[5])
+		CombConstGeneric(b[start:], b, start, n, p1, g[3], g[4], g[5])
 	} else {
-		CombOverlap(a, start, n, p0, p1, &g, w)
-		CombOverlapGeneric(b, start, n, p0, p1, &g, w)
+		CombOverlap(a[start:], a, start, n, p0, p1, &g, w)
+		CombOverlapGeneric(b[start:], b, start, n, p0, p1, &g, w)
 	}
 	if i := sameSlices(a, b); i >= 0 {
 		t.Fatalf("comb p0 %d p1 %d n %d: x[%d] got %v want %v", p0, p1, n, i, a[i], b[i])
@@ -205,14 +260,7 @@ func fuzzFFT(t *testing.T, s *fuzzSource) {
 
 func fuzzIMDCT(t *testing.T, s *fuzzSource) {
 	n4 := []int{60, 120, 240, 480, 4, 8, 12, 1 + s.intn(64)}[s.intn(8)]
-	x := make([]float64, 2*n4)
-	for i := range x {
-		if s.intn(4) == 0 {
-			x[i] = math.Float64frombits(uint64(s.u32())<<32 | uint64(s.u32()))
-		} else {
-			x[i] = float64(s.f32())
-		}
-	}
+	x := s.f32s(2 * n4)
 	trig := s.f32s(2 * n4)
 	perm := make([]int, n4)
 	for i := range perm {
@@ -230,14 +278,31 @@ func fuzzIMDCT(t *testing.T, s *fuzzSource) {
 		t.Fatalf("imdct pre n4 %d: float %d got %v want %v", n4, i, a[i], b[i])
 	}
 	fout := s.f32s(2 * n4)
-	ba := make([]float64, 2*n4)
-	bb := make([]float64, 2*n4)
+	ba := make([]float32, 2*n4)
+	bb := make([]float32, 2*n4)
 	IMDCTPostRotate(ba, fout, trig, n4)
 	IMDCTPostRotateGeneric(bb, fout, trig, n4)
-	for i := range ba {
-		if math.Float64bits(ba[i]) != math.Float64bits(bb[i]) && !(ba[i] != ba[i] && bb[i] != bb[i]) {
-			t.Fatalf("imdct post n4 %d: buf %d got %v want %v", n4, i, ba[i], bb[i])
-		}
+	if i := sameSlices(ba, bb); i >= 0 {
+		t.Fatalf("imdct post n4 %d: buf %d got %v want %v", n4, i, ba[i], bb[i])
+	}
+	scale := s.f32()
+	MDCTPreRotate(a, x, trig, scale, NewBitRev(perm), n4)
+	mdctPreGeneric(b, x, trig, scale, perm, n4, 0)
+	if i := sameSlices(a, b); i >= 0 {
+		t.Fatalf("mdct pre n4 %d: float %d got %v want %v", n4, i, a[i], b[i])
+	}
+	MDCTPostRotate(ba, fout, trig, n4)
+	mdctPostGeneric(bb, fout, trig, n4, 0)
+	if i := sameSlices(ba, bb); i >= 0 {
+		t.Fatalf("mdct post n4 %d: %d got %v want %v", n4, i, ba[i], bb[i])
+	}
+	w := s.f32s(2 * s.intn(70))
+	wa := s.f32s(len(w))
+	wb := append([]float32(nil), wa...)
+	TDACWindow(wa, w)
+	tdacWindowGeneric(wb, w, 0)
+	if i := sameSlices(wa, wb); i >= 0 {
+		t.Fatalf("tdac n %d: %d got %v want %v", len(w), i, wa[i], wb[i])
 	}
 }
 

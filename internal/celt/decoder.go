@@ -8,6 +8,7 @@ import (
 
 	"github.com/darui3018823/opus/internal/dsp"
 	"github.com/darui3018823/opus/internal/entcode"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 var hybTrace = os.Getenv("OPUS_HYB_TRACE") != ""
@@ -35,22 +36,20 @@ type Decoder struct {
 	// alloc is the bit allocation scratch reused between frames.
 	alloc         allocScratch
 	mode          *Mode
-	celtMode      *dsp.CELTMode     // long-block (N-point) IMDCT mode
-	shortCeltMode *dsp.CELTMode     // short-block (NBase-point) IMDCT mode for transient frames
-	bandProcs     [2]*BandProcessor // band processors per channel (index 0 = L/M, index 1 = R/S)
-	overlap       [][]float64       // Overlap buffer per channel (NBase samples each)
+	celtMode      *dsp.CELTMode // long-block (N-point) IMDCT mode
+	shortCeltMode *dsp.CELTMode // short-block (NBase-point) IMDCT mode for transient frames
 	// Synthesis scratch reused between frames. outBuf is the slice returned
 	// by Decode and DecodeHybrid, valid until the next decode call.
-	synthBuf  []float64
-	synthBuf1 []float64 // channel 1 of a stereo frame (see applyDeemphasis2)
-	synthCopy []float64
-	subTail   []float64
-	subCoeffs []float64
-	outBuf    []float64
-	mdctBuf   [2][]float64
-	bandX     []float32
-	collapse  []byte
-	qab       quantAllBandsScratch
+	outBuf    []float32
+	subCoeffs []float32
+	mixed     []float32
+	pcmHooked []float32
+	// bandX holds the spectrum of the coded channels, xStride coefficients
+	// each: normalised as quant_all_bands leaves it, then denormalised in
+	// place.
+	bandX    []float32
+	collapse []byte
+	qab      quantAllBandsScratch
 
 	// Decoder energy state in libopus' mean-subtracted log2-amplitude domain.
 	// prevEnergies is oldBandE (used by coarse-energy prediction); prevLogE and
@@ -95,9 +94,9 @@ type Decoder struct {
 	prefilterAndFold bool
 	lastPitchIndex   int
 	plcLPC           [2][celtLPCOrder]float32
-	plcTail          [][]float64
+	plcTail          [][]float32
 
-	// Post-filter (one per channel)
+	// Post-filter and synthesis memory (one per channel)
 	postFilter []*PostFilter
 	preemphMem []float32
 
@@ -157,15 +156,6 @@ func NewDecoderEx(frameSize, sampleRate, numBands, channels int) (*Decoder, erro
 		mode:          mode,
 		celtMode:      celtMode,
 		shortCeltMode: shortCeltMode,
-		overlap:       make([][]float64, channels),
-	}
-	// Two band processors whatever the output channels: a mono output
-	// may decode a stereo stream.
-	d.bandProcs[0] = NewBandProcessor(mode)
-	d.bandProcs[1] = NewBandProcessor(mode)
-
-	for i := 0; i < channels; i++ {
-		d.overlap[i] = make([]float64, mode.Overlap)
 	}
 
 	// oldBandE is zeroed by OPUS_RESET_STATE; oldLogE/oldLogE2 start at -28.
@@ -184,16 +174,16 @@ func NewDecoderEx(frameSize, sampleRate, numBands, channels int) (*Decoder, erro
 	d.backgroundLogE = make([]float64, 2*NumBands48000)
 	d.downsample = 1
 	d.skipPLC = true
-	d.plcTail = make([][]float64, channels)
+	d.plcTail = make([][]float32, channels)
 	for i := range d.plcTail {
-		d.plcTail[i] = make([]float64, mode.Overlap)
+		d.plcTail[i] = make([]float32, mode.Overlap)
 	}
 
 	// Initialize post-filters (one per channel)
 	d.postFilter = make([]*PostFilter, channels)
 	d.preemphMem = make([]float32, channels)
 	for i := range d.postFilter {
-		d.postFilter[i] = NewPostFilter()
+		d.postFilter[i] = newPostFilter(frameSize, overlap/2)
 	}
 
 	return d, nil
@@ -201,7 +191,7 @@ func NewDecoderEx(frameSize, sampleRate, numBands, channels int) (*Decoder, erro
 
 // Decode decodes a CELT frame to PCM samples. The returned slice is owned by
 // the decoder and valid until the next decode call.
-func (d *Decoder) Decode(frameData []byte) ([]float64, error) {
+func (d *Decoder) Decode(frameData []byte) ([]float32, error) {
 	if len(frameData) == 0 {
 		d.lastFinalRange = 0x01000000
 		return d.decodeLoss(), nil
@@ -222,6 +212,33 @@ func growFloat64(buf []float64, n int) []float64 {
 	return buf[:n]
 }
 
+// growFloat32 is growFloat64 for float32 buffers.
+func growFloat32(buf []float32, n int) []float32 {
+	if cap(buf) < n {
+		return make([]float32, n)
+	}
+	return buf[:n]
+}
+
+// xStride is the distance between the coded channels in bandX: the frame
+// size, or the coded spectrum where an odd mode's bands reach past it.
+func (d *Decoder) xStride() int {
+	return max(d.mode.FrameSize, int(EBands48000[d.mode.Bands.NumBands])<<d.mode.LM)
+}
+
+// spectrum returns coded channel c's coefficients in bandX.
+func (d *Decoder) spectrum(c int) []float32 {
+	stride := d.xStride()
+	return d.bandX[c*stride : (c+1)*stride]
+}
+
+// widen returns x as float64 for the test hooks.
+func widen(x []float32) []float64 {
+	out := make([]float64, len(x))
+	kernels.Float32sToFloat64s(out, x)
+	return out
+}
+
 // DecodeHybrid decodes the CELT high-band layer of a hybrid Opus frame,
 // continuing from a range decoder that the SILK layer has already partially
 // consumed. start/end select the active CELT band range (hybrid uses start=17;
@@ -229,7 +246,7 @@ func growFloat64(buf []float64, n int) []float64 {
 // shared as the bit budget. Bands below `start` produce zero output, so the
 // result is the high-frequency signal to be summed with the SILK layer. Like
 // Decode, the returned slice is reused by the next decode call.
-func (d *Decoder) DecodeHybrid(dec *entcode.Decoder, totalBytes, start, end int) ([]float64, error) {
+func (d *Decoder) DecodeHybrid(dec *entcode.Decoder, totalBytes, start, end int) ([]float32, error) {
 	return d.decodeCELTRange(dec, totalBytes, start, end)
 }
 
@@ -237,7 +254,7 @@ func (d *Decoder) DecodeHybrid(dec *entcode.Decoder, totalBytes, start, end int)
 // path (start=0, end=numBands) and the hybrid high-band path (start=17). It
 // reads from an already-initialised range decoder so the hybrid layers can
 // share one entropy stream.
-func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end int) ([]float64, error) {
+func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end int) ([]float32, error) {
 	// Total packet bits, shared as the bit-allocation budget (matches encoder).
 	totalBits := totalBytes * 8
 
@@ -354,34 +371,20 @@ func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end i
 	htr(dec, "bandcoeffs")
 	if d.normalizedCoeffHook != nil {
 		for c := 0; c < ch; c++ {
-			d.normalizedCoeffHook(c, d.bandProcs[c].AssembleMDCT())
+			d.normalizedCoeffHook(c, widen(d.spectrum(c)))
 		}
 	}
 	if d.coefficientStageHook != nil {
 		for c := 0; c < ch; c++ {
-			d.coefficientStageHook("normalized", c, d.bandProcs[c].AssembleMDCT(),
+			d.coefficientStageHook("normalized", c, widen(d.spectrum(c)),
 				quantLogE[c*numBands:(c+1)*numBands])
 		}
 	}
 
 	// quantLogE now includes both the initial fine-energy pass and the final
-	// one-bit refinement. libopus denormalise_bands consumes that completed
-	// oldBandE value, so derive the linear amplitude only after band decoding.
-	for i := start; i < end; i++ {
-		for c := 0; c < ch; c++ {
-			// denormalise_bands: g = celt_exp2_db(MIN32(32.f, lg)).
-			amp := celtExp2RoundedFloat32(min(32, float32(quantLogE[c*numBands+i]+EMean(i))))
-			e := float64(amp) * float64(amp)
-			if e < 1e-20 {
-				e = 1e-20
-			}
-			d.bandProcs[c].bands[i].Energy = e
-		}
-	}
-	d.bandProcs[0].InterpolateBandEnergies()
-	if ch == 2 {
-		d.bandProcs[1].InterpolateBandEnergies()
-	}
+	// one-bit refinement, the completed oldBandE value that libopus's
+	// denormalise_bands consumes.
+	d.denormaliseBands(quantLogE, start, end)
 
 	// oldBandE is the fine-corrected, mean-subtracted log2 amplitude. libopus
 	// updates this same array throughout coarse and fine energy decoding; do not
@@ -429,138 +432,69 @@ func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end i
 		}
 	}
 
-	// Apply energy denormalization per channel
+	// denormalise_bands' bound: nothing above the output Nyquist, and
+	// nothing at all for a silence frame.
 	frameSize := d.mode.FrameSize
-	var mdctCoeffsArr [2][]float64
-	mdctCoeffsPerCh := mdctCoeffsArr[:ch]
 	for c := 0; c < ch; c++ {
-		d.bandProcs[c].DenormalizeBands()
-		d.mdctBuf[c] = d.bandProcs[c].AssembleMDCTInto(d.mdctBuf[c])
-		coeffs := d.mdctBuf[c]
-		if len(coeffs) > frameSize {
-			coeffs = coeffs[:frameSize]
-		} else if len(coeffs) < frameSize {
-			ext := make([]float64, frameSize)
-			copy(ext, coeffs)
-			d.mdctBuf[c] = ext
-			coeffs = ext
-		}
+		X := d.spectrum(c)
 		if d.coefficientStageHook != nil {
-			d.coefficientStageHook("denormalized", c, coeffs,
+			d.coefficientStageHook("denormalized", c, widen(X[:frameSize]),
 				quantLogE[c*numBands:(c+1)*numBands])
 		}
-		// denormalise_bands' bound: nothing above the output Nyquist, and
-		// nothing at all for a silence frame.
 		bound := frameSize / d.downsample
 		if silence {
 			bound = 0
 		}
-		for i := bound; i < len(coeffs); i++ {
-			coeffs[i] = 0
-		}
-		mdctCoeffsPerCh[c] = coeffs
+		clear(X[bound:])
 	}
 	// celt_synthesis: a mono stream feeds both output channels, a stereo
 	// stream on a mono output is averaged before the IMDCT.
-	synth := mdctCoeffsPerCh
-	var synthArr [2][]float64
+	var synth [2][]float32
+	synth[0] = d.spectrum(0)
 	switch {
+	case ch == 2 && cc == 2:
+		synth[1] = d.spectrum(1)
 	case ch == 1 && cc == 2:
-		d.synthCopy = append(d.synthCopy[:0], mdctCoeffsPerCh[0]...)
-		synthArr[0], synthArr[1] = mdctCoeffsPerCh[0], d.synthCopy
-		synth = synthArr[:2]
+		synth[1] = synth[0]
 	case ch == 2 && cc == 1:
-		d.synthCopy = growFloat64(d.synthCopy, len(mdctCoeffsPerCh[0]))
-		mixed := d.synthCopy
+		x0, x1 := synth[0][:frameSize], d.spectrum(1)[:frameSize]
+		d.mixed = growFloat32(d.mixed, frameSize)
+		mixed := d.mixed[:len(x0)]
+		x1 = x1[:len(x0)]
 		for i := range mixed {
-			mixed[i] = float64(float32(float32(0.5)*float32(mdctCoeffsPerCh[0][i])) + float32(float32(0.5)*float32(mdctCoeffsPerCh[1][i])))
+			mixed[i] = float32(0.5*x0[i]) + float32(0.5*x1[i])
 		}
-		synthArr[0] = mixed
-		synth = synthArr[:1]
+		synth[0] = mixed
 	}
 
 	// Note: stereo M/S→L/R merge is handled inside quant_all_bands (quant_band_stereo).
 
-	// Perform IMDCT per channel.
-	// Transient frames (isTransient=true, lm>0) use M=2^lm separate NBase-point IMDCTs
-	// (libopus "shortMdct" path). Non-transient frames use a single N-point IMDCT.
-	// output is decoder-owned and valid until the next decode call.
-	d.outBuf = growFloat64(d.outBuf, frameSize/d.downsample*cc)
-	output := d.outBuf
-	nBase := d.mode.NBase // = NBase (e.g. 120 for 48kHz)
-	M := 1 << uint(lm)    // number of sub-frames for transient
-
-	// Stereo output runs the de-emphasis of both channels in one loop (see
-	// applyDeemphasis2), so channel 0 keeps its own synthesis buffer and
-	// waits for channel 1.
-	var pending0 []float64
+	if !pfEnabled {
+		pfPeriod = 0
+		pfGain = 0
+		pfTapset = 0
+	}
 	for c := 0; c < cc; c++ {
-		coeffs := synth[c]
-		var samplesOut []float64
 		if d.prefilterAndFold {
 			d.prefilterAndFoldCarry(c)
 		}
-		synthBuf := &d.synthBuf
-		if c == 1 {
-			synthBuf = &d.synthBuf1
-		}
-
-		if isTransient && lm > 0 {
-			// Transient synthesis: M separate NBase-point IMDCTs.
-			d.subTail = growFloat64(d.subTail, nBase)
-			subTail := d.subTail
-			copy(subTail, d.overlap[c])
-
-			*synthBuf = growFloat64(*synthBuf, frameSize)
-			samplesOut = *synthBuf
-			d.subCoeffs = growFloat64(d.subCoeffs, nBase)
-			subCoeffs := d.subCoeffs
-			for k := 0; k < M; k++ {
-				for i := range subCoeffs {
-					subCoeffs[i] = 0
-					idx := k + i*M
-					if idx < len(coeffs) {
-						subCoeffs[i] = coeffs[idx]
-					}
-				}
-				d.shortCeltMode.CLTMDCTBackwardInto(subCoeffs, subTail, samplesOut[k*nBase:(k+1)*nBase])
-			}
-			copy(d.overlap[c], subTail)
-		} else {
-			// Non-transient: single N-point IMDCT.
-			*synthBuf = growFloat64(*synthBuf, frameSize)
-			samplesOut = d.celtMode.CLTMDCTBackwardInto(coeffs, d.overlap[c], *synthBuf)
-		}
+		pf := d.postFilter[c]
+		out := pf.frame(frameSize)
+		d.synthesise(synth[c][:frameSize], out, isTransient)
 		if d.synthesisStageHook != nil {
-			d.synthesisStageHook("synthesis", c, samplesOut)
-		}
-
-		if !pfEnabled {
-			pfPeriod = 0
-			pfGain = 0
-			pfTapset = 0
+			d.synthesisStageHook("synthesis", c, widen(out[:frameSize]))
 		}
 		// celt_decode_with_ec runs the comb post-filter on every frame: a
 		// hybrid frame (start != 0) codes no parameters, so it fades out
 		// whatever filter the previous frame (e.g. a trailing SILK->CELT
 		// redundant frame) left and resets the parameters to zero.
-		samplesOut = d.postFilter[c].Apply(samplesOut, pfPeriod, pfGain, pfTapset, d.mode.NBase, lm, d.celtMode.Window)
+		pf.Apply(frameSize, pfPeriod, pfGain, pfTapset, d.mode.NBase, lm, d.celtMode.Window32)
 		if d.synthesisStageHook != nil {
-			d.synthesisStageHook("postfilter", c, samplesOut)
+			d.synthesisStageHook("postfilter", c, widen(out[:frameSize]))
 		}
-		if cc == 2 {
-			if c == 0 {
-				pending0 = samplesOut
-				continue
-			}
-			d.applyDeemphasis2(pending0, samplesOut)
-			d.emitChannel(output, pending0, 0, cc, frameSize)
-			d.emitChannel(output, samplesOut, 1, cc, frameSize)
-			continue
-		}
-		d.applyDeemphasis(c, samplesOut)
-		d.emitChannel(output, samplesOut, c, cc, frameSize)
+		pf.advance(frameSize)
 	}
+	output := d.emitFrame(frameSize)
 
 	d.lastFinalRange = dec.GetRng()
 	d.lastStartBand = start
@@ -576,6 +510,45 @@ func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end i
 		return output, ErrRangeOverrun
 	}
 	return output, nil
+}
+
+// denormaliseBands is denormalise_bands (float build) for bands
+// [start, end), in place on bandX: every coefficient is scaled by
+// g = celt_exp2_db(MIN32(32.f, lg)). The other coefficients are zero.
+func (d *Decoder) denormaliseBands(quantLogE []float64, start, end int) {
+	numBands := d.mode.Bands.NumBands
+	lm := d.mode.LM
+	for c := 0; c < d.codedChannels(); c++ {
+		X := d.spectrum(c)
+		for i := start; i < end; i++ {
+			g := celtExp2RoundedFloat32(min(32, float32(quantLogE[c*numBands+i]+EMean(i))))
+			// Floor of the band energy g*g at 1e-20.
+			g = max(g, 1e-10)
+			band := X[int(EBands48000[i])<<lm : int(EBands48000[i+1])<<lm]
+			kernels.Scale(band, band, g)
+		}
+	}
+}
+
+// synthesise is the inverse transform of one output channel: a single
+// N-point IMDCT, or 2^LM interleaved NBase-point ones for a transient frame
+// (libopus's shortMdct path). out is libopus's decode_mem layout (see
+// dsp.CLTMDCTBackwardInPlace).
+func (d *Decoder) synthesise(X, out []float32, isTransient bool) {
+	lm := d.mode.LM
+	if !isTransient || lm == 0 {
+		d.celtMode.CLTMDCTBackwardInPlace(X, out)
+		return
+	}
+	nBase := d.mode.NBase
+	d.subCoeffs = growFloat32(d.subCoeffs, nBase)
+	sub := d.subCoeffs
+	for k := 0; k < 1<<lm; k++ {
+		for i := range sub {
+			sub[i] = X[k+i<<lm]
+		}
+		d.shortCeltMode.CLTMDCTBackwardInPlace(sub, out[k*nBase:])
+	}
 }
 
 // ErrRangeOverrun reports a frame that read past the end of its packet. The
@@ -639,16 +612,6 @@ func (d *Decoder) Pitch() int {
 func (d *Decoder) CopyStateFrom(src *Decoder) {
 	if src == nil || src == d {
 		return
-	}
-
-	for c := range d.overlap {
-		sc := c
-		if sc >= len(src.overlap) {
-			sc = len(src.overlap) - 1
-		}
-		if sc >= 0 {
-			copy(d.overlap[c], src.overlap[sc])
-		}
 	}
 
 	dstBands := d.mode.Bands.NumBands
@@ -740,132 +703,145 @@ func (d *Decoder) CopyAllStateFrom(src *Decoder) {
 	}
 	*d = *src
 	// Scratch buffers must not be shared with src.
-	d.synthBuf, d.synthBuf1, d.synthCopy, d.subTail, d.subCoeffs, d.outBuf = nil, nil, nil, nil, nil, nil
-	d.mdctBuf = [2][]float64{}
+	d.outBuf, d.subCoeffs, d.mixed, d.pcmHooked = nil, nil, nil, nil
 	d.bandX, d.collapse = nil, nil
 	d.qab = quantAllBandsScratch{}
 	d.coarseScratch = nil
 	d.rangeDec = entcode.Decoder{}
 	d.plc = nil
-	for ch, proc := range src.bandProcs {
-		if proc == nil {
-			d.bandProcs[ch] = nil
-			continue
-		}
-		clone := NewBandProcessor(proc.mode)
-		clone.copyFrom(proc)
-		d.bandProcs[ch] = clone
-	}
-	d.overlap = make([][]float64, len(src.overlap))
-	for ch := range src.overlap {
-		d.overlap[ch] = append([]float64(nil), src.overlap[ch]...)
-	}
 	d.prevEnergies = append([]float64(nil), src.prevEnergies...)
 	d.prevLogE = append([]float64(nil), src.prevLogE...)
 	d.prevLogE2 = append([]float64(nil), src.prevLogE2...)
 	d.backgroundLogE = append([]float64(nil), src.backgroundLogE...)
-	d.plcTail = make([][]float64, len(src.plcTail))
+	d.plcTail = make([][]float32, len(src.plcTail))
 	for c := range src.plcTail {
-		d.plcTail[c] = append([]float64(nil), src.plcTail[c]...)
+		d.plcTail[c] = append([]float32(nil), src.plcTail[c]...)
 	}
 	d.postFilter = make([]*PostFilter, len(src.postFilter))
 	for ch, filter := range src.postFilter {
 		if filter != nil {
-			d.postFilter[ch] = NewPostFilter()
+			d.postFilter[ch] = newPostFilter(d.mode.FrameSize, filter.carryLen)
 			d.postFilter[ch].copyFrom(filter)
 		}
 	}
 	d.preemphMem = append([]float32(nil), src.preemphMem...)
 }
 
-func (d *Decoder) applyDeemphasis(ch int, samples []float64) {
-	const (
-		coef      = float32(0.850006103515625) // libopus 48 kHz mode: 27853/32768
-		verySmall = float32(1e-30)
-	)
-	mem := d.preemphMem[ch]
-	// libopus stores celt_sig as float and evaluates
-	// x[i] + VERY_SMALL + mem in that precision and order; its
-	// accumulating loop without downsampling adds x[i] + mem first.
-	if d.accum && d.downsample == 1 {
-		for i, x := range samples {
-			y := float32(x) + mem
-			y += verySmall
-			mem = coef * y
-			samples[i] = float64(y)
+// emitFrame de-emphasises the frameSize newest samples of every channel's
+// synthesis memory into outBuf, scaled to [-1, 1], decimated by downsample
+// and interleaved.
+func (d *Decoder) emitFrame(frameSize int) []float32 {
+	cc := d.mode.Channels
+	d.outBuf = growFloat32(d.outBuf, frameSize/d.downsample*cc)
+	out := d.outBuf
+	if d.downsample != 1 || d.synthesisStageHook != nil {
+		for c := 0; c < cc; c++ {
+			d.emitDecimated(out, c, cc, frameSize)
 		}
-	} else {
-		for i, x := range samples {
-			y := float32(x) + verySmall
-			y += mem
-			mem = coef * y
-			samples[i] = float64(y)
-		}
+		return out
 	}
-	d.preemphMem[ch] = mem
+	x0 := d.postFilter[0].history()[decodeBufferSize-frameSize:]
+	if cc == 2 {
+		d.deemphasis2(x0, d.postFilter[1].history()[decodeBufferSize-frameSize:], out)
+	} else {
+		d.deemphasis1(x0, out)
+	}
+	return out
 }
 
-// applyDeemphasis2 is applyDeemphasis for channels 0 and 1 in one loop.
-// Each channel's recursion is a serial chain of float32 adds and a
-// multiply; running the two chains side by side lets the CPU overlap them.
-// Every channel still performs exactly applyDeemphasis's operations in the
-// same order, so the output bits are unchanged.
-func (d *Decoder) applyDeemphasis2(s0, s1 []float64) {
-	const (
-		coef      = float32(0.850006103515625)
-		verySmall = float32(1e-30)
-	)
-	if len(s0) != len(s1) {
-		d.applyDeemphasis(0, s0)
-		d.applyDeemphasis(1, s1)
-		return
+// CELT's de-emphasis filter: the 48 kHz mode's coefficient (27853/32768) and
+// VERY_SMALL. libopus evaluates x[i] + VERY_SMALL + mem in float and in that
+// order; its accumulating loop without downsampling adds x[i] + mem first.
+const (
+	deemphCoef      = float32(0.850006103515625)
+	deemphVerySmall = float32(1e-30)
+)
+
+// emitDecimated is emitFrame for channel c through a scratch copy: it serves
+// the downsampled output and the test hook, which sees the filter's output
+// before the scaling.
+func (d *Decoder) emitDecimated(out []float32, c, cc, frameSize int) {
+	d.pcmHooked = growFloat32(d.pcmHooked, frameSize)
+	y := d.pcmHooked
+	x := d.postFilter[c].history()[decodeBufferSize-frameSize:]
+	mem := d.preemphMem[c]
+	accumFirst := d.accum && d.downsample == 1
+	for i := range y {
+		var v float32
+		if accumFirst {
+			v = x[i] + mem
+			v += deemphVerySmall
+		} else {
+			v = x[i] + deemphVerySmall
+			v += mem
+		}
+		mem = float32(deemphCoef * v)
+		y[i] = v
 	}
-	s1 = s1[:len(s0)]
-	m0, m1 := d.preemphMem[0], d.preemphMem[1]
-	if d.accum && d.downsample == 1 {
-		for i, x0 := range s0 {
-			y0 := float32(x0) + m0
-			y1 := float32(s1[i]) + m1
-			y0 += verySmall
-			y1 += verySmall
-			m0 = coef * y0
-			m1 = coef * y1
-			s0[i] = float64(y0)
-			s1[i] = float64(y1)
+	d.preemphMem[c] = mem
+	if d.synthesisStageHook != nil {
+		d.synthesisStageHook("pcm", c, widen(y))
+	}
+	for i := 0; i < frameSize/d.downsample; i++ {
+		out[i*cc+c] = y[i*d.downsample] * celtFloatScale
+	}
+}
+
+// deemphasis1 is the full-rate mono output.
+func (d *Decoder) deemphasis1(x, out []float32) {
+	mem := d.preemphMem[0]
+	out = out[:len(x)]
+	if d.accum {
+		for i, v := range x {
+			y := v + mem
+			y += deemphVerySmall
+			mem = float32(deemphCoef * y)
+			out[i] = y * celtFloatScale
 		}
 	} else {
-		for i, x0 := range s0 {
-			y0 := float32(x0) + verySmall
-			y1 := float32(s1[i]) + verySmall
+		for i, v := range x {
+			y := v + deemphVerySmall
+			y += mem
+			mem = float32(deemphCoef * y)
+			out[i] = y * celtFloatScale
+		}
+	}
+	d.preemphMem[0] = mem
+}
+
+// deemphasis2 is the full-rate stereo output. Each channel's recursion is a
+// serial chain of an add and a multiply; running the two side by side lets
+// the CPU overlap them.
+func (d *Decoder) deemphasis2(x0, x1, out []float32) {
+	m0, m1 := d.preemphMem[0], d.preemphMem[1]
+	x1 = x1[:len(x0)]
+	out = out[:2*len(x0)]
+	if d.accum {
+		for i, v0 := range x0 {
+			y0 := v0 + m0
+			y1 := x1[i] + m1
+			y0 += deemphVerySmall
+			y1 += deemphVerySmall
+			m0 = float32(deemphCoef * y0)
+			m1 = float32(deemphCoef * y1)
+			o := out[2*i : 2*i+2 : 2*i+2]
+			o[0] = y0 * celtFloatScale
+			o[1] = y1 * celtFloatScale
+		}
+	} else {
+		for i, v0 := range x0 {
+			y0 := v0 + deemphVerySmall
+			y1 := x1[i] + deemphVerySmall
 			y0 += m0
 			y1 += m1
-			m0 = coef * y0
-			m1 = coef * y1
-			s0[i] = float64(y0)
-			s1[i] = float64(y1)
+			m0 = float32(deemphCoef * y0)
+			m1 = float32(deemphCoef * y1)
+			o := out[2*i : 2*i+2 : 2*i+2]
+			o[0] = y0 * celtFloatScale
+			o[1] = y1 * celtFloatScale
 		}
 	}
 	d.preemphMem[0], d.preemphMem[1] = m0, m1
-}
-
-// emitChannel reports the de-emphasised channel to the test hook and writes
-// it, scaled and downsampled, into the interleaved output.
-func (d *Decoder) emitChannel(output, samples []float64, c, cc, frameSize int) {
-	if d.synthesisStageHook != nil {
-		d.synthesisStageHook("pcm", c, samples)
-	}
-	ds := d.downsample
-	outLen := frameSize / ds
-	if ds == 1 {
-		out := output[c:]
-		for i, v := range samples[:outLen] {
-			out[i*cc] = v * celtFloatScale
-		}
-	} else {
-		for i := 0; i < outLen; i++ {
-			output[i*cc+c] = samples[i*ds] * celtFloatScale
-		}
-	}
 }
 
 // SetAccumulate selects the deemphasis variant libopus uses when the frame
@@ -933,10 +909,12 @@ func (d *Decoder) decodeBandCoeffs(dec *entcode.Decoder, lenBytes, allocTrim int
 	// quant_all_bands: decode all PVQ bands into the interleaved normalised MDCT X[].
 	M := 1 << uint(lm)
 	frameLen := M * int(EBands48000[numBands])
-	X := zeroedFloat32(&d.bandX, ch*frameLen)
+	stride := d.xStride()
+	zeroedFloat32(&d.bandX, ch*stride)
+	X := d.bandX
 	var Y []float32
 	if ch == 2 {
-		Y = X[frameLen:]
+		Y = X[stride : stride+frameLen]
 	}
 	if cap(d.collapse) < numBands*ch {
 		d.collapse = make([]byte, numBands*ch)
@@ -973,29 +951,13 @@ func (d *Decoder) decodeBandCoeffs(dec *entcode.Decoder, lenBytes, allocTrim int
 	}
 
 	if antiCollapseOn {
-		d.antiCollapse(X, collapse, pulses, quantLogE, lm, frameLen, seed, start, end)
-	}
-
-	// Copy decoded (unit-norm) band coefficients back into the band processors.
-	for c := 0; c < ch; c++ {
-		base := c * frameLen
-		for i := 0; i < numBands; i++ {
-			b := d.bandProcs[c].bands[i]
-			s := M * int(EBands48000[i])
-			if base+s+b.Size <= len(X) {
-				src := X[base+s : base+s+b.Size]
-				dst := b.Coeffs[:len(src)]
-				for j, v := range src {
-					dst[j] = float64(v)
-				}
-			}
-		}
+		d.antiCollapse(X, collapse, pulses, quantLogE, lm, stride, seed, start, end)
 	}
 
 	return intensity, dualStereo, nil
 }
 
-func (d *Decoder) antiCollapse(X []float32, collapse []byte, pulses []int, logE []float64, lm, frameLen int, seed uint32, start, end int) {
+func (d *Decoder) antiCollapse(X []float32, collapse []byte, pulses []int, logE []float64, lm, stride int, seed uint32, start, end int) {
 	numBands := d.mode.Bands.NumBands
 	ch := d.codedChannels()
 	M := 1 << uint(lm)
@@ -1028,7 +990,7 @@ func (d *Decoder) antiCollapse(X []float32, collapse []byte, pulses []int, logE 
 			}
 			r = min(thresh, r) * sqrt1
 
-			offset := c*frameLen + int(EBands48000[i])*M
+			offset := c*stride + int(EBands48000[i])*M
 			if offset+n0*M > len(X) {
 				continue
 			}
@@ -1098,14 +1060,14 @@ func (d *Decoder) SetDownsample(n int) {
 }
 
 // DecodePLC performs packet loss concealment (public API)
-func (d *Decoder) DecodePLC() ([]float64, error) {
+func (d *Decoder) DecodePLC() ([]float32, error) {
 	return d.decodeLoss(), nil
 }
 
 // DecodeHybridLoss conceals the CELT layer of a hybrid frame left without
 // CELT data (celt_decode_with_ec with len 0), using that frame's start and
 // end bands as celt_decode_lost does.
-func (d *Decoder) DecodeHybridLoss(start, end int) []float64 {
+func (d *Decoder) DecodeHybridLoss(start, end int) []float32 {
 	d.lastStartBand, d.lastEndBand = start, end
 	return d.decodeLoss()
 }
@@ -1132,13 +1094,6 @@ func (d *Decoder) PhaseInversionDisabled() bool {
 
 // Reset resets the decoder state
 func (d *Decoder) Reset() {
-	// Clear overlap buffers
-	for ch := 0; ch < d.mode.Channels; ch++ {
-		for i := range d.overlap[ch] {
-			d.overlap[ch][i] = 0
-		}
-	}
-
 	// Reset energy history.
 	for i := range d.prevEnergies {
 		d.prevEnergies[i] = 0
@@ -1163,7 +1118,7 @@ func (d *Decoder) Reset() {
 		clear(d.plcTail[c])
 	}
 
-	// Reset post-filters
+	// Reset the post-filters and the synthesis memory
 	for _, pf := range d.postFilter {
 		pf.Reset()
 	}

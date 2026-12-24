@@ -14,12 +14,13 @@ import (
 type SurroundAnalyzer struct {
 	sampleRate int
 	channels   int
-	overlap    [][]float64 // float32 values
-	preemphMem []float64   // float32 values
+	overlap    [][]float32
+	preemphMem []float64 // float32 values
 	modes      map[int]*dsp.CELTMode
 	// Analyze's working buffers; the returned masks alias bandLogE until
 	// the next Analyze call.
-	in, freq, bandLogE []float64
+	in, freq []float32
+	bandLogE []float64
 }
 
 func NewSurroundAnalyzer(sampleRate, channels int) (*SurroundAnalyzer, error) {
@@ -32,12 +33,12 @@ func NewSurroundAnalyzer(sampleRate, channels int) (*SurroundAnalyzer, error) {
 	a := &SurroundAnalyzer{
 		sampleRate: sampleRate,
 		channels:   channels,
-		overlap:    make([][]float64, channels),
+		overlap:    make([][]float32, channels),
 		preemphMem: make([]float64, channels),
 		modes:      map[int]*dsp.CELTMode{},
 	}
 	for channel := range a.overlap {
-		a.overlap[channel] = make([]float64, 120)
+		a.overlap[channel] = make([]float32, 120)
 	}
 	return a, nil
 }
@@ -46,12 +47,12 @@ func (a *SurroundAnalyzer) Clone() *SurroundAnalyzer {
 	clone := &SurroundAnalyzer{
 		sampleRate: a.sampleRate,
 		channels:   a.channels,
-		overlap:    make([][]float64, a.channels),
+		overlap:    make([][]float32, a.channels),
 		preemphMem: append([]float64(nil), a.preemphMem...),
 		modes:      a.modes,
 	}
 	for channel := range a.overlap {
-		clone.overlap[channel] = append([]float64(nil), a.overlap[channel]...)
+		clone.overlap[channel] = append([]float32(nil), a.overlap[channel]...)
 	}
 	return clone
 }
@@ -64,14 +65,6 @@ func (a *SurroundAnalyzer) CopyFrom(src *SurroundAnalyzer) {
 	}
 	copy(a.preemphMem, src.preemphMem)
 	a.modes = src.modes
-}
-
-func surroundGrow(buf *[]float64, n int) []float64 {
-	if cap(*buf) < n {
-		*buf = make([]float64, n)
-	}
-	*buf = (*buf)[:n]
-	return *buf
 }
 
 func (a *SurroundAnalyzer) Reset() {
@@ -108,17 +101,18 @@ func (a *SurroundAnalyzer) Analyze(pcm []float64, frameSize int) ([]float64, err
 		mode = dsp.NewCELTMode(freqSize, overlap, celtWindow(overlap))
 		a.modes[freqSize] = mode
 	}
-	M := 1 << lm
 	pos := surroundChannelPos(a.channels)
-	bandLogE := surroundGrow(&a.bandLogE, a.channels*NumBands48000)
+	bandLogE := growFloat64(a.bandLogE, a.channels*NumBands48000)
+	a.bandLogE = bandLogE
 	var maskLogE [3][NumBands48000]float32
 	for c := range maskLogE {
 		for i := range maskLogE[c] {
 			maskLogE[c][i] = -28
 		}
 	}
-	in := surroundGrow(&a.in, n+overlap)
-	freq := surroundGrow(&a.freq, freqSize)
+	in := growFloat32(a.in, n+overlap)
+	freq := growFloat32(a.freq, freqSize)
+	a.in, a.freq = in, freq
 	for c := 0; c < a.channels; c++ {
 		copy(in, a.overlap[c])
 		// celt_preemphasis (upsampled input is zero-stuffed).
@@ -128,15 +122,14 @@ func (a *SurroundAnalyzer) Analyze(pcm []float64, frameSize int) ([]float64, err
 			if i%upsample == 0 {
 				x = float32(32768) * float32(pcm[(i/upsample)*a.channels+c])
 			}
-			in[overlap+i] = float64(x - m)
+			in[overlap+i] = x - m
 			m = float32(preemphCoef0 * x)
 		}
 		a.preemphMem[c] = float64(m)
 		// Filter out both NaNs and ridiculous signals that could cause NaNs
 		// further down.
 		var sum float32
-		for _, v := range in {
-			f := float32(v)
+		for _, f := range in {
 			sum += float32(f * f)
 		}
 		if !(sum < 1e18) || sum != sum {
@@ -147,15 +140,12 @@ func (a *SurroundAnalyzer) Analyze(pcm []float64, frameSize int) ([]float64, err
 		for frame := 0; frame < n/freqSize; frame++ {
 			mode.CLTMDCTForwardInto(in[freqSize*frame:freqSize*frame+freqSize+overlap], freq)
 			if upsample != 1 {
-				bound := freqSize / upsample
-				for i := 0; i < bound; i++ {
-					freq[i] = float64(float32(freq[i]) * float32(upsample))
-				}
-				clear(freq[bound:])
+				scaleUpsampled(freq, upsample)
 			}
 			// If there are multiple frames, take the max energy.
-			for i := 0; i < NumBands48000; i++ {
-				tmp := float32(bandEnergy32(freq[M*int(EBands48000[i]) : M*int(EBands48000[i+1])]))
+			var amps [2][NumBands48000]float32
+			bandAmplitudes(&amps, [][]float32{freq}, lm)
+			for i, tmp := range amps[0] {
 				if tmp > bandE[i] {
 					bandE[i] = tmp
 				}
@@ -163,7 +153,7 @@ func (a *SurroundAnalyzer) Analyze(pcm []float64, frameSize int) ([]float64, err
 		}
 		var logE [NumBands48000]float32
 		for i := range logE {
-			logE[i] = float32(amp2Log2Band(float64(bandE[i]), i))
+			logE[i] = amp2Log2Band(bandE[i], i)
 		}
 		// Spreading function with -6 dB/band going up and -12 dB/band going
 		// down.
@@ -196,7 +186,7 @@ func (a *SurroundAnalyzer) Analyze(pcm []float64, frameSize int) ([]float64, err
 	for i := 0; i < NumBands48000; i++ {
 		maskLogE[1][i] = min(maskLogE[0][i], maskLogE[2][i])
 	}
-	channelOffset := float32(float32(0.5) * float32(celtLog2F32(float64(float32(2)/float32(a.channels-1)))))
+	channelOffset := float32(float32(0.5) * celtLog2F32(float32(2)/float32(a.channels-1)))
 	for c := range maskLogE {
 		for i := range maskLogE[c] {
 			maskLogE[c][i] += channelOffset

@@ -3,7 +3,7 @@
 - **Objective:** speed up the hottest inner loops with vector instructions
   while every packet, final range and decoded sample stays bit-identical to
   the scalar build on every architecture.
-- **Status (last updated 2026-11-24, 2b):** phase 1 is implemented on
+- **Status (last updated 2026-12-24, phase 6):** phase 1 is implemented on
   `perf/simd-pitch-xcorr` (PR #42): the `internal/kernels` package with
   three amd64 kernels, its tests, and the CI guards. The first part of
   phase 2 (warped AR noise shaping and short-term prediction across
@@ -13,7 +13,9 @@
   reassociated SILK synthesis prediction) is on `perf/simd-celt-fft`,
   stacked on phase 2. Phase 3b (the decoder's comb post-filter) is on
   `perf/simd-combfilter`, stacked on 3a. Phase 4 (arm64 NEON versions of
-  every kernel) is on `perf/simd-neon`, stacked on 3b. None is merged.
+  every kernel) is on `perf/simd-neon`, stacked on 3b. Phases 1 to 5 are
+  merged. Phase 6 (the rest of the encoder, and float32 synthesis in the
+  decoder) is on `claude/happy-curie-vvk427`.
 - **Inputs:** the four 2026-11-22 performance audits (ARCH-03 in
   [the Gemini high audit](../memory/audits/2026-11-22-perf-memory-optimization-audit.md)),
   CPU profiles of `BenchmarkPerfDefault` and `BenchmarkDecodeOfficialVectors`
@@ -429,6 +431,78 @@ workflow on ubuntu-latest and ubuntu-24.04-arm (encoder/decoder oracles,
 libopus audit, parity hunt and chaos CTL cells). The libopus audit's NaN
 input cells (`TestAuditEdgeInputs/nan/`) differ from libopus on `main` as
 well and are skipped there.
+
+## Phase 6 (implemented): the rest of the encoder
+
+Profiled again after phase 5, on Linux with AVX2. Three findings shaped it:
+
+- Much time went into copies between float64 and float32 slices around
+  kernels, not into arithmetic. The decoder's synthesis and post-processing
+  and the encoder's analysis now keep float32 buffers from end to end.
+- Data-dependent branches cost more than the operations they skip (signs of
+  a band, spreading counts, the PVQ search). Those loops are branch-free.
+- A serial float sum is bound by the addition latency. Where several sums
+  are needed (lags, subframes, matrix rows), running them side by side is
+  exact and fills the machine.
+
+| Kernel | Used by | amd64 | arm64 |
+|---|---|---|---|
+| `PVQSearch` | `op_pvq_search` | AVX2 | search in NEON, rest Go |
+| `NSQDelDec` | `silk_NSQ_del_dec`, whole sample loop | AVX2 | phase 2 kernels |
+| `NLSFSearch` | `silk_NLSF_del_dec_quant` | AVX2 | NEON |
+| `LagProducts`, `LagProducts64`, `LPCResidual32` | pitch analysis, LTP | AVX | NEON |
+| `Burg` | `silk_burg_modified_FLP` | AVX | Go |
+| `LTPResidual32`, `DecimateFold`, `PolyQ16` | gains, input resampler, A2NLSF | AVX, AVX2 | NEON |
+| `TonalPhase`, `TonalEnergy`, `GemmAccum`, `DownmixClamp` | tonality analysis | AVX, AVX2 | NEON, last one Go |
+| `MDCTPreRotate`, `MDCTPostRotate`, `TDACWindow` | MDCT | SSE | NEON |
+| `FFTFirst4`, `FFTRadix2`, `CountBelow` | FFT, spreading | AVX, AVX2 | NEON |
+| `Haar`, `StereoMerge`, `Scale`, `ScaleInt32` | band shapes | SSE | NEON |
+| `HalfBand2`, `FIRInPlace32`, `MaxAbs64`, `EnergyEstimate64` | encoder input | AVX, AVX2 | NEON, last two Go |
+
+Two kernels do not compute what the scalar code computes, step by step, and
+need an argument for why the result is the same:
+
+- **`PVQSearch.Place`** compares quotients where libopus cross-multiplies.
+  It accepts a maximum only if every other bin is smaller by more than the
+  rounding error of both methods. Otherwise the scalar step places the pulse.
+- **`NSQDelDec`** uses int64 products where libopus wraps in int32. It checks
+  every sample that the filter states stay below a bound that rules out
+  wrapping, and returns to the Go loop when they do not.
+
+Smaller changes without assembly: the encoder no longer resynthesises the
+spectrum when nothing reads it, PVQ indices are coded from one row of the
+U(n,k) table, and the LPC input is built once per frame.
+
+### Tried and dropped
+
+No gain beyond noise: profile-guided optimisation, an AVX2 decoder for PVQ
+indices, SIMD short-term prediction in the SILK decoder (16 taps), a
+branch-free range decoder renormalisation, and int8 state indices in the
+NLSF search. The rotation of `exp_rotation`, the range coder and SILK
+synthesis are serial chains; they are what is left at the top of the
+decoder profiles.
+
+### Verification done
+
+- Packets, final ranges and PCM of a 2500-cell random codec matrix equal
+  the base commit's, in the default and the `purego` build after every
+  commit, and in 300 cells of an arm64 build under qemu.
+- Every kernel test on SSE-only, fallback, `purego` and NEON (qemu) paths;
+  once also with every buffer ending, then starting, at an unmapped page.
+- `FuzzKernelsFloat` and `FuzzKernelsFixed` now cover the new kernels, by
+  running the bodies of the unit tests on fuzzer-chosen input.
+- `go test -tags opusref` against plain-C libopus 1.6.1 (`gcc -O1`, no SIMD):
+  the encoder, decoder, chaos, hunt and audit cells give the same results as
+  the base commit. The real-audio audit cells ran on decoded official
+  vectors in place of the corpus, which was not available. One of them,
+  `TestAuditMultistream/ctl-bitrate/fam1/ch6`, differs from libopus in one
+  of 300 packets; the base commit differs in the same packet by the same
+  bytes, so this is older than phase 6.
+- `go test -race ./...`, no fused multiply-add in compiled arm64 code or in
+  assembly, and Go 1.24.11 builds for amd64 and arm64.
+- No arm64 timings: qemu says nothing about speed.
+
+Measurements are in [the performance baseline](../../docs/PERF_BASELINE.md).
 
 ## Not planned
 

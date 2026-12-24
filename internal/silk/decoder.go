@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 
 	"github.com/darui3018823/opus/internal/entcode"
 	"github.com/darui3018823/opus/internal/kernels"
@@ -215,15 +216,12 @@ type Decoder struct {
 	nlsfIndexBuf [silkMaxLPCOrder + 1]int
 	lpcSetBuf    [2][silkMaxLPCOrder]int16
 	pulseBuf     []int16
-	// Output scratch: decodeFrame's float frame, the stereo output frame
-	// and the side frame of decodeMultiStereoEC. Callers append them to the
-	// packet output before the next frame.
-	frameOut []float64
-	msOut    []float64
-	sideI16  []int16
-	msX      []int16
+	// The side frame of a stereo stream and the mid/side conversion's input,
+	// reused between frames.
+	sideI16 []int16
+	msX     []int16
 	// packetOut backs DecodeMultiWithDecoderReuse's result.
-	packetOut []float64
+	packetOut []int16
 	// Decoders that parse past the LBRR frames of a packet; re-initialised
 	// for every packet (see consumeLBRRFrames).
 	lbrrMid, lbrrSide *Decoder
@@ -373,8 +371,6 @@ func (d *Decoder) init(sampleRate, channels, frameMs int) error {
 		synthSLTP:     d.synthSLTP,
 		synthOut:      d.synthOut,
 		pulseBuf:      d.pulseBuf,
-		frameOut:      d.frameOut,
-		msOut:         d.msOut,
 		sideI16:       d.sideI16,
 		msX:           d.msX,
 		packetOut:     d.packetOut,
@@ -488,13 +484,33 @@ func (d *Decoder) FrameSize() int {
 //   - VAD flags for all frames (1 bit each)
 //   - LBRR flag for channel (1 bit)
 //   - Frame data for each frame sequentially
+//
+// It returns interleaved samples at the internal rate, normalized to [-1, 1].
 func (d *Decoder) DecodeMulti(packet []byte, nFrames int) ([]float64, error) {
+	nFrames = max(nFrames, 1)
+	pcm, err := d.decodeMultiPacket(packet, nFrames)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]float64, len(pcm))
+	if d.channels == 1 || d.apiMono {
+		for i, v := range pcm {
+			out[i] = float64(v) / 32768.0
+		}
+		return out, nil
+	}
+	for frame := 0; frame+2*d.frameSize <= len(pcm); frame += 2 * d.frameSize {
+		for i := 0; i < d.frameSize; i++ {
+			out[frame+2*i] = float64(pcm[frame+i]) / 32768.0
+			out[frame+2*i+1] = float64(pcm[frame+d.frameSize+i]) / 32768.0
+		}
+	}
+	return out, nil
+}
+
+func (d *Decoder) decodeMultiPacket(packet []byte, nFrames int) ([]int16, error) {
 	if len(packet) == 0 {
 		return nil, fmt.Errorf("empty packet")
-	}
-
-	if nFrames < 1 {
-		nFrames = 1
 	}
 
 	if d.channels == 2 {
@@ -505,12 +521,12 @@ func (d *Decoder) DecodeMulti(packet []byte, nFrames int) ([]float64, error) {
 	// lost packet and runs the PLC for the packet duration.
 	if len(packet) < 2 {
 		d.lastFinalRange = 0
-		return d.concealLostFrames(nFrames)
+		return d.concealLostFrames(nFrames), nil
 	}
 
 	dec := entcode.NewDecoder(packet)
 	if dec.Error() != nil {
-		return d.concealPacketLoss()
+		return d.concealPacketLoss(), nil
 	}
 	pcm, err := d.decodeMultiMonoEC(dec, nFrames, nil)
 	d.lastFinalRange = dec.GetRng()
@@ -520,23 +536,24 @@ func (d *Decoder) DecodeMulti(packet []byte, nFrames int) ([]float64, error) {
 // DecodeMultiWithDecoder decodes nFrames SILK frames from an already-initialised
 // range decoder, used by the hybrid path where SILK and CELT share one entropy
 // stream. The caller is responsible for the decoder lifetime; this method does
-// not create or finalise it. The result is interleaved SILK PCM at the internal
-// rate (one frame's worth per SILK frame).
-func (d *Decoder) DecodeMultiWithDecoder(dec *entcode.Decoder, nFrames int) ([]float64, error) {
+// not create or finalise it. The result is the int16 PCM at the internal rate,
+// frame after frame; a stereo frame is its FrameSize() left samples followed
+// by its right ones (the mid channel alone after SetAPIMono).
+func (d *Decoder) DecodeMultiWithDecoder(dec *entcode.Decoder, nFrames int) ([]int16, error) {
 	return d.decodeMultiWithDecoder(dec, nFrames, nil)
 }
 
 // DecodeMultiWithDecoderReuse is DecodeMultiWithDecoder writing into a
 // decoder-owned buffer: the result is valid until the next call.
-func (d *Decoder) DecodeMultiWithDecoderReuse(dec *entcode.Decoder, nFrames int) ([]float64, error) {
+func (d *Decoder) DecodeMultiWithDecoderReuse(dec *entcode.Decoder, nFrames int) ([]int16, error) {
 	return d.decodeMultiWithDecoder(dec, nFrames, &d.packetOut)
 }
 
-func (d *Decoder) decodeMultiWithDecoder(dec *entcode.Decoder, nFrames int, out *[]float64) ([]float64, error) {
+func (d *Decoder) decodeMultiWithDecoder(dec *entcode.Decoder, nFrames int, out *[]int16) ([]int16, error) {
 	if nFrames < 1 {
 		nFrames = 1
 	}
-	var pcm []float64
+	var pcm []int16
 	var err error
 	if d.channels == 2 {
 		pcm, err = d.decodeMultiStereoEC(dec, nFrames, out)
@@ -565,18 +582,18 @@ func (d *Decoder) Pitch() int {
 // nFrames is the number of 10 or 20 ms SILK frames represented by the packet.
 // If no LBRR frame is present for a slot, packet-loss concealment is used for
 // that slot, matching libopus decode_fec behaviour.
-func (d *Decoder) DecodeFEC(packet []byte, nFrames int) ([]float64, error) {
+func (d *Decoder) DecodeFEC(packet []byte, nFrames int) ([]int16, error) {
 	if nFrames < 1 {
 		nFrames = 1
 	}
 	if len(packet) < 2 {
 		d.lastFinalRange = 0
-		return d.concealFECFrames(nFrames)
+		return d.concealFECFrames(nFrames), nil
 	}
 	dec := entcode.NewDecoder(packet)
 	if dec.Error() != nil {
 		d.lastFinalRange = 0
-		return d.concealFECFrames(nFrames)
+		return d.concealFECFrames(nFrames), nil
 	}
 	if d.channels == 2 {
 		pcm, err := d.decodeFECStereo(dec, nFrames)
@@ -590,9 +607,8 @@ func (d *Decoder) DecodeFEC(packet []byte, nFrames int) ([]float64, error) {
 	}
 	lbrrFlag := dec.DecodeBitLogp(1)
 	if !lbrrFlag {
-		pcm, err := d.concealFECFrames(nFrames)
 		d.lastFinalRange = dec.GetRng()
-		return pcm, err
+		return d.concealFECFrames(nFrames), nil
 	}
 	mask := 1
 	if nFrames == 2 {
@@ -607,46 +623,40 @@ func (d *Decoder) DecodeFEC(packet []byte, nFrames int) ([]float64, error) {
 }
 
 // DecodePLC conceals nFrames consecutive lost SILK frames using the current
-// synthesis history. Stereo decoding conceals the mid and side states
+// synthesis history, returning them like DecodeMultiWithDecoder. Stereo decoding conceals the mid and side states
 // independently before applying the retained M/S predictor.
-func (d *Decoder) DecodePLC(nFrames int) ([]float64, error) {
+func (d *Decoder) DecodePLC(nFrames int) ([]int16, error) {
 	if nFrames < 1 {
 		nFrames = 1
 	}
 	if d.channels == 1 {
-		return d.concealLostFrames(nFrames)
+		return d.concealLostFrames(nFrames), nil
 	}
 	if d.side == nil {
 		return nil, fmt.Errorf("missing SILK side-channel decoder")
 	}
 
-	out := make([]float64, 0, d.frameSize*nFrames*2)
+	out := make([]int16, 0, d.frameSize*nFrames*2)
 	for frame := 0; frame < nFrames; frame++ {
-		mid, err := d.concealPacketLossMono()
-		if err != nil {
-			return nil, err
-		}
+		mid := d.concealPacketLossMono()
 		// silk_Decode on a loss: the side channel is only concealed when
 		// the previous frame coded it (has_side = !prev_decode_only_middle);
 		// otherwise it is silent. Every channel's gain clamping is removed
 		// and prev_decode_only_middle is left as it was.
-		var side []float64
+		var side []int16
 		if d.prevDecodeOnlyMiddle {
-			side = make([]float64, len(mid))
+			side = make([]int16, len(mid))
 			d.side.prevGainIndex = 10
 		} else {
-			side, err = d.side.concealPacketLoss()
-			if err != nil {
-				return nil, err
-			}
+			side = d.side.concealPacketLoss()
 		}
-		out = append(out, d.stereoOutput(mid, side, d.stereoPredPrevQ13)...)
+		out = d.appendStereo(out, mid, side, d.stereoPredPrevQ13)
 	}
 	return out, nil
 }
 
-func (d *Decoder) decodeFECChannel(dec *entcode.Decoder, nFrames, mask int) ([]float64, error) {
-	allPCM := make([]float64, 0, d.frameSize*nFrames)
+func (d *Decoder) decodeFECChannel(dec *entcode.Decoder, nFrames, mask int) ([]int16, error) {
+	allPCM := make([]int16, 0, d.frameSize*nFrames)
 	prevPresent := false
 	for i := 0; i < nFrames; i++ {
 		present := mask&(1<<uint(i)) != 0
@@ -665,7 +675,7 @@ func (d *Decoder) decodeFECChannel(dec *entcode.Decoder, nFrames, mask int) ([]f
 	return allPCM, nil
 }
 
-func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]float64, error) {
+func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]int16, error) {
 	if d.side == nil {
 		return nil, fmt.Errorf("missing SILK side-channel decoder")
 	}
@@ -689,7 +699,7 @@ func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]float64,
 			masks[ch] = dec.DecodeIcdf(silkLBRRFlags3ICDF[:], 8) + 1
 		}
 	}
-	out := make([]float64, 0, d.frameSize*nFrames*2)
+	out := make([]int16, 0, d.frameSize*nFrames*2)
 	for frame := 0; frame < nFrames; frame++ {
 		midPresent := masks[0]&(1<<uint(frame)) != 0
 		sidePresent := masks[1]&(1<<uint(frame)) != 0
@@ -702,7 +712,7 @@ func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]float64,
 			}
 		}
 
-		var mid []float64
+		var mid []int16
 		var err error
 		if midPresent {
 			mid, err = d.decodeFrameMono(dec, 1, frame > 0 && masks[0]&(1<<uint(frame-1)) != 0)
@@ -721,7 +731,7 @@ func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]float64,
 		}
 		// has_side = !prev_decode_only_middle || side LBRR flag: without
 		// it the side channel is silent.
-		side := make([]float64, d.frameSize)
+		side := make([]int16, d.frameSize)
 		if !d.prevDecodeOnlyMiddle || sidePresent {
 			if sidePresent {
 				side, err = d.side.decodeFrame(dec, 1, frame > 0 && masks[1]&(1<<uint(frame-1)) != 0)
@@ -733,66 +743,60 @@ func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]float64,
 			}
 		}
 
-		out = append(out, d.stereoOutput(mid, side, predQ13)...)
+		out = d.appendStereo(out, mid, side, predQ13)
 		d.prevDecodeOnlyMiddle = decodeOnlyMiddle
 	}
 	return out, nil
 }
 
-func (d *Decoder) concealPacketLossMono() ([]float64, error) {
-	channels := d.channels
-	d.channels = 1
-	pcm, err := d.concealPacketLoss()
-	d.channels = channels
-	return pcm, err
+func (d *Decoder) concealPacketLossMono() []int16 {
+	pcm := d.concealLBRRGapMono()
+	d.prevGainIndex = 10
+	return pcm
 }
 
-func (d *Decoder) concealLBRRGapMono() []float64 {
+func (d *Decoder) concealLBRRGapMono() []int16 {
 	channels := d.channels
 	d.channels = 1
-	pcm := d.concealLBRRGap()
+	pcm := d.concealFrame()
 	d.channels = channels
 	return pcm
 }
 
 // concealFECFrames conceals nFrames frames of a packet decoded through the
 // FEC path that carries no usable LBRR data (FLAG_DECODE_LBRR concealment).
-func (d *Decoder) concealFECFrames(nFrames int) ([]float64, error) {
-	allPCM := make([]float64, 0, d.frameSize*nFrames)
+func (d *Decoder) concealFECFrames(nFrames int) []int16 {
+	allPCM := make([]int16, 0, d.frameSize*nFrames)
 	for i := 0; i < nFrames; i++ {
 		allPCM = append(allPCM, d.concealLBRRGap()...)
 	}
-	return allPCM, nil
+	return allPCM
 }
 
 // concealLostFrames conceals nFrames frames of a lost or empty packet
 // (FLAG_PACKET_LOST concealment).
-func (d *Decoder) concealLostFrames(nFrames int) ([]float64, error) {
-	allPCM := make([]float64, 0, d.frameSize*nFrames)
+func (d *Decoder) concealLostFrames(nFrames int) []int16 {
+	allPCM := make([]int16, 0, d.frameSize*nFrames)
 	for i := 0; i < nFrames; i++ {
-		pcm, err := d.concealPacketLoss()
-		if err != nil {
-			return nil, err
-		}
-		allPCM = append(allPCM, pcm...)
+		allPCM = append(allPCM, d.concealPacketLoss()...)
 	}
-	return allPCM, nil
+	return allPCM
 }
 
-// decodeMultiMonoEC decodes the mono SILK frames from a shared range decoder.
 // packetOutput returns an empty slice with room for n samples: (*out)[:0]
 // grown as needed, or a new slice when out is nil.
-func packetOutput(out *[]float64, n int) []float64 {
+func packetOutput(out *[]int16, n int) []int16 {
 	if out == nil {
-		return make([]float64, 0, n)
+		return make([]int16, 0, n)
 	}
 	if cap(*out) < n {
-		*out = make([]float64, 0, n)
+		*out = make([]int16, 0, n)
 	}
 	return (*out)[:0]
 }
 
-func (d *Decoder) decodeMultiMonoEC(dec *entcode.Decoder, nFrames int, out *[]float64) ([]float64, error) {
+// decodeMultiMonoEC decodes the mono SILK frames from a shared range decoder.
+func (d *Decoder) decodeMultiMonoEC(dec *entcode.Decoder, nFrames int, out *[]int16) ([]int16, error) {
 	// Per libopus dec_API.c: decode VAD flags for all frames first, then LBRR flag
 	var vadBuf [maxSILKFramesPerPacket]uint32
 	vadFlags := vadBuf[:0]
@@ -829,7 +833,7 @@ func (d *Decoder) decodeMultiMonoEC(dec *entcode.Decoder, nFrames int, out *[]fl
 	}
 	if lbrrMask != 0 {
 		if err := d.consumeLBRRFrames(dec, nFrames, lbrrMask); err != nil {
-			return d.concealPacketLoss()
+			return d.concealPacketLoss(), nil
 		}
 	}
 
@@ -839,7 +843,7 @@ func (d *Decoder) decodeMultiMonoEC(dec *entcode.Decoder, nFrames int, out *[]fl
 		pcm, err := d.decodeFrame(dec, vadFlags[i], i > 0)
 		if err != nil {
 			// PLC for this frame
-			pcm, _ = d.concealPacketLoss()
+			pcm = d.concealPacketLoss()
 		}
 		allPCM = append(allPCM, pcm...)
 	}
@@ -886,7 +890,7 @@ func (d *Decoder) freshLBRRDecoder(slot **Decoder, frameMs int) (*Decoder, error
 	return *slot, nil
 }
 
-func (d *Decoder) decodeMultiStereo(packet []byte, nFrames int) ([]float64, error) {
+func (d *Decoder) decodeMultiStereo(packet []byte, nFrames int) ([]int16, error) {
 	if d.side == nil {
 		return nil, fmt.Errorf("missing SILK side-channel decoder")
 	}
@@ -898,13 +902,13 @@ func (d *Decoder) decodeMultiStereo(packet []byte, nFrames int) ([]float64, erro
 
 	dec := entcode.NewDecoder(packet)
 	if dec.Error() != nil {
-		return d.concealPacketLoss()
+		return d.concealPacketLoss(), nil
 	}
 	return d.decodeMultiStereoEC(dec, nFrames, nil)
 }
 
 // decodeMultiStereoEC decodes the stereo SILK frames from a shared range decoder.
-func (d *Decoder) decodeMultiStereoEC(dec *entcode.Decoder, nFrames int, out *[]float64) ([]float64, error) {
+func (d *Decoder) decodeMultiStereoEC(dec *entcode.Decoder, nFrames int, out *[]int16) ([]int16, error) {
 	if d.side == nil {
 		return nil, fmt.Errorf("missing SILK side-channel decoder")
 	}
@@ -966,22 +970,9 @@ func (d *Decoder) decodeMultiStereoEC(dec *entcode.Decoder, nFrames int, out *[]
 			decodeOnlyMiddle = dec.DecodeIcdf(silkStereoOnlyCodeMidICDF[:], 8) != 0
 		}
 
-		// The mid and side frames stay int16 into silk_stereo_MS_to_LR; only
-		// a concealed mid frame goes through the float path.
-		var midF []float64
-		channels := d.channels
-		d.channels = 1
-		mid16, err := d.decodeFrameI16(dec, vadFlags[0][i], i > 0)
-		d.channels = channels
+		mid, err := d.decodeFrameMono(dec, vadFlags[0][i], i > 0)
 		if err != nil {
-			midF, _ = d.concealPacketLoss()
-			if len(midF) == d.frameSize*2 {
-				tmp := make([]float64, d.frameSize)
-				for j := range tmp {
-					tmp[j] = midF[j*2]
-				}
-				midF = tmp
-			}
+			mid = d.concealPacketLossMono()
 		}
 
 		if cap(d.sideI16) < d.frameSize {
@@ -1000,22 +991,14 @@ func (d *Decoder) decodeMultiStereoEC(dec *entcode.Decoder, nFrames int, out *[]
 			// independently without LTP scaling
 			// (CODE_INDEPENDENTLY_NO_LTP_SCALING).
 			d.side.noLTPScaling = i > 0 && d.prevDecodeOnlyMiddle
-			pcm, err := d.side.decodeFrameI16(dec, vadFlags[1][i], sideConditional)
+			pcm, err := d.side.decodeFrame(dec, vadFlags[1][i], sideConditional)
 			d.side.noLTPScaling = false
 			if err == nil {
 				copy(side16, pcm)
 			}
 		}
 
-		if midF != nil {
-			side := make([]float64, d.frameSize)
-			for j, v := range side16 {
-				side[j] = float64(v) / 32768.0
-			}
-			allPCM = append(allPCM, d.stereoOutput(midF, side, predQ13)...)
-		} else {
-			allPCM = append(allPCM, d.stereoOutputI16(mid16, side16, predQ13)...)
-		}
+		allPCM = d.appendStereo(allPCM, mid, side16, predQ13)
 		d.prevDecodeOnlyMiddle = decodeOnlyMiddle
 	}
 	return allPCM, nil
@@ -1055,7 +1038,7 @@ func (d *Decoder) consumeStereoLBRRFrames(dec *entcode.Decoder, nFrames int, mas
 	return nil
 }
 
-func (d *Decoder) decodeFrameMono(dec *entcode.Decoder, vadFlag uint32, conditionalGain bool) ([]float64, error) {
+func (d *Decoder) decodeFrameMono(dec *entcode.Decoder, vadFlag uint32, conditionalGain bool) ([]int16, error) {
 	channels := d.channels
 	d.channels = 1
 	pcm, err := d.decodeFrame(dec, vadFlag, conditionalGain)
@@ -1147,38 +1130,19 @@ func (d *Decoder) ResetStereoPrediction() {
 	d.stereoSide = [2]int16{}
 }
 
-// stereoOutput is the stereo stream's output stage: silk_stereo_MS_to_LR
-// for a stereo output, the mid channel alone (the predictors and the side
+// appendStereo is the stereo stream's output stage on one frame:
+// silk_stereo_MS_to_LR for a stereo output, appending the left and then the
+// right samples to out, or the mid channel alone (the predictors and the side
 // history kept) for a mono output.
-func (d *Decoder) stereoOutput(mid, side []float64, predQ13 [2]int32) []float64 {
-	if d.apiMono {
-		return append([]float64(nil), mid[:d.frameSize]...)
-	}
-	return d.stereoMSToLR(mid, side, predQ13)
-}
-
-// stereoOutputI16 is stereoOutput on int16 mid and side frames (the float
-// frames are these divided by 32768, so the result is the same).
-func (d *Decoder) stereoOutputI16(mid, side []int16, predQ13 [2]int32) []float64 {
+func (d *Decoder) appendStereo(out, mid, side []int16, predQ13 [2]int32) []int16 {
 	n := d.frameSize
 	if d.apiMono {
-		out := d.msOutBuf(n)
-		for i := range out {
-			out[i] = float64(mid[i]) / 32768.0
-		}
-		return out
+		return append(out, mid[:n]...)
 	}
 	x1, x2 := d.stereoMSInput(n)
 	copy(x1[2:], mid[:min(n, len(mid))])
 	copy(x2[2:], side[:min(n, len(side))])
-	return d.stereoMSToLRCore(x1, x2, predQ13)
-}
-
-func (d *Decoder) msOutBuf(n int) []float64 {
-	if cap(d.msOut) < n {
-		d.msOut = make([]float64, n)
-	}
-	return d.msOut[:n]
+	return d.appendMSToLR(out, x1, x2, predQ13)
 }
 
 // stereoMSInput returns zeroed x1/x2 buffers of n+2 samples whose first two
@@ -1195,23 +1159,8 @@ func (d *Decoder) stereoMSInput(n int) (x1, x2 []int16) {
 	return x1, x2
 }
 
-func (d *Decoder) stereoMSToLR(mid, side []float64, predQ13 [2]int32) []float64 {
-	n := d.frameSize
-	x1, x2 := d.stereoMSInput(n)
-	for i := 0; i < n; i++ {
-		if i < len(mid) {
-			x1[i+2] = floatToInt16Sample(mid[i])
-		}
-		if i < len(side) {
-			x2[i+2] = floatToInt16Sample(side[i])
-		}
-	}
-	return d.stereoMSToLRCore(x1, x2, predQ13)
-}
-
-// stereoMSToLRCore is silk_stereo_MS_to_LR on x1/x2 from stereoMSInput; the
-// returned interleaved frame is d.msOut.
-func (d *Decoder) stereoMSToLRCore(x1, x2 []int16, predQ13 [2]int32) []float64 {
+// appendMSToLR is silk_stereo_MS_to_LR on x1/x2 from stereoMSInput.
+func (d *Decoder) appendMSToLR(out, x1, x2 []int16, predQ13 [2]int32) []int16 {
 	n := d.frameSize
 	d.stereoMid[0], d.stereoMid[1] = x1[n], x1[n+1]
 	d.stereoSide[0], d.stereoSide[1] = x2[n], x2[n+1]
@@ -1243,47 +1192,22 @@ func (d *Decoder) stereoMSToLRCore(x1, x2 []int16, predQ13 [2]int32) []float64 {
 	}
 	d.stereoPredPrevQ13 = predQ13
 
-	out := d.msOutBuf(n * 2)
-	for i := 0; i < n; i++ {
-		l := clamp16(int32(x1[i+1]) + int32(x2[i+1]))
-		r := clamp16(int32(x1[i+1]) - int32(x2[i+1]))
-		out[i*2] = float64(l) / 32768.0
-		out[i*2+1] = float64(r) / 32768.0
+	base := len(out)
+	out = slices.Grow(out, 2*n)[:base+2*n]
+	left, right := out[base:base+n], out[base+n:]
+	for i := range left {
+		mid, side := int32(x1[i+1]), int32(x2[i+1])
+		left[i] = clamp16(mid + side)
+		right[i] = clamp16(mid - side)
 	}
 	return out
 }
 
-// decodeFrame performs the full SILK frame decode per RFC 6716 §4.2 / libopus dec_API.c.
+// decodeFrame decodes one frame to int16 PCM per RFC 6716 §4.2 / libopus dec_API.c.
 // vadFlag: 1 if frame is voice-active, 0 if not (pre-decoded from packet header).
-// conditionalGain is true for the second and later SILK frames in the same range stream.
-func (d *Decoder) decodeFrame(dec *entcode.Decoder, vadFlag uint32, conditionalGain bool) ([]float64, error) {
-	outputI16, err := d.decodeFrameI16(dec, vadFlag, conditionalGain)
-	if err != nil {
-		return nil, err
-	}
-	// Convert int16 PCM → float64 normalized to [-1, 1]
-	if d.channels == 2 {
-		stereo := make([]float64, d.frameSize*2)
-		for i, s := range outputI16 {
-			v := float64(s) / 32768.0
-			stereo[i*2] = v
-			stereo[i*2+1] = v
-		}
-		return stereo, nil
-	}
-	if cap(d.frameOut) < d.frameSize {
-		d.frameOut = make([]float64, d.frameSize)
-	}
-	result := d.frameOut[:d.frameSize]
-	for i, s := range outputI16 {
-		result[i] = float64(s) / 32768.0
-	}
-	return result, nil
-}
-
-// decodeFrameI16 decodes one frame to int16 PCM. The result is the
+// conditionalGain is true for the second and later SILK frames in the same range stream. The result is the
 // decoder's synthesis buffer: it is valid until the next frame decoded by d.
-func (d *Decoder) decodeFrameI16(dec *entcode.Decoder, vadFlag uint32, conditionalGain bool) ([]int16, error) {
+func (d *Decoder) decodeFrame(dec *entcode.Decoder, vadFlag uint32, conditionalGain bool) ([]int16, error) {
 
 	// ── 2. Signal type + quantization offset type ────────────────────────────
 	// From decode_indices.c: use VAD flag to select table
@@ -2656,34 +2580,26 @@ func (d *Decoder) synthesize(
 	return output
 }
 
-// concealPacketLoss conceals one lost SILK frame with the libopus PLC and
-// returns it as normalized float samples. It mirrors the FLAG_PACKET_LOST
-// branch of silk_Decode, including the LastGainIndex reset that prevents the
-// gain from bouncing back when losses hit a decaying signal.
-func (d *Decoder) concealPacketLoss() ([]float64, error) {
+// concealPacketLoss conceals one lost SILK frame with the libopus PLC. It
+// mirrors the FLAG_PACKET_LOST branch of silk_Decode, including the
+// LastGainIndex reset that prevents the gain from bouncing back when losses
+// hit a decaying signal.
+func (d *Decoder) concealPacketLoss() []int16 {
 	pcm := d.concealLBRRGap()
 	d.prevGainIndex = 10
-	return pcm, nil
+	return pcm
 }
 
 // concealLBRRGap conceals one frame whose LBRR data is absent while decoding
 // in-band FEC. libopus reaches silk_PLC through FLAG_DECODE_LBRR here, so
-// the gain index is left untouched.
-func (d *Decoder) concealLBRRGap() []float64 {
+// the gain index is left untouched. A stereo decoder repeats the frame for
+// the right channel. The result is valid until the next frame.
+func (d *Decoder) concealLBRRGap() []int16 {
 	frame := d.concealFrame()
-	result := make([]float64, d.frameSize)
-	for i, s := range frame {
-		result[i] = float64(s) / 32768.0
-	}
 	if d.channels == 2 {
-		stereo := make([]float64, d.frameSize*2)
-		for i, s := range result {
-			stereo[i*2] = s
-			stereo[i*2+1] = s
-		}
-		return stereo
+		return append(append(make([]int16, 0, 2*len(frame)), frame...), frame...)
 	}
-	return result
+	return frame
 }
 
 // Reset resets the decoder state.
@@ -2817,7 +2733,7 @@ func (d *Decoder) CopyAllStateFrom(src *Decoder) {
 	*d = *src
 	// Work buffers must not be shared with src.
 	d.synthExc, d.synthSLTPQ15, d.synthOutBufQ0, d.synthSLPCQ14, d.synthSLTP, d.synthOut, d.pulseBuf = nil, nil, nil, nil, nil, nil, nil
-	d.frameOut, d.msOut, d.sideI16, d.msX, d.packetOut = nil, nil, nil, nil, nil
+	d.sideI16, d.msX, d.packetOut = nil, nil, nil
 	d.lbrrMid, d.lbrrSide = nil, nil
 	d.prevNLSFQ15 = append([]int16(nil), src.prevNLSFQ15...)
 	d.lpcState = append([]int32(nil), src.lpcState...)

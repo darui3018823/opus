@@ -467,16 +467,17 @@ func (d *ProjectionDecoder) Gain() int { return d.multistream.Gain() }
 
 // DecodeFloat decodes and demixes a packet to caller-owned interleaved float64 PCM.
 func (d *ProjectionDecoder) DecodeFloat(data []byte) ([]float64, error) {
-	coded, err := d.multistream.DecodeFloat(data)
-	if err != nil {
-		return nil, err
-	}
-	return d.demixFloat(coded), nil
+	pcm, err := d.DecodeFloat32(data)
+	return widenPCM(pcm), err
 }
 
 // DecodeFloat32 decodes and demixes a packet to caller-owned interleaved float32 PCM.
 func (d *ProjectionDecoder) DecodeFloat32(data []byte) ([]float32, error) {
-	return float64sToFloat32s(d.DecodeFloat(data))
+	coded, err := d.multistream.decodeMapped(data, false, true)
+	if err != nil {
+		return nil, err
+	}
+	return d.demixFloat(coded), nil
 }
 
 // Decode decodes and demixes a packet into pcm and returns samples per channel.
@@ -515,7 +516,7 @@ func (d *ProjectionDecoder) Decode24(data []byte, pcm []int32) (int, error) {
 	if err := d.checkOutput(len(pcm), duration); err != nil {
 		return 0, err
 	}
-	coded, err := d.multistream.DecodeFloat(data)
+	coded, err := d.multistream.decodeMapped(data, false, true)
 	if err != nil {
 		return 0, err
 	}
@@ -530,7 +531,7 @@ func (d *ProjectionDecoder) DecodePLC(pcm []int16, frameSize int) (int, error) {
 	if err := d.checkLossOutput(len(pcm), frameSize); err != nil {
 		return 0, err
 	}
-	coded, err := d.multistream.DecodePLCFloat(frameSize)
+	coded, err := d.multistream.DecodePLCFloat32(frameSize)
 	if err != nil {
 		return 0, err
 	}
@@ -544,7 +545,7 @@ func (d *ProjectionDecoder) DecodePLC24(pcm []int32, frameSize int) (int, error)
 	if err := d.checkLossOutput(len(pcm), frameSize); err != nil {
 		return 0, err
 	}
-	coded, err := d.multistream.DecodePLCFloat(frameSize)
+	coded, err := d.multistream.DecodePLCFloat32(frameSize)
 	if err != nil {
 		return 0, err
 	}
@@ -554,18 +555,18 @@ func (d *ProjectionDecoder) DecodePLC24(pcm []int32, frameSize int) (int, error)
 
 // DecodePLCFloat is DecodePLC with float64 output.
 func (d *ProjectionDecoder) DecodePLCFloat(frameSize int) ([]float64, error) {
-	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	coded, err := d.multistream.DecodePLCFloat(frameSize)
-	if err != nil {
-		return nil, err
-	}
-	return d.demixFloat(coded), nil
+	pcm, err := d.DecodePLCFloat32(frameSize)
+	return widenPCM(pcm), err
 }
 
 // DecodePLCFloat32 is DecodePLC with float32 output.
 func (d *ProjectionDecoder) DecodePLCFloat32(frameSize int) ([]float32, error) {
 	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	return float64sToFloat32s(d.DecodePLCFloat(frameSize))
+	coded, err := d.multistream.DecodePLCFloat32(frameSize)
+	if err != nil {
+		return nil, err
+	}
+	return d.demixFloat(coded), nil
 }
 
 // DecodeFECWithDuration decodes in-band FEC data for exactly frameSize lost
@@ -576,7 +577,7 @@ func (d *ProjectionDecoder) DecodeFECWithDuration(data []byte, pcm []int16, fram
 	if err := d.checkLossOutput(len(pcm), frameSize); err != nil {
 		return 0, err
 	}
-	coded, err := d.multistream.DecodeFECFloat(data, frameSize)
+	coded, err := d.multistream.DecodeFECFloat32(data, frameSize)
 	if err != nil {
 		return 0, err
 	}
@@ -591,7 +592,7 @@ func (d *ProjectionDecoder) DecodeFEC24(data []byte, pcm []int32, frameSize int)
 	if err := d.checkLossOutput(len(pcm), frameSize); err != nil {
 		return 0, err
 	}
-	coded, err := d.multistream.DecodeFECFloat(data, frameSize)
+	coded, err := d.multistream.DecodeFECFloat32(data, frameSize)
 	if err != nil {
 		return 0, err
 	}
@@ -601,18 +602,18 @@ func (d *ProjectionDecoder) DecodeFEC24(data []byte, pcm []int32, frameSize int)
 
 // DecodeFECFloat is DecodeFECWithDuration with float64 output.
 func (d *ProjectionDecoder) DecodeFECFloat(data []byte, frameSize int) ([]float64, error) {
-	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	coded, err := d.multistream.DecodeFECFloat(data, frameSize)
-	if err != nil {
-		return nil, err
-	}
-	return d.demixFloat(coded), nil
+	pcm, err := d.DecodeFECFloat32(data, frameSize)
+	return widenPCM(pcm), err
 }
 
 // DecodeFECFloat32 is DecodeFECWithDuration with float32 output.
 func (d *ProjectionDecoder) DecodeFECFloat32(data []byte, frameSize int) ([]float32, error) {
 	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	return float64sToFloat32s(d.DecodeFECFloat(data, frameSize))
+	coded, err := d.multistream.DecodeFECFloat32(data, frameSize)
+	if err != nil {
+		return nil, err
+	}
+	return d.demixFloat(coded), nil
 }
 
 func (d *ProjectionDecoder) checkOutput(have, duration int) error {
@@ -638,36 +639,32 @@ func (d *ProjectionDecoder) demixedColumns() int {
 
 // demixFloat is mapping_matrix_multiply_channel_out_float: each coded
 // channel is accumulated into the output in float32.
-func (d *ProjectionDecoder) demixFloat(coded []float64) []float64 {
+func (d *ProjectionDecoder) demixFloat(coded []float32) []float32 {
 	cols := d.demixing.cols
 	frames := len(coded) / cols
 	acc := make([]float32, frames*d.channels)
 	for col := 0; col < d.demixedColumns(); col++ {
 		for i := 0; i < frames; i++ {
-			x := float32(coded[i*cols+col])
+			x := coded[i*cols+col]
 			for row := 0; row < d.channels; row++ {
 				m := float32(1.0/32768) * float32(d.demixing.data[col*d.demixing.rows+row])
 				acc[i*d.channels+row] += float32(m * x)
 			}
 		}
 	}
-	out := make([]float64, len(acc))
-	for i, v := range acc {
-		out[i] = float64(v)
-	}
-	return out
+	return acc
 }
 
 // demixInt16 is mapping_matrix_multiply_channel_out_short: each coded
 // sample (soft-clipped for a decoded packet) is quantized to int16 and (m*x + 16384) >> 15
 // is accumulated into the int16 output, which wraps rather than saturates.
-func (d *ProjectionDecoder) demixInt16(pcm []int16, coded []float64, frames int) {
+func (d *ProjectionDecoder) demixInt16(pcm []int16, coded []float32, frames int) {
 	out := pcm[:frames*d.channels]
 	clear(out)
 	cols := d.demixing.cols
 	for col := 0; col < d.demixedColumns(); col++ {
 		for i := 0; i < frames; i++ {
-			x := int32(libopusFloatToInt16(coded[i*cols+col]))
+			x := int32(libopusFloatToInt16(float64(coded[i*cols+col])))
 			for row := 0; row < d.channels; row++ {
 				tmp := int32(d.demixing.data[col*d.demixing.rows+row]) * x
 				j := i*d.channels + row
@@ -679,13 +676,13 @@ func (d *ProjectionDecoder) demixInt16(pcm []int16, coded []float64, frames int)
 
 // demixInt24 is mapping_matrix_multiply_channel_out_int24: RES2INT24 per
 // coded sample, int64 products and a wrapping int32 accumulator.
-func (d *ProjectionDecoder) demixInt24(pcm []int32, coded []float64, frames int) {
+func (d *ProjectionDecoder) demixInt24(pcm []int32, coded []float32, frames int) {
 	out := pcm[:frames*d.channels]
 	clear(out)
 	cols := d.demixing.cols
 	for col := 0; col < d.demixedColumns(); col++ {
 		for i := 0; i < frames; i++ {
-			x := int64(res2Int24(coded[i*cols+col]))
+			x := int64(res2Int24(float64(coded[i*cols+col])))
 			for row := 0; row < d.channels; row++ {
 				tmp := int64(d.demixing.data[col*d.demixing.rows+row]) * x
 				j := i*d.channels + row
@@ -693,17 +690,6 @@ func (d *ProjectionDecoder) demixInt24(pcm []int32, coded []float64, frames int)
 			}
 		}
 	}
-}
-
-func float64sToFloat32s(pcm []float64, err error) ([]float32, error) {
-	if err != nil {
-		return nil, err
-	}
-	out := make([]float32, len(pcm))
-	for i, v := range pcm {
-		out[i] = float32(v)
-	}
-	return out, nil
 }
 
 // Reset clears all elementary decoder state while retaining configuration.

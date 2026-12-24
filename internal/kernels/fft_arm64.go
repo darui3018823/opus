@@ -40,3 +40,25 @@ func fftRadix5Arch(f, t []float32, ya, yb [2]float32, m, groups, mm int) bool {
 	fftRadix5NEON(&f[0], &t[0], &y[0], m, groups, mm)
 	return true
 }
+
+//go:noescape
+func fftFirst4NEON(f *float32, groups int)
+
+//go:noescape
+func fftRadix2NEON(f *float32, groups int)
+
+func fftFirst4Arch(f []float32, groups int) int {
+	if !useNEON || groups < 1 {
+		return 0
+	}
+	fftFirst4NEON(&f[0], groups)
+	return groups
+}
+
+func fftRadix2Arch(f []float32, groups int) int {
+	if !useNEON || groups < 1 {
+		return 0
+	}
+	fftRadix2NEON(&f[0], groups)
+	return groups
+}

@@ -65,13 +65,13 @@ func silkGainsQuant(gainQ16 []int32, prevInd *int, conditional bool, nbSubfr int
 // (each subframe: order warm-up samples then subfr_length samples, in int16
 // scale float32), a holds the two float32 LPC sets (Q12 / 4096), gains the
 // float32 noise-shape gains.
-func silkResidualEnergyFLP32(x []float64, a [2][]float64, gains []float64, subfrLength, nbSubfr, order int) [silkMaxNBSubframes]float64 {
+func silkResidualEnergyFLP32(x []float32, a [2][]float64, gains []float64, subfrLength, nbSubfr, order int) [silkMaxNBSubframes]float64 {
 	var nrgs [silkMaxNBSubframes]float64
 	shift := order + subfrLength
-	var resArr [256]float64
+	var resArr [256]float32
 	res := resArr[:]
 	if 2*shift > len(resArr) {
-		res = make([]float64, 2*shift)
+		res = make([]float32, 2*shift)
 	}
 	res = res[:2*shift]
 	for half := 0; half < 2; half++ {
@@ -79,10 +79,10 @@ func silkResidualEnergyFLP32(x []float64, a [2][]float64, gains []float64, subfr
 			break
 		}
 		start := half * 2 * shift
-		silkLPCAnalysisFilterFLP32(res, a[half], x[start:start+2*shift], 2*shift, order)
+		silkLPCAnalysisFilterF32(res, a[half], x[start:start+2*shift], order)
 		for j := 0; j < 2; j++ {
 			k := half*2 + j
-			energy := silkEnergyFLP32(res[j*shift+order : j*shift+order+subfrLength])
+			energy := silkEnergyF32(res[j*shift+order : j*shift+order+subfrLength])
 			nrgs[k] = f32(f32(gains[k]*gains[k]) * energy)
 		}
 	}
@@ -146,23 +146,13 @@ func silkProcessGainsFLP32(signalType, quantOffset int, shapeGains []float64, lt
 }
 
 // exactProcessGains runs the libopus residual-energy and process_gains
-// stages for the frame: LPC_in_pre from the domain config (already scaled by
-// 1/Gains in float32), the quantised LPC sets, the noise-shape gains, the
+// stages for the frame: LPC_in_pre from the domain config, the quantised LPC sets, the noise-shape gains, the
 // LTP coding gain, and the frame's SNR_dB_Q7.
 func (e *Encoder) exactProcessGains(signal []float64, signalType, quantOffset int, nlsf nlsfAnalysis, cfg lpcInPreConfig, conditional bool) *silkProcessGainsResult {
 	subfrLength := e.frameSize / e.nSubframes
 	sc := &e.frameScratch
-	lpcInPre := buildLPCInPreInto(&sc.lpcInPre, cfg.input, cfg.subframeLengths, cfg.invGains, cfg.ltpCoefs, cfg.pitchLags, e.lpcOrder, cfg.voiced)
-	// LPC_in_pre is in [-1,1]; the residual energies scale by 2^30 exactly.
-	scaled := scratchSlice(&sc.pgScaled, len(lpcInPre))
-	for i, v := range lpcInPre {
-		scaled[i] = v * 32768
-	}
 	if frameTracesEnabled() {
-		e.traceLPCInPre = make([]float32, len(lpcInPre))
-		for i, v := range scaled {
-			e.traceLPCInPre[i] = float32(v)
-		}
+		e.traceLPCInPre = append([]float32{}, cfg.lpcInPre...)
 		e.traceInvGains = make([]float32, len(cfg.invGains))
 		for i, v := range cfg.invGains {
 			e.traceInvGains[i] = float32(v)
@@ -181,7 +171,7 @@ func (e *Encoder) exactProcessGains(signal []float64, signalType, quantOffset in
 		}
 	}
 	shapeGains := e.pendingShape32.gains[:e.nSubframes]
-	resNrg := silkResidualEnergyFLP32(scaled, a, shapeGains, subfrLength, e.nSubframes, e.lpcOrder)
+	resNrg := silkResidualEnergyFLP32(cfg.lpcInPre, a, shapeGains, subfrLength, e.nSubframes, e.lpcOrder)
 	snrDBQ7 := e.frameSNRdBQ7()
 	prev := e.prevGainIdx
 	res := silkProcessGainsFLP32(signalType, quantOffset, shapeGains, cfg.ltpPredCodGain, snrDBQ7, e.inputTiltQ15,

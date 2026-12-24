@@ -1,6 +1,10 @@
 package celt
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // Float32-faithful ports of the libopus 1.6.1 float-build frame analysis in
 // celt/celt_encoder.c (tone_lpc, tone_detect, transient_analysis,
@@ -10,17 +14,37 @@ import "math"
 // expressions that promote to double (sqrt, floor, acos, exp) are kept in
 // float64 exactly where libopus does.
 
-// toneLPC mirrors tone_lpc: a least-squares 2-tap LPC fit over forward and
-// backward prediction at the given delay. It returns fail when the
-// normal-equation determinant is too small.
-func toneLPC(x []float32, delay int) (lpc [2]float32, fail bool) {
-	n := len(x)
-	var r00, r01, r11, r02, r12, r22 float32
-	for i := 0; i < n-2*delay; i++ {
-		r00 += float32(x[i] * x[i])
-		r01 += float32(x[i] * x[i+delay])
-		r02 += float32(x[i] * x[i+2*delay])
+// toneMaxLog is the base-2 logarithm of the longest delay toneDetect tries
+// at 48 kHz.
+const toneMaxLog = 5
+
+// toneProducts holds the sums of x[i]*x[i], x[i]*x[i+d] and x[i]*x[i+2*d]
+// over i < n-2*d, for every delay d = 1<<k.
+type toneProducts [toneMaxLog + 1][3]float32
+
+// compute fills t for x and the delays up to 1<<maxLog. The sums of different delays are prefixes of the
+// same serial sums, one per lag 0, 1, 2, 4, ..., 2*maxDelay, so all delays
+// together take one pass.
+func (t *toneProducts) compute(x []float32, maxLog int) {
+	lags := [toneMaxLog + 3]int{0, 1, 2, 4, 8, 16, 32, 64}
+	var sums [toneMaxLog + 3]float32
+	pos := 0
+	for k := maxLog; k >= 0; k-- {
+		end := len(x) - 2<<uint(k)
+		kernels.LagProducts(x[pos:end], x[pos:], lags[:k+3], sums[:k+3])
+		t[k] = [3]float32{sums[0], sums[k+1], sums[k+2]}
+		pos = end
 	}
+}
+
+// toneLPC mirrors tone_lpc: a least-squares 2-tap LPC fit over forward and
+// backward prediction at the given delay. products holds that delay's sums
+// from toneProducts. It returns fail when the normal-equation determinant is
+// too small.
+func toneLPC(x []float32, delay int, products [3]float32) (lpc [2]float32, fail bool) {
+	n := len(x)
+	r00, r01, r02 := products[0], products[1], products[2]
+	var r11, r12, r22 float32
 	var edges float32
 	for i := 0; i < delay; i++ {
 		edges += float32(x[n+i-2*delay]*x[n+i-2*delay]) - float32(x[i]*x[i])
@@ -73,24 +97,29 @@ func toneLPC(x []float32, delay int) (lpc [2]float32, fail bool) {
 // input (both channels summed for stereo) and returns the tone frequency in
 // radians per sample (-1 when there is no clear tone) and the "toneishness"
 // (squared pole radius, 0 when there is no tone).
-func toneDetect(in [][]float64, n int, fs int, scratch []float32) (freq float32, toneishness float32) {
+func toneDetect(in [][]float32, n int, fs int, scratch []float32) (freq float32, toneishness float32) {
 	x := scratch[:n]
 	if len(in) == 2 {
-		for i := 0; i < n; i++ {
-			x[i] = float32(in[0][i]) + float32(in[1][i])
+		a, b := in[0][:n], in[1][:n]
+		for i := range x {
+			x[i] = a[i] + b[i]
 		}
 	} else {
-		for i := 0; i < n; i++ {
-			x[i] = float32(in[0][i])
-		}
+		x = in[0][:n]
 	}
-	delay := 1
-	lpc, fail := toneLPC(x, delay)
+	var products toneProducts
+	maxLog := 0 // of the longest delay the loop below can reach
+	for maxLog < toneMaxLog && 1<<uint(maxLog) <= fs/3000 {
+		maxLog++
+	}
+	products.compute(x, maxLog)
+	k, delay := 0, 1
+	lpc, fail := toneLPC(x, delay, products[k])
 	// If our LPC filter resonates too close to DC, retry the analysis with
 	// down-sampling.
-	for delay <= fs/3000 && (fail || (lpc[0] > 1 && lpc[1] < 0)) {
-		delay *= 2
-		lpc, fail = toneLPC(x, delay)
+	for delay <= fs/3000 && k < maxLog && (fail || (lpc[0] > 1 && lpc[1] < 0)) {
+		k, delay = k+1, 2*delay
+		lpc, fail = toneLPC(x, delay, products[k])
 	}
 	// Check that our filter has complex roots.
 	if !fail && float32(lpc[0]*lpc[0])+float32(float32(3.999999)*lpc[1]) < 0 {
@@ -104,7 +133,7 @@ func toneDetect(in [][]float64, n int, fs int, scratch []float32) (freq float32,
 // transientAnalysis32 mirrors transient_analysis. in holds the per-channel
 // analysis buffers (overlap + frame). It returns the transient flag, the
 // tf_estimate, the channel that triggered it and the weak-transient flag.
-func transientAnalysis32(in [][]float64, length, C int, allowWeakTransients bool, toneFreq, toneishness float32, scratch []float32) (isTransient bool, tfEstimate float32, tfChan int, weakTransient bool) {
+func transientAnalysis32(in [][]float32, length, C int, allowWeakTransients bool, toneFreq, toneishness float32, scratch []float32) (isTransient bool, tfEstimate float32, tfChan int, weakTransient bool) {
 	forwardDecay := float32(0.0625)
 	if allowWeakTransients {
 		forwardDecay = 0.03125
@@ -562,7 +591,7 @@ func medianOf5F32(x []float32) float32 {
 // spreadingDecision32 mirrors spreading_decision, including the
 // spread_weight weighting from dynalloc_analysis and the high-frequency
 // tapset follower.
-func spreadingDecision32(X []float64, N0, end, C, M int, average *int, lastDecision int,
+func spreadingDecision32(X []float32, N0, end, C, M int, average *int, lastDecision int,
 	hfAverage, tapsetDecision *int, updateHF bool, spreadWeight []int) int {
 	if M*int(EBands48000[end]-EBands48000[end-1]) <= 8 {
 		return spreadNone
@@ -575,18 +604,8 @@ func spreadingDecision32(X []float64, N0, end, C, M int, average *int, lastDecis
 				continue
 			}
 			x := X[c*N0+M*int(EBands48000[i]):]
-			// Compute rough CDF of |x[j]|. The counts are branch-free: on
-			// audio the comparisons are close to random.
-			var t0, t1, t2 int
-			fN := float32(N)
-			for _, v := range x[:N] {
-				xj := float32(v)
-				x2N := float32(xj*xj) * fN
-				t0 += b2i(x2N < 0.25)
-				t1 += b2i(x2N < 0.0625)
-				t2 += b2i(x2N < 0.015625)
-			}
-			tcount := [3]int{t0, t1, t2}
+			// Compute rough CDF of |x[j]|.
+			tcount := kernels.CountBelow(x[:N], float32(N))
 			// Only include four last bands (8 kHz and up).
 			if i > NumBands48000-4 {
 				hfSum += 32 * (tcount[1] + tcount[0]) / N
@@ -647,7 +666,7 @@ func spreadingDecision32(X []float64, N0, end, C, M int, average *int, lastDecis
 // from the equivalent rate, the stereo correlation (updating
 // st->stereo_saving), the spectral tilt of the (biased) band log energies,
 // the surround trim, the transient estimate and the analysis tonality slope.
-func allocTrimAnalysis32(X, bandLogE []float64, nbEBands, end, lm, C, N0 int, analysis *AnalysisInfo, stereoSaving *float32,
+func allocTrimAnalysis32(X []float32, bandLogE []float64, nbEBands, end, lm, C, N0 int, analysis *AnalysisInfo, stereoSaving *float32,
 	tfEstimate float32, intensity int, surroundTrim float32, equivRate int) int {
 	trim := float32(5)
 	// At low bitrate, reducing the trim seems to help. At higher bitrates,
@@ -664,7 +683,7 @@ func allocTrimAnalysis32(X, bandLogE []float64, nbEBands, end, lm, C, N0 int, an
 		for i := 0; i < 8; i++ {
 			lo := int(EBands48000[i]) << uint(lm)
 			n := (int(EBands48000[i+1]) - int(EBands48000[i])) << uint(lm)
-			sum += innerProd64as32(X[lo:], X[N0+lo:], n)
+			sum += innerProd32(X[lo:], X[N0+lo:], n)
 		}
 		sum = float32(float32(1.0/8) * sum)
 		if sum < 0 {
@@ -677,7 +696,7 @@ func allocTrimAnalysis32(X, bandLogE []float64, nbEBands, end, lm, C, N0 int, an
 		for i := 8; i < intensity; i++ {
 			lo := int(EBands48000[i]) << uint(lm)
 			n := (int(EBands48000[i+1]) - int(EBands48000[i])) << uint(lm)
-			p := innerProd64as32(X[lo:], X[N0+lo:], n)
+			p := innerProd32(X[lo:], X[N0+lo:], n)
 			if p < 0 {
 				p = -p
 			}
@@ -692,9 +711,9 @@ func allocTrimAnalysis32(X, bandLogE []float64, nbEBands, end, lm, C, N0 int, an
 			minXC = 1
 		}
 		// mid-side savings estimations based on the LF average
-		logXC := float32(celtLog2F32(float64(float32(1.001) - float32(sum*sum))))
+		logXC := celtLog2F32(float32(1.001) - float32(sum*sum))
 		// mid-side savings estimations based on min correlation
-		logXC2 := float32(celtLog2F32(float64(float32(1.001) - float32(minXC*minXC))))
+		logXC2 := celtLog2F32(float32(1.001) - float32(minXC*minXC))
 		if h := float32(float32(0.5) * logXC); h > logXC2 {
 			logXC2 = h
 		}
@@ -747,15 +766,6 @@ func allocTrimAnalysis32(X, bandLogE []float64, nbEBands, end, lm, C, N0 int, an
 	return trimIndex
 }
 
-// innerProd64as32 is celt_inner_prod over float32-valued float64 storage.
-func innerProd64as32(x, y []float64, n int) float32 {
-	var xy float32
-	for i := 0; i < n; i++ {
-		xy += float32(float32(x[i]) * float32(y[i]))
-	}
-	return xy
-}
-
 // transientHP is one step of transient_analysis' high-pass filter
 // (1 - 2*z^-1 + z^-2) / (1 - z^-1 + .5*z^-2).
 func transientHP(x float32, m0, m1 *float32) float32 {
@@ -770,12 +780,12 @@ func transientHP(x float32, m0, m1 *float32) float32 {
 // pass for one channel and returns the energy sum. The filter output is
 // not stored, as only the forward pass reads it; its first 12 samples are
 // zeroed because the memory is not propagated.
-func transientForward1(in []float64, tmp []float32, forwardDecay float32) (mean float32) {
+func transientForward1(in []float32, tmp []float32, forwardDecay float32) (mean float32) {
 	var h0, h1, mem0 float32
 	in = in[:2*len(tmp)]
 	for i := range tmp {
-		y0 := transientHP(float32(in[2*i]), &h0, &h1)
-		y1 := transientHP(float32(in[2*i+1]), &h0, &h1)
+		y0 := transientHP(in[2*i], &h0, &h1)
+		y1 := transientHP(in[2*i+1], &h0, &h1)
 		if i < 6 {
 			y0, y1 = 0, 0
 		}
@@ -788,16 +798,16 @@ func transientForward1(in []float64, tmp []float32, forwardDecay float32) (mean 
 }
 
 // transientForward2 is transientForward1 for two channels at once.
-func transientForward2(inA, inB []float64, tmpA, tmpB []float32, forwardDecay float32) (meanA, meanB float32) {
+func transientForward2(inA, inB []float32, tmpA, tmpB []float32, forwardDecay float32) (meanA, meanB float32) {
 	var ha0, ha1, hb0, hb1, memA, memB float32
 	n := len(tmpA)
 	tmpB = tmpB[:n]
 	inA, inB = inA[:2*n], inB[:2*n]
 	for i := range tmpA {
-		a0 := transientHP(float32(inA[2*i]), &ha0, &ha1)
-		b0 := transientHP(float32(inB[2*i]), &hb0, &hb1)
-		a1 := transientHP(float32(inA[2*i+1]), &ha0, &ha1)
-		b1 := transientHP(float32(inB[2*i+1]), &hb0, &hb1)
+		a0 := transientHP(inA[2*i], &ha0, &ha1)
+		b0 := transientHP(inB[2*i], &hb0, &hb1)
+		a1 := transientHP(inA[2*i+1], &ha0, &ha1)
+		b1 := transientHP(inB[2*i+1], &hb0, &hb1)
 		if i < 6 {
 			a0, a1, b0, b1 = 0, 0, 0, 0
 		}
@@ -845,13 +855,4 @@ func transientBackward2(tmpA, tmpB []float32) (maxA, maxB float32) {
 		}
 	}
 	return maxA, maxB
-}
-
-// b2i returns 1 for true and 0 for false; the compiler emits SETcc.
-func b2i(b bool) int {
-	var i int
-	if b {
-		i = 1
-	}
-	return i
 }

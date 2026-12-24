@@ -670,3 +670,57 @@ for arm64 with Go 1.27+. Output is identical to amd64 (digests and both
 random matrices under qemu). No arm64 timings are recorded: the only
 arm64 available was qemu user-mode emulation. The CI `bench (arm64)` job
 will give the first hardware numbers.
+
+## SIMD Kernels, Phase 6 (2026-12-24)
+
+Branch `claude/happy-curie-vvk427` (on `cef922d`) vectorises the rest of the
+encoder's analysis and quantizers, and keeps the CELT decoder's synthesis in
+float32. Packets, final ranges and PCM are unchanged (2500 random codec
+cells, default and `purego`; 300 cells for arm64 under qemu).
+
+Total time of a fixed workload (300 encoded frames of 20 ms, 150 for the
+stereo rows of hybrid and SILK; whole official vectors decoded), 48 kHz,
+minimum of 12 interleaved runs pinned to one CPU of a shared Linux VM with
+AVX2, Go 1.27.5. The names give channels, bitrate and complexity:
+
+| Workload | base | branch | change |
+|---|---:|---:|---:|
+| encode celt/stereo/128k/c10 | 75.9 ms | 37.2 ms | −51.1% |
+| encode celt/stereo/64k/c10 | 54.4 ms | 26.0 ms | −52.2% |
+| encode celt/mono/64k/c10 | 42.8 ms | 18.2 ms | −57.6% |
+| encode celt/stereo/128k/c5 | 49.5 ms | 24.5 ms | −50.5% |
+| encode hybrid/mono/24k/c10 | 83.7 ms | 46.7 ms | −44.3% |
+| encode hybrid/stereo/36k/c10 | 52.2 ms | 29.9 ms | −42.7% |
+| encode silk/mono/12k/c10 | 72.7 ms | 40.5 ms | −44.3% |
+| encode silk/mono/12k/c5 | 45.1 ms | 28.3 ms | −37.2% |
+| encode silk/mono/12k/c1 | 21.9 ms | 14.9 ms | −31.8% |
+| encode silk/stereo/20k/c10 | 55.1 ms | 28.3 ms | −48.6% |
+| decode tv01 | 122.3 ms | 77.3 ms | −36.8% |
+| decode tv02 | 21.4 ms | 18.0 ms | −15.7% |
+| decode tv03 | 22.3 ms | 18.9 ms | −15.6% |
+| decode tv04 | 33.4 ms | 28.5 ms | −14.7% |
+| decode tv05 | 67.6 ms | 50.1 ms | −25.8% |
+| decode tv06 | 69.2 ms | 51.0 ms | −26.3% |
+| decode tv07 | 61.4 ms | 39.1 ms | −36.4% |
+| decode tv08 | 61.0 ms | 37.9 ms | −37.8% |
+| decode tv09 | 100.1 ms | 73.9 ms | −26.2% |
+| decode tv10 | 124.1 ms | 90.4 ms | −27.2% |
+| decode tv11 | 78.5 ms | 49.9 ms | −36.4% |
+| decode tv12 | 27.2 ms | 19.9 ms | −27.1% |
+
+Geometric mean: −36.9%. With `-tags purego`, CELT encoding takes about 20%
+and decoding about 38% less time than before; SILK and hybrid encoding are
+within noise.
+
+The same workloads in libopus 1.6.1 on the same VM (gcc, CMake build;
+minimum of 24 runs, interleaved with 8 of the branch), as branch time over
+libopus time:
+
+| | C without SIMD | C with SIMD |
+|---|---:|---:|
+| encode, geometric mean | 0.65 | 0.86 |
+| encode silk/mono/12k/c1 | 1.37 | 1.59 |
+| decode, geometric mean | 0.80 | 0.81 |
+
+SILK at complexity 1 is the one workload where libopus is faster. Run to
+run, results on this VM vary by about ±3–6%.

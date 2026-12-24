@@ -1,0 +1,274 @@
+package kernels
+
+import (
+	"math/rand"
+	"testing"
+)
+
+// nsqReference is NSQDelDec.Run in plain Go: sample by sample and state by
+// state, on the 32-bit arithmetic of the C code.
+func nsqReference(d *NSQDelDec, s *NSQSubframe) {
+	round := func(v int32, n uint) int32 { return int32((int64(v) + 1<<(n-1)) >> n) }
+	mul := func(a int32, b int32) int32 { return int32((int64(a) * int64(b)) >> 16) }
+	order := len(s.ARQ13)
+	var war WarpedAR4
+	war.SetCoefficients(s.ARQ13, order, s.WarpQ16, int16(s.TiltQ14), s.States)
+	war.S = d.SAR2Q14
+	var cand NSQCand4
+	cand.SetSubframe(s.LFQ14, s.OffsetQ10, s.LambdaQ10)
+	for i, x := range s.X {
+		var ltp, nLTP int32
+		if s.Voiced {
+			ltp = 2
+			for k, b := range s.BQ14[:5] {
+				ltp += mul(s.PredQ15[s.PredLag+i-k], int32(b))
+			}
+			ltp *= 2
+		}
+		if s.Lag > 0 {
+			w := s.ShpQ14[s.ShpLag+i-2:]
+			n := mul(addSat32(w[2], w[0]), int32(int16(s.HarmQ14)))
+			n += mul(w[1], s.HarmQ14>>16)
+			nLTP = ltp - n<<2
+		}
+		war.StepGeneric(&d.DiffQ14, &d.LFARQ14, &cand.NAR)
+		for k := range cand.LPCPred {
+			n := int32(len(s.AQ12) >> 1)
+			for t, a := range s.AQ12 {
+				n += mul(d.SLPCQ14[i+15-t][k], int32(a))
+			}
+			cand.LPCPred[k] = n << 4
+		}
+		cand.Seed, cand.LFAR, cand.RD = d.Seed, d.LFARQ14, d.RDQ10
+		cand.Shape = d.ShapeQ14[s.Index]
+		cand.SetSample(x, nLTP, ltp)
+		cand.StepGeneric()
+		d.Seed = cand.Seed
+
+		s.Index = (s.Index + NSQDelay - 1) % NSQDelay
+		last := (s.Index + s.Delay) % NSQDelay
+		winner := 0
+		for k := 1; k < s.States; k++ {
+			if cand.RDc[0][k] < cand.RDc[0][winner] {
+				winner = k
+			}
+		}
+		want := d.RandState[last][d.Lane[last][winner]]
+		for k := 0; k < s.States; k++ {
+			if d.RandState[last][d.Lane[last][k]] != want {
+				cand.RDc[0][k] += (1<<31 - 1) >> 4
+				cand.RDc[1][k] += (1<<31 - 1) >> 4
+			}
+		}
+		dst, src := 0, 0
+		for k := 1; k < s.States; k++ {
+			if cand.RDc[0][k] > cand.RDc[0][dst] {
+				dst = k
+			}
+			if cand.RDc[1][k] < cand.RDc[1][src] {
+				src = k
+			}
+		}
+		if cand.RDc[1][src] < cand.RDc[0][dst] {
+			d.CopyState(dst, src)
+			war.CopyLane(dst, src)
+			for r := i; r < i+16; r++ {
+				d.SLPCQ14[r][dst] = d.SLPCQ14[r][src]
+			}
+			cand.CopyRank(dst, src)
+		}
+		if i >= s.OutFrom {
+			l := d.Lane[last][winner]
+			s.Pulses[s.PulsesBase+i] = int16(round(d.QQ10[last][l], 10))
+			v := round(int32((int64(d.XQQ14[last][l])*int64(d.GainQ10[last]))>>16), 8)
+			s.XQ[s.XQBase+i] = int16(min(max(v, -32768), 32767))
+			s.ShpQ14[s.ShpBase+i] = d.ShapeQ14[last][l]
+			s.PredQ15[s.PredBase+i] = d.PredQ15[last][l]
+		}
+		d.LFARQ14, d.DiffQ14, d.RDQ10 = cand.LFOut[0], cand.Diff[0], cand.RDc[0]
+		d.XQQ14[s.Index], d.QQ10[s.Index], d.ShapeQ14[s.Index] = cand.XQ[0], cand.Q[0], cand.LTPShp[0]
+		d.SLPCQ14[16+i] = cand.XQ[0]
+		for k := range d.Seed {
+			d.PredQ15[s.Index][k] = cand.LPCExc[0][k] * 2
+			d.Seed[k] += round(cand.Q[0][k], 10)
+		}
+		d.RandState[s.Index] = d.Seed
+		d.Lane[s.Index] = [4]uint8{0, 1, 2, 3}
+		d.GainQ10[s.Index] = s.GainQ10
+	}
+	d.SAR2Q14 = war.S
+}
+
+// view resolves the lanes of the live states, whose dead ones and stale
+// entries differ between implementations.
+func (d *NSQDelDec) view(states, order, rows int) (v [4][]int32) {
+	for k := 0; k < states; k++ {
+		for r := range d.Lane {
+			l := d.Lane[r][k]
+			v[k] = append(v[k], d.RandState[r][l], d.QQ10[r][l], d.XQQ14[r][l], d.PredQ15[r][l], d.ShapeQ14[r][l], d.GainQ10[r])
+		}
+		for j := 0; j < order; j++ {
+			v[k] = append(v[k], d.SAR2Q14[j][k])
+		}
+		for j := rows; j < rows+16; j++ {
+			v[k] = append(v[k], d.SLPCQ14[j][k])
+		}
+		v[k] = append(v[k], d.LFARQ14[k], d.DiffQ14[k], d.Seed[k], d.SeedInit[k], d.RDQ10[k])
+	}
+	return v
+}
+
+func checkNSQDelDec(t *testing.T, r *rand.Rand) (all, done int) {
+	const mem, frame = 320, 320
+	states := 2 + r.Intn(3)
+	order, lpcOrder := 4+2*r.Intn(11), []int{10, 16}[r.Intn(2)]
+	length := []int{40, 60, 80, 1 + r.Intn(100)}[r.Intn(4)]
+	delay := 1 + r.Intn(NSQDelay)
+	loud := uint(r.Intn(12)) // large signals leave the kernel's range
+	i32 := func(bits uint) int32 { return int32(r.Uint32()) >> (32 - bits) }
+	i16s := func(n int, bits uint) []int16 {
+		s := make([]int16, n)
+		for i := range s {
+			s[i] = int16(i32(bits))
+		}
+		return s
+	}
+
+	var a NSQDelDec
+	a.Reset()
+	for k := 0; k < 4; k++ {
+		a.Seed[k], a.SeedInit[k] = int32(k), int32(k)
+		a.LFARQ14[k], a.DiffQ14[k] = a.LFARQ14[0], a.DiffQ14[0]
+	}
+	for j := range a.SAR2Q14 {
+		v := i32(8 + loud)
+		a.SAR2Q14[j] = [4]int32{v, v, v, v}
+	}
+	pulses, xq := make([]int16, frame), make([]int16, mem+frame)
+	shp, pred := make([]int32, mem+frame), make([]int32, mem+frame)
+	for i := range shp[:mem] {
+		shp[i], pred[i] = i32(10+loud), i32(10+loud)
+	}
+	b := a
+	clone16 := func(s []int16) []int16 { return append([]int16(nil), s...) }
+	clone32 := func(s []int32) []int32 { return append([]int32(nil), s...) }
+	pulses2, xq2, shp2, pred2 := clone16(pulses), clone16(xq), clone32(shp), clone32(pred)
+
+	index := 0
+	for sf := 0; sf < 4 && (sf+1)*length <= frame; sf++ {
+		base := sf * length
+		lag := delay + 3 + r.Intn(200)
+		s := NSQSubframe{
+			X: make([]int32, length), States: states, Index: index, Delay: delay,
+			Pulses: pulses, PulsesBase: base - delay, XQ: xq, XQBase: mem + base - delay,
+			ShpQ14: shp, ShpBase: mem + base - delay, PredQ15: pred, PredBase: mem + base - delay,
+			Voiced: r.Intn(2) == 0, Lag: lag, ShpLag: mem + base - lag + 1, PredLag: mem + base - lag + 2,
+			BQ14: i16s(5, 13), AQ12: i16s(lpcOrder, 11), ARQ13: i16s(order, 12), WarpQ16: int16(r.Intn(2*warpedWarpMax+1) - warpedWarpMax),
+			HarmQ14: i32(28), TiltQ14: i32(14), LFQ14: i32(30), GainQ10: 1 + r.Int31n(1<<22),
+			OffsetQ10: []int32{32, 100, 240}[r.Intn(3)], LambdaQ10: r.Int31n(5000),
+		}
+		if sf == 0 {
+			s.OutFrom = delay
+		}
+		if !s.Voiced && r.Intn(3) == 0 {
+			s.Lag = 0
+		}
+		for i := range s.X {
+			s.X[i] = i32(8 + loud)
+		}
+		ref := s
+		ref.Pulses, ref.XQ, ref.ShpQ14, ref.PredQ15 = pulses2, xq2, shp2, pred2
+
+		n := a.Run(&s)
+		all, done = all+length, done+n
+		// The reference in two parts, so that it can be compared where the
+		// kernel stopped.
+		part := ref
+		part.X = ref.X[:n]
+		nsqReference(&b, &part)
+		if part.Index != s.Index {
+			t.Fatalf("index %d, want %d", s.Index, part.Index)
+		}
+		va, vb := a.view(states, order, n), b.view(states, order, n)
+		for k := range va {
+			if i := diffInt32(va[k], vb[k]); i >= 0 {
+				t.Fatalf("states %d order %d subframe %d done %d/%d: state %d differs at %d: %d, want %d", states, order, sf, n, length, k, i, va[k][i], vb[k][i])
+			}
+		}
+		if diffInt16(pulses, pulses2) >= 0 || diffInt16(xq, xq2) >= 0 || diffInt32(shp, shp2) >= 0 || diffInt32(pred, pred2) >= 0 {
+			t.Fatalf("states %d order %d subframe %d done %d/%d: output differs", states, order, sf, n, length)
+		}
+		if n < length {
+			return all, done
+		}
+		copy(a.SLPCQ14[:16], a.SLPCQ14[n:n+16])
+		copy(b.SLPCQ14[:16], b.SLPCQ14[n:n+16])
+		a.SLPCQ14, a.SAR2Q14 = b.SLPCQ14, b.SAR2Q14 // equal but for dead lanes
+		index = s.Index
+	}
+	return all, done
+}
+
+func diffInt32(a, b []int32) int {
+	for i := range a {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return -1
+}
+
+func diffInt16(a, b []int16) int {
+	for i := range a {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestNSQDelDecMatchesReference(t *testing.T) {
+	withPaths(t, func(t *testing.T) {
+		if !hasNSQDelDec() {
+			t.Skip("no kernel")
+		}
+		r := rand.New(rand.NewSource(71))
+		var all, done, partial int
+		for trial := 0; trial < 3000; trial++ {
+			a, n := checkNSQDelDec(t, r)
+			all += a
+			done += n
+			if n != 0 && n < a {
+				partial++
+			}
+		}
+		if done < all/4 || partial == 0 {
+			t.Errorf("kernel did %d of %d samples, %d subframes in part", done, all, partial)
+		}
+	})
+}
+
+func BenchmarkNSQDelDec(b *testing.B) {
+	if !hasNSQDelDec() {
+		b.Skip("no kernel")
+	}
+	r := rand.New(rand.NewSource(72))
+	var d NSQDelDec
+	d.Reset()
+	s := NSQSubframe{
+		X: make([]int32, 80), States: 4, Delay: 32, OutFrom: 80, AQ12: make([]int16, 16), ARQ13: make([]int16, 24),
+		WarpQ16: 9000, GainQ10: 1 << 10, OffsetQ10: 100, LambdaQ10: 1000,
+	}
+	for i := range s.X {
+		s.X[i] = int32(r.Intn(20000) - 10000)
+	}
+	for i := range s.ARQ13 {
+		s.ARQ13[i] = int16(r.Intn(1000) - 500)
+	}
+	b.ReportMetric(80, "samples/op")
+	for i := 0; i < b.N; i++ {
+		d.Run(&s)
+		copy(d.SLPCQ14[:16], d.SLPCQ14[80:96])
+		d.RDQ10 = [4]int32{}
+	}
+}

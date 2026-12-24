@@ -32,7 +32,14 @@ func innerProd32(x, y []float32, n int) float32 {
 // celtAutocorr32 is _celt_autocorr without a window.
 func celtAutocorr32(x []float32, ac []float32, lag, n int) {
 	fastN := n - lag
-	pitchXcorr32(x, x, ac, fastN, lag+1)
+	if lag < 8 {
+		// Few lags: one block of the arbitrary-lag kernel takes them all.
+		lags := [8]int{0, 1, 2, 3, 4, 5, 6, 7}
+		clear(ac[:lag+1])
+		kernels.LagProducts(x[:fastN], x, lags[:lag+1], ac[:lag+1])
+	} else {
+		pitchXcorr32(x, x, ac, fastN, lag+1)
+	}
 	for k := 0; k <= lag; k++ {
 		var d float32
 		for i := k + fastN; i < n; i++ {
@@ -75,38 +82,14 @@ func celtLPC32(lpc []float32, ac []float32, p int) {
 	}
 }
 
-// celtFIR5_32 is celt_fir5.
-func celtFIR5_32(x []float32, num [5]float32, n int) {
-	var mem0, mem1, mem2, mem3, mem4 float32
-	for i := 0; i < n; i++ {
-		sum := x[i]
-		sum += float32(num[0] * mem0)
-		sum += float32(num[1] * mem1)
-		sum += float32(num[2] * mem2)
-		sum += float32(num[3] * mem3)
-		sum += float32(num[4] * mem4)
-		mem4 = mem3
-		mem3 = mem2
-		mem2 = mem1
-		mem1 = mem0
-		mem0 = x[i]
-		x[i] = sum
-	}
-}
-
 // pitchDownsample32 is pitch_downsample with factor 2: a half-band
 // decimation followed by a 4th-order LPC whitening filter with a zero.
 func pitchDownsample32(x [][]float32, xLP []float32, length, C int) {
-	const factor = 2
-	const offset = factor / 2
-	for i := 1; i < length; i++ {
-		xLP[i] = float32(float32(0.25)*x[0][factor*i-offset]) + float32(float32(0.25)*x[0][factor*i+offset]) + float32(float32(0.5)*x[0][factor*i])
-	}
+	const offset = 1
+	kernels.HalfBand2(xLP[:length], x[0], false)
 	xLP[0] = float32(float32(0.25)*x[0][offset]) + float32(float32(0.5)*x[0][0])
 	if C == 2 {
-		for i := 1; i < length; i++ {
-			xLP[i] += float32(float32(0.25)*x[1][factor*i-offset]) + float32(float32(0.25)*x[1][factor*i+offset]) + float32(float32(0.5)*x[1][factor*i])
-		}
+		kernels.HalfBand2(xLP[:length], x[1], true)
 		xLP[0] += float32(float32(0.25)*x[1][offset]) + float32(float32(0.5)*x[1][0])
 	}
 	var ac [5]float32
@@ -133,7 +116,7 @@ func pitchDownsample32(x [][]float32, xLP []float32, length, C int) {
 	lpc2[2] = lpc[2] + float32(c1*lpc[1])
 	lpc2[3] = lpc[3] + float32(c1*lpc[2])
 	lpc2[4] = float32(c1 * lpc[3])
-	celtFIR5_32(xLP, lpc2, length)
+	kernels.FIRInPlace32(xLP[:length], lpc2[:]) // celt_fir5
 }
 
 // findBestPitch32 is find_best_pitch (float build).
@@ -241,28 +224,6 @@ func pitchSearch32(xLP []float32, y []float32, length, maxPitch int) int {
 	return 2*bestPitch[0] - offset
 }
 
-// dualInnerProd32 is dual_inner_prod_c.
-func dualInnerProd32(x, y01, y02 []float32, n int) (xy1, xy2 float32) {
-	for i := 0; i < n; i++ {
-		xy1 += float32(x[i] * y01[i])
-		xy2 += float32(x[i] * y02[i])
-	}
-	return xy1, xy2
-}
-
-// quadInnerProd32 is four celt_inner_prod sums of x against a, b, c and d,
-// side by side; each keeps its own index order.
-func quadInnerProd32(x, a, b, c, d []float32, n int) (sa, sb, sc, sd float32) {
-	x, a, b, c, d = x[:n], a[:n], b[:n], c[:n], d[:n]
-	for i, xi := range x {
-		sa += float32(xi * a[i])
-		sb += float32(xi * b[i])
-		sc += float32(xi * c[i])
-		sd += float32(xi * d[i])
-	}
-	return sa, sb, sc, sd
-}
-
 // computePitchGain32 is compute_pitch_gain (float build).
 func computePitchGain32(xy, xx, yy float32) float32 {
 	return xy / float32(math.Sqrt(float64(float32(1)+float32(xx*yy))))
@@ -293,27 +254,13 @@ func removeDoubling32(x []float32, maxPeriod, minPeriod, N, T0 int, prevPeriod i
 		yyLookup = make([]float32, maxPeriod+1)
 	}
 	yyLookup = yyLookup[:maxPeriod+1]
-	xx, xy := dualInnerProd32(xs, xs, x[maxPeriod-T0:], N)
-	yyLookup[0] = xx
-	yy := xx
-	for i := 1; i <= maxPeriod; i++ {
-		yy = yy + float32(at(-i)*at(-i)) - float32(at(N-i)*at(N-i))
-		if yy < 0 {
-			yyLookup[i] = 0
-		} else {
-			yyLookup[i] = yy
-		}
-	}
-	yy = yyLookup[T0]
-	bestXY := xy
-	bestYY := yy
-	g0 := computePitchGain32(xy, xx, yy)
-	g := g0
-	// The candidate lags T/k depend only on T0, so their correlations are
-	// computed up front, four serial sums at a time; each sum keeps the
-	// index order of celt_inner_prod.
+	// The correlations at lag 0, at T0 and at the candidate lags T/k, which
+	// depend only on T0, are all computed up front. lags holds them as
+	// offsets into x.
 	var t1s, t1bs [16]int
-	var xy1s, xy2s [16]float32
+	var lagArr [2 + 2*14]int
+	var sums [len(lagArr)]float32
+	lags := append(lagArr[:0], maxPeriod, maxPeriod-T0)
 	kEnd := 2
 	for ; kEnd <= 15; kEnd++ {
 		T1 := (2*T0 + kEnd) / (2 * kEnd)
@@ -332,19 +279,29 @@ func removeDoubling32(x []float32, maxPeriod, minPeriod, N, T0 int, prevPeriod i
 			T1b = (2*secondCheck[kEnd]*T0 + kEnd) / (2 * kEnd)
 		}
 		t1s[kEnd], t1bs[kEnd] = T1, T1b
+		lags = append(lags, maxPeriod-T1, maxPeriod-T1b)
 	}
-	for k := 2; k < kEnd; k += 2 {
-		if k+1 < kEnd {
-			xy1s[k], xy2s[k], xy1s[k+1], xy2s[k+1] = quadInnerProd32(xs,
-				x[maxPeriod-t1s[k]:], x[maxPeriod-t1bs[k]:], x[maxPeriod-t1s[k+1]:], x[maxPeriod-t1bs[k+1]:], N)
+	kernels.LagProducts(xs[:N], x, lags, sums[:len(lags)])
+	xx, xy := sums[0], sums[1]
+	yyLookup[0] = xx
+	yy := xx
+	for i := 1; i <= maxPeriod; i++ {
+		yy = yy + float32(at(-i)*at(-i)) - float32(at(N-i)*at(N-i))
+		if yy < 0 {
+			yyLookup[i] = 0
 		} else {
-			xy1s[k], xy2s[k] = dualInnerProd32(xs, x[maxPeriod-t1s[k]:], x[maxPeriod-t1bs[k]:], N)
+			yyLookup[i] = yy
 		}
 	}
+	yy = yyLookup[T0]
+	bestXY := xy
+	bestYY := yy
+	g0 := computePitchGain32(xy, xx, yy)
+	g := g0
 	// Look for any pitch at T/k.
 	for k := 2; k < kEnd; k++ {
 		T1, T1b := t1s[k], t1bs[k]
-		xy1, xy2 := xy1s[k], xy2s[k]
+		xy1, xy2 := sums[2*k-2], sums[2*k-1]
 		xy = float32(0.5) * (xy1 + xy2)
 		yy = float32(0.5) * (yyLookup[T1] + yyLookup[T1b])
 		g1 := computePitchGain32(xy, xx, yy)
@@ -424,57 +381,22 @@ func combFilter32(y []float32, x []float32, xi, T0, T1, N int, g0, g1 float32, t
 	if T1 < combFilterMinPeriod {
 		T1 = combFilterMinPeriod
 	}
-	g00 := float32(g0 * pfCombGains32[tapset0][0])
-	g01 := float32(g0 * pfCombGains32[tapset0][1])
-	g02 := float32(g0 * pfCombGains32[tapset0][2])
-	g10 := float32(g1 * pfCombGains32[tapset1][0])
-	g11 := float32(g1 * pfCombGains32[tapset1][1])
-	g12 := float32(g1 * pfCombGains32[tapset1][2])
-	x1 := x[xi-T1+1]
-	x2 := x[xi-T1]
-	x3 := x[xi-T1-1]
-	x4 := x[xi-T1-2]
+	t0, t1 := &pfCombGains32[tapset0], &pfCombGains32[tapset1]
+	g := kernels.CombGains{
+		float32(g0 * t0[0]), float32(g0 * t0[1]), float32(g0 * t0[2]),
+		float32(g1 * t1[0]), float32(g1 * t1[1]), float32(g1 * t1[2]),
+	}
 	// If the filter didn't change, we don't need the overlap.
 	if g0 == g1 && T0 == T1 && tapset0 == tapset1 {
 		overlap = 0
 	}
-	i := 0
-	for ; i < overlap; i++ {
-		x0 := x[xi+i-T1+2]
-		f := float32(window[i] * window[i])
-		v := x[xi+i]
-		v += float32(float32((1-f)*g00) * x[xi+i-T0])
-		v += float32(float32((1-f)*g01) * (x[xi+i-T0+1] + x[xi+i-T0-1]))
-		v += float32(float32((1-f)*g02) * (x[xi+i-T0+2] + x[xi+i-T0-2]))
-		v += float32(float32(f*g10) * x2)
-		v += float32(float32(f*g11) * (x1 + x3))
-		v += float32(float32(f*g12) * (x0 + x4))
-		y[i] = v
-		x4 = x3
-		x3 = x2
-		x2 = x1
-		x1 = x0
-	}
+	kernels.CombOverlap(y, x, xi, overlap, T0, T1, &g, window)
 	if g1 == 0 {
 		copy(y[overlap:N], x[xi+overlap:xi+N])
 		return
 	}
 	// Compute the part with the constant filter (comb_filter_const_c).
-	x4 = x[xi+i-T1-2]
-	x3 = x[xi+i-T1-1]
-	x2 = x[xi+i-T1]
-	x1 = x[xi+i-T1+1]
-	for ; i < N; i++ {
-		x0 := x[xi+i-T1+2]
-		v := x[xi+i] + float32(g10*x2)
-		v += float32(g11 * (x1 + x3))
-		v += float32(g12 * (x0 + x4))
-		y[i] = v
-		x4 = x3
-		x3 = x2
-		x2 = x1
-		x1 = x0
-	}
+	kernels.CombConst(y[overlap:], x, xi+overlap, N-overlap, T1, g[3], g[4], g[5])
 }
 
 var pfCombGains32 = [3][3]float32{
@@ -498,12 +420,11 @@ type prefilterResult struct {
 }
 
 // runPrefilter mirrors run_prefilter. in holds the per-channel analysis
-// buffers (overlap + N pre-emphasised samples, float64 storage of float32
-// values); on return the frame part is comb-filtered and the overlap part
+// buffers (overlap + N pre-emphasised samples); on return the frame part is comb-filtered and the overlap part
 // replaced by the previous frame's filtered tail (st->in_mem). The
 // prefilter history, in_mem and the period/gain/tapset state live on the
 // encoder.
-func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfEstimate float32,
+func (e *Encoder) runPrefilter(in [][]float32, N, overlap int, enabled bool, tfEstimate float32,
 	nbAvailableBytes int, toneFreq, toneishness float32, window []float32) prefilterResult {
 	CC := len(in)
 	maxPeriod := combFilterMaxPeriod
@@ -513,15 +434,11 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 		for c := range e.prefilterPre {
 			e.prefilterPre[c] = make([]float32, N+maxPeriod)
 		}
-		e.prefilterY = make([]float32, N)
-		e.prefilterY2 = make([]float32, N)
 	}
 	pre := e.prefilterPre
 	for c := 0; c < CC; c++ {
 		copy(pre[c], e.prefilterMem[c])
-		for i := 0; i < N; i++ {
-			pre[c][maxPeriod+i] = float32(in[c][overlap+i])
-		}
+		copy(pre[c][maxPeriod:], in[c][overlap:overlap+N])
 	}
 	var gain1 float32
 	pitchIndex := minPeriod
@@ -637,11 +554,9 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 	if e.prefilterPeriod < minPeriod {
 		e.prefilterPeriod = minPeriod
 	}
-	y := e.prefilterY[:N]
 	var before, after [2]float32
 	cancelPitch := false
-	// pre[c][maxPeriod:] holds float32(in[c][overlap:]), the samples the
-	// L1 norms are taken over. The sums are serial, so stereo adds both
+	// pre[c][maxPeriod:] holds the unfiltered in[c][overlap:]. The sums are serial, so stereo adds both
 	// channels' sums in one loop to overlap the two chains.
 	if CC == 2 {
 		before[0], before[1] = absSum2(pre[0][maxPeriod:maxPeriod+N], pre[1][maxPeriod:maxPeriod+N])
@@ -649,24 +564,18 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 		before[0] = absSum1(pre[0][maxPeriod : maxPeriod+N])
 	}
 	for c := 0; c < CC; c++ {
+		y := in[c][overlap : overlap+N]
 		if offset > 0 {
 			combFilter32(y, pre[c], maxPeriod, e.prefilterPeriod, e.prefilterPeriod, offset,
 				-e.prefilterGain, -e.prefilterGain, e.prefilterTapset, e.prefilterTapset, nil, 0)
 		}
 		combFilter32(y[offset:], pre[c], maxPeriod+offset, e.prefilterPeriod, pitchIndex, N-offset,
 			-e.prefilterGain, -gain1, e.prefilterTapset, res.tapset, window, overlap)
-		if CC == 1 {
-			after[0] = absSum1(y)
-		} else if c == 0 {
-			// Keep channel 0's output for the joint sum below.
-			copy(e.prefilterY2[:N], y)
-		}
-		for i, v := range y {
-			in[c][overlap+i] = float64(v)
-		}
 	}
 	if CC == 2 {
-		after[0], after[1] = absSum2(e.prefilterY2[:N], y)
+		after[0], after[1] = absSum2(in[0][overlap:overlap+N], in[1][overlap:overlap+N])
+	} else {
+		after[0] = absSum1(in[0][overlap : overlap+N])
 	}
 	if CC == 2 {
 		var thresh [2]float32
@@ -687,14 +596,10 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 	// If needed, revert to a gain of zero.
 	if cancelPitch {
 		for c := 0; c < CC; c++ {
-			for i := 0; i < N; i++ {
-				in[c][overlap+i] = float64(pre[c][maxPeriod+i])
-			}
+			y := in[c][overlap : overlap+N]
+			copy(y, pre[c][maxPeriod:])
 			combFilter32(y[offset:], pre[c], maxPeriod+offset, e.prefilterPeriod, pitchIndex, overlap,
 				-e.prefilterGain, 0, e.prefilterTapset, res.tapset, window, overlap)
-			for i := 0; i < overlap; i++ {
-				in[c][overlap+offset+i] = float64(y[offset+i])
-			}
 		}
 		gain1 = 0
 		res.pfOn = false
@@ -704,12 +609,8 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 		// The MDCT overlap comes from the previous filtered frame (st->in_mem,
 		// kept in e.overlap); the new tail is the filtered frame's last
 		// overlap samples.
-		for i := 0; i < overlap; i++ {
-			in[c][i] = e.overlap[c][i]
-		}
-		for i := 0; i < overlap; i++ {
-			e.overlap[c][i] = in[c][N+i]
-		}
+		copy(in[c][:overlap], e.overlap[c])
+		copy(e.overlap[c], in[c][N:N+overlap])
 		if N > maxPeriod {
 			copy(e.prefilterMem[c], pre[c][N:N+maxPeriod])
 		} else {

@@ -48,19 +48,32 @@ func silkFindLPCFLP(
 	useInterpolatedNLSFs, firstFrameAfterReset bool,
 	prevNLSFQ15 []int16,
 ) ([]int16, int) {
+	x32 := make([]float32, len(x))
+	kernels.Float64sToFloat32s(x32, x)
+	return silkFindLPCF32(x32, minInvGain, subfrLength, nbSubfr, order, useInterpolatedNLSFs, firstFrameAfterReset, prevNLSFQ15)
+}
+
+// silkFindLPCF32 is silkFindLPCFLP on silk_float input.
+func silkFindLPCF32(
+	x []float32,
+	minInvGain float64,
+	subfrLength, nbSubfr, order int,
+	useInterpolatedNLSFs, firstFrameAfterReset bool,
+	prevNLSFQ15 []int16,
+) ([]int16, int) {
 	interpFactor := 4
 	if order <= 0 || subfrLength <= order || nbSubfr <= 0 || len(x) < subfrLength*nbSubfr {
 		return make([]int16, order), 4
 	}
 	// Burg AR analysis for the full frame
-	a, resNrg := silkBurgModifiedFLP(x[:subfrLength*nbSubfr], minInvGain, subfrLength, nbSubfr, order)
+	a, resNrg := silkBurgModifiedF32(x[:subfrLength*nbSubfr], minInvGain, subfrLength, nbSubfr, order)
 	targetNLSFQ15 := make([]int16, order)
 
 	if useInterpolatedNLSFs && !firstFrameAfterReset && nbSubfr == 4 && len(prevNLSFQ15) == order {
 		// Optimal solution for last 10 ms (subframes 2 and 3); subtract residual energy here
 		halfSubfr := 2
 		secondStart := halfSubfr * subfrLength
-		aTmp, secondNrg := silkBurgModifiedFLP(x[secondStart:subfrLength*nbSubfr], minInvGain, subfrLength, halfSubfr, order)
+		aTmp, secondNrg := silkBurgModifiedF32(x[secondStart:subfrLength*nbSubfr], minInvGain, subfrLength, halfSubfr, order)
 		resNrg = float64(float32(resNrg - secondNrg))
 
 		// Convert last-half AR to NLSFs
@@ -70,13 +83,13 @@ func silkFindLPCFLP(
 		resNrg2nd := float64(math.MaxFloat32)
 		var nlsf0Arr [silkMaxLPCOrder]int16
 		var aInterpArr [silkMaxLPCOrder]float64
-		var lpcResArr [256]float64
+		var lpcResArr [256]float32
 		nlsf0Q15, aInterp, lpcRes := nlsf0Arr[:], aInterpArr[:], lpcResArr[:]
 		if order > len(nlsf0Arr) {
 			nlsf0Q15, aInterp = make([]int16, order), make([]float64, order)
 		}
 		if 2*subfrLength > len(lpcResArr) {
-			lpcRes = make([]float64, 2*subfrLength)
+			lpcRes = make([]float32, 2*subfrLength)
 		}
 		nlsf0Q15, aInterp, lpcRes = nlsf0Q15[:order], aInterp[:order], lpcRes[:2*subfrLength]
 
@@ -88,9 +101,9 @@ func silkFindLPCFLP(
 			silkNLSF2AFLP(aInterp, nlsf0Q15, order)
 
 			// Calculate residual energy with LSF interpolation
-			silkLPCAnalysisFilterFLP32(lpcRes, aInterp, x, 2*subfrLength, order)
-			resNrgInterp := float64(float32(silkEnergyFLP32(lpcRes[order:subfrLength]) +
-				silkEnergyFLP32(lpcRes[subfrLength+order:2*subfrLength])))
+			silkLPCAnalysisFilterF32(lpcRes, aInterp, x[:2*subfrLength], order)
+			resNrgInterp := float64(float32(silkEnergyF32(lpcRes[order:subfrLength]) +
+				silkEnergyF32(lpcRes[subfrLength+order:2*subfrLength])))
 
 			// Determine whether current interpolated NLSFs are best so far
 			if resNrgInterp < resNrg {
@@ -116,31 +129,33 @@ func silkFindLPCFLP(
 // pitch-analysis window) without allocating.
 const lpcAnalysisF32Max = 1024
 
+// silkLPCAnalysisFilterFLP32 ports silk_LPC_analysis_filter_FLP.
 func silkLPCAnalysisFilterFLP32(r, predCoef, s []float64, length, order int) {
-	for ix := 0; ix < order && ix < length; ix++ {
-		r[ix] = 0
+	var sBuf, rBuf [lpcAnalysisF32Max]float32
+	sf, rf := sBuf[:], rBuf[:]
+	if length > len(sBuf) {
+		sf, rf = make([]float32, length), make([]float32, length)
 	}
-	if order <= 0 || length <= order {
+	sf, rf = sf[:length], rf[:length]
+	kernels.Float64sToFloat32s(sf, s[:length])
+	silkLPCAnalysisFilterF32(rf, predCoef, sf, order)
+	kernels.Float32sToFloat64s(r[:length], rf)
+}
+
+// silkLPCAnalysisFilterF32 is silkLPCAnalysisFilterFLP32 on silk_float
+// samples, for len(s) of them. Every tap reads the coefficients as
+// silk_float, so they are rounded once.
+func silkLPCAnalysisFilterF32(r []float32, predCoef []float64, s []float32, order int) {
+	clear(r[:min(max(order, 0), len(s))])
+	if order <= 0 || len(s) <= order {
 		return
 	}
-	// Every tap reads coefficients and samples as silk_float, so round each
-	// once.
 	var coefBuf [silkMaxLPCOrder]float32
 	coef := coefBuf[:]
 	if order > len(coef) {
 		coef = make([]float32, order)
 	}
 	coef = coef[:order]
-	for k, v := range predCoef[:order] {
-		coef[k] = float32(v)
-	}
-	var sBuf, rBuf [lpcAnalysisF32Max]float32
-	sf, rf := sBuf[:], rBuf[:]
-	if length > len(sBuf) {
-		sf, rf = make([]float32, length), make([]float32, length)
-	}
-	sf, rf = sf[:length], rf[:length-order]
-	kernels.Float64sToFloat32s(sf, s[:length])
-	kernels.LPCResidual32(rf, sf, coef)
-	kernels.Float32sToFloat64s(r[order:length], rf)
+	kernels.Float64sToFloat32s(coef, predCoef[:order])
+	kernels.LPCResidual32(r[order:len(s)], s, coef)
 }

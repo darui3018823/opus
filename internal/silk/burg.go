@@ -20,41 +20,25 @@ const findLPCCondFac32 = float32(1e-5)
 // from nbSubfr stacked subframes of subfrLength samples each, bounding the
 // prediction gain via minInvGain. It returns A and the residual energy.
 func silkBurgModifiedFLP(x []float64, minInvGain float64, subfrLength, nbSubfr, order int) ([]float64, float64) {
+	x32 := make([]float32, nbSubfr*subfrLength)
+	kernels.Float64sToFloat32s(x32, x[:len(x32)])
+	return silkBurgModifiedF32(x32, minInvGain, subfrLength, nbSubfr, order)
+}
+
+// silkBurgModifiedF32 is silkBurgModifiedFLP on silk_float input. It takes
+// up to kernels.BurgOrder coefficients and MAX_NB_SUBFR subframes.
+func silkBurgModifiedF32(xs []float32, minInvGain float64, subfrLength, nbSubfr, order int) ([]float64, float64) {
 	D := order
 	A := make([]float64, D)
-	// The work rows stay on the stack for every SILK order (<= 24).
-	var firstArr, lastArr, afArr [24]float64
-	var cafArr, cabArr [25]float64
-	CFirstRow, CLastRow, Af := firstArr[:], lastArr[:], afArr[:]
-	CAf, CAb := cafArr[:], cabArr[:]
-	if D > len(firstArr) {
-		CFirstRow, CLastRow, Af = make([]float64, D), make([]float64, D), make([]float64, D)
-		CAf, CAb = make([]float64, D+1), make([]float64, D+1)
-	}
-	CFirstRow, CLastRow, Af = CFirstRow[:D], CLastRow[:D], Af[:D]
-	CAf, CAb = CAf[:D+1], CAb[:D+1]
-
-	// libopus reads x as silk_float. Rounding it to float32 once here gives
-	// the same values the per-use rounding did, and halves the data read.
-	var xsBuf [burgFloat32Max]float32
-	var xs []float32
-	if total := nbSubfr * subfrLength; total <= len(xsBuf) {
-		xs = xsBuf[:total]
-	} else {
-		xs = make([]float32, total)
-	}
-	for i := range xs {
-		xs[i] = float32(x[i])
-	}
+	var b kernels.Burg
+	b.Load(xs, subfrLength, nbSubfr, D)
+	CFirstRow, CLastRow, Af := b.CFirst[:D], b.CLast[:D], b.Af[:D]
+	CAf, CAb := b.CAf[:D+1], b.CAb[:D+1]
 
 	// Compute autocorrelations, added over subframes.
-	C0 := silkEnergyF32(xs)
-	var corrArr [24]float64
-	corr := corrArr[:]
-	if D > len(corrArr) {
-		corr = make([]float64, D)
-	}
-	corr = corr[:D]
+	C0 := silkEnergyF32(xs[:nbSubfr*subfrLength])
+	var corrArr [kernels.BurgOrder]float64
+	corr := corrArr[:D]
 	for s := 0; s < nbSubfr; s++ {
 		xp := xs[s*subfrLength:]
 		silkAutocorrLagsF32(xp[:subfrLength], 1, corr)
@@ -71,24 +55,7 @@ func silkBurgModifiedFLP(x []float64, minInvGain float64, subfrLength, nbSubfr, 
 
 	for n := 0; n < D; n++ {
 		// Update correlation rows and C*Af / C*flipud(Af).
-		for s := 0; s < nbSubfr; s++ {
-			xp := xs[s*subfrLength : (s+1)*subfrLength]
-			xn32, xlast32 := xp[n], xp[subfrLength-n-1]
-			tmp1 := float64(xn32)
-			tmp2 := float64(xlast32)
-			for k := 0; k < n; k++ {
-				a, b := xp[n-k-1], xp[subfrLength-n+k]
-				CFirstRow[k] -= float64(xn32 * a)
-				CLastRow[k] -= float64(xlast32 * b)
-				atmp := Af[k]
-				tmp1 += float64(float64(a) * atmp)
-				tmp2 += float64(float64(b) * atmp)
-			}
-			for k := 0; k <= n; k++ {
-				CAf[k] -= float64(tmp1 * float64(xp[n-k]))
-				CAb[k] -= float64(tmp2 * float64(xp[subfrLength-n+k-1]))
-			}
-		}
+		b.Step(n)
 		tmp1 := CFirstRow[n]
 		tmp2 := CLastRow[n]
 		for k := 0; k < n; k++ {
@@ -194,10 +161,6 @@ func silkEnergyFLP32(x []float64) float64 {
 	}
 	return result
 }
-
-// burgFloat32Max covers the Burg input of every SILK configuration
-// (MAX_NB_SUBFR * (MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER)) without allocating.
-const burgFloat32Max = 4 * (80 + 24)
 
 // silkEnergyF32 is silkEnergyFLP32 over float32 samples: the same four-sample
 // grouping and double accumulation. A float32 square is exact in float64.
@@ -330,31 +293,87 @@ func silkA2NLSFInit(aQ16, P, Q []int32, dd int) {
 	silkA2NLSFTransPoly(Q, dd)
 }
 
+// a2nlsfGrid holds the cosine table in Q16, in blocks of four points, twice
+// each for kernels.PolyQ16.
+var a2nlsfGrid = func() (g [lsfCosTabSz/4 + 1][8]int32) {
+	for i := range g {
+		for j := range g[i] {
+			g[i][j] = silkLSFCosTabFixQ12[min(4*i+j%4, lsfCosTabSz)] << 4
+		}
+	}
+	return g
+}()
+
+// a2nlsfEval evaluates the polynomials of silkA2NLSF, on the grid of the
+// cosine table several points and both polynomials at a time.
+type a2nlsfEval struct {
+	PQ    [2][9]int32
+	dd    int
+	block int // block of the grid held in y, or -1
+	y     [8]int32
+
+	// The points of a binary division as a heap: point i halves an
+	// interval, 2i its low half and 2i+1 its high half.
+	xMid, yMid [1 << binDivStepsA2NLSF]int32
+}
+
+func (v *a2nlsfEval) init(aQ16 []int32) {
+	silkA2NLSFInit(aQ16, v.PQ[0][:v.dd+1], v.PQ[1][:v.dd+1], v.dd)
+	v.block = -1
+}
+
+// grid returns polynomial which at entry k of the cosine table.
+func (v *a2nlsfEval) grid(which, k int) int32 {
+	if !kernels.HasSILKAnalysis() {
+		return silkA2NLSFEvalPoly(v.PQ[which][:], silkLSFCosTabFixQ12[k], v.dd)
+	}
+	if k>>2 != v.block {
+		v.block = k >> 2
+		kernels.PolyQ16(&v.y, &v.PQ[0], &v.PQ[1], &a2nlsfGrid[v.block], v.dd)
+	}
+	return v.y[(4*which+k&3)&7]
+}
+
+// bisect prepares mid for the division of the interval from xlo to xhi.
+func (v *a2nlsfEval) bisect(which int, xlo, xhi int32) {
+	half := func(a, b int32) int32 { return silkRShiftRound(int64(a+b), 1) }
+	x := &v.xMid
+	x[1] = half(xlo, xhi)
+	x[2], x[3] = half(xlo, x[1]), half(x[1], xhi)
+	x[4], x[5], x[6], x[7] = half(xlo, x[2]), half(x[2], x[1]), half(x[1], x[3]), half(x[3], xhi)
+	if kernels.HasSILKAnalysis() {
+		var xQ16 [8]int32
+		for i := range xQ16 {
+			xQ16[i] = x[i] << 4
+		}
+		kernels.PolyQ16(&v.yMid, &v.PQ[which], &v.PQ[which], &xQ16, v.dd)
+	}
+}
+
+// mid returns polynomial which at point i of the division.
+func (v *a2nlsfEval) mid(which, i int) int32 {
+	if !kernels.HasSILKAnalysis() {
+		return silkA2NLSFEvalPoly(v.PQ[which][:], v.xMid[i], v.dd)
+	}
+	return v.yMid[i]
+}
+
 // silkA2NLSF ports silk_A2NLSF: computes NLSFs in Q15 from monic whitening
 // filter coefficients in Q16. aQ16 is bandwidth-expanded in place until all
 // roots are found. The order d must be even.
 func silkA2NLSF(NLSF []int16, aQ16 []int32, d int) {
-	dd := d >> 1
-	var pBuf, qBuf [silkMaxLPCOrder/2 + 1]int32
-	var P, Q []int32
-	if dd < len(pBuf) {
-		P, Q = pBuf[:dd+1], qBuf[:dd+1]
-	} else {
-		P, Q = make([]int32, dd+1), make([]int32, dd+1)
-	}
-	PQ := [2][]int32{P, Q}
+	ev := a2nlsfEval{dd: d >> 1}
+	ev.init(aQ16)
 
-	silkA2NLSFInit(aQ16, P, Q, dd)
-
-	p := P
+	p := 0                        // polynomial: 0 for P, 1 for Q
 	xlo := silkLSFCosTabFixQ12[0] // Q12
-	ylo := silkA2NLSFEvalPoly(p, xlo, dd)
+	ylo := ev.grid(p, 0)
 
 	var rootIx int
 	if ylo < 0 {
 		NLSF[0] = 0
-		p = Q
-		ylo = silkA2NLSFEvalPoly(p, xlo, dd)
+		p = 1
+		ylo = ev.grid(p, 0)
 		rootIx = 1
 	}
 
@@ -363,7 +382,7 @@ func silkA2NLSF(NLSF []int16, aQ16 []int32, d int) {
 	var thr int32
 	for {
 		xhi := silkLSFCosTabFixQ12[k]
-		yhi := silkA2NLSFEvalPoly(p, xhi, dd)
+		yhi := ev.grid(p, k)
 
 		if (ylo <= 0 && yhi >= thr) || (ylo >= 0 && yhi <= -thr) {
 			if yhi == 0 {
@@ -373,15 +392,16 @@ func silkA2NLSF(NLSF []int16, aQ16 []int32, d int) {
 			}
 			// Binary division.
 			ffrac := int32(-256)
+			ev.bisect(p, xlo, xhi)
+			node := 1
 			for m := 0; m < binDivStepsA2NLSF; m++ {
-				xmid := silkRShiftRound(int64(xlo+xhi), 1)
-				ymid := silkA2NLSFEvalPoly(p, xmid, dd)
+				ymid := ev.mid(p, node)
+				node *= 2
 				if (ylo <= 0 && ymid >= 0) || (ylo >= 0 && ymid <= 0) {
-					xhi = xmid
 					yhi = ymid
 				} else {
-					xlo = xmid
 					ylo = ymid
+					node++
 					ffrac += 128 >> uint(m)
 				}
 			}
@@ -405,7 +425,7 @@ func silkA2NLSF(NLSF []int16, aQ16 []int32, d int) {
 			if rootIx >= d {
 				return // Found all roots.
 			}
-			p = PQ[rootIx&1]
+			p = rootIx & 1
 			xlo = silkLSFCosTabFixQ12[k-1]
 			ylo = int32(1-(rootIx&2)) << 12
 		} else {
@@ -426,14 +446,14 @@ func silkA2NLSF(NLSF []int16, aQ16 []int32, d int) {
 				}
 				// Apply progressively more bandwidth expansion and retry.
 				silkBWExpander32(aQ16, d, 65536-(1<<uint(iter)))
-				silkA2NLSFInit(aQ16, P, Q, dd)
-				p = P
+				ev.init(aQ16)
+				p = 0
 				xlo = silkLSFCosTabFixQ12[0]
-				ylo = silkA2NLSFEvalPoly(p, xlo, dd)
+				ylo = ev.grid(p, 0)
 				if ylo < 0 {
 					NLSF[0] = 0
-					p = Q
-					ylo = silkA2NLSFEvalPoly(p, xlo, dd)
+					p = 1
+					ylo = ev.grid(p, 0)
 					rootIx = 1
 				} else {
 					rootIx = 0

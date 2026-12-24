@@ -118,6 +118,10 @@ type Resampler struct {
 	coefs             []int16
 	forEnc            bool
 
+	// fold is the filter in coefs for the kernel, if it is symmetric.
+	fold    kernels.FIRFold
+	hasFold bool
+
 	// Per-call work buffers. They hold nothing between calls, so a struct
 	// copy (CopyStateFrom) may share them.
 	iirBuf  []int16
@@ -234,6 +238,8 @@ func (s *Resampler) init() error {
 	default:
 		s.resamplerFunction = useResamplerCopy
 	}
+
+	s.hasFold = kernels.HasSILKAnalysis() && s.resamplerFunction == useResamplerDownFIR && s.fold.Set(s.coefs[2:], s.firOrder)
 
 	invRatio := int32((s.fsHzIn << uint(14+up2x)) / s.fsHzOut)
 	invRatio <<= 2
@@ -443,6 +449,10 @@ func (s *Resampler) downFIR(out []int16, in []int16) []int16 {
 	clear(buf)
 	copy(buf[:s.firOrder], s.sFIR32[:s.firOrder])
 	firCoefs := s.coefs[2:]
+	var fold *kernels.FIRFold
+	if s.hasFold {
+		fold = &s.fold
+	}
 
 	idxInc := s.invRatioQ16
 	nSamplesIn := 0
@@ -454,7 +464,7 @@ func (s *Resampler) downFIR(out []int16, in []int16) []int16 {
 		}
 		s.ar2(buf[s.firOrder:], in[inOff:inOff+nSamplesIn])
 		maxIndexQ16 := int32(nSamplesIn) << 16
-		out = downFIRInterpol(out, buf, firCoefs, s.firOrder, s.firFracs, maxIndexQ16, idxInc)
+		out = downFIRInterpol(out, buf, fold, firCoefs, s.firOrder, s.firFracs, maxIndexQ16, idxInc)
 		inOff += nSamplesIn
 		inLen -= nSamplesIn
 		if inLen > 1 {
@@ -469,18 +479,32 @@ func (s *Resampler) downFIR(out []int16, in []int16) []int16 {
 
 // ar2 mirrors silk_resampler_private_AR2; A_Q14 are s.coefs[0:2].
 func (s *Resampler) ar2(outQ8 []int32, in []int16) {
-	a0 := s.coefs[0]
-	a1 := s.coefs[1]
-	for k := 0; k < len(in); k++ {
-		out32 := s.sIIR[0] + (int32(in[k]) << 8)
+	a0, a1 := int64(s.coefs[0]), int64(s.coefs[1])
+	s0, s1 := s.sIIR[0], s.sIIR[1]
+	outQ8 = outQ8[:len(in)]
+	for k, v := range in {
+		out32 := s0 + int32(v)<<8
 		outQ8[k] = out32
-		out32 <<= 2
-		s.sIIR[0] = silkSMLAWB(s.sIIR[1], out32, a0)
-		s.sIIR[1] = silkSMULWB(out32, a1)
+		x := int64(out32 << 2)
+		// silk_SMLAWB(s1, x, a0) and silk_SMULWB(x, a1)
+		s0 = s1 + int32((x*a0)>>16)
+		s1 = int32((x * a1) >> 16)
 	}
+	s.sIIR[0], s.sIIR[1] = s0, s1
 }
 
-func downFIRInterpol(out []int16, buf []int32, firCoefs []int16, firOrder, firFracs int, maxIndexQ16, idxInc int32) []int16 {
+func downFIRInterpol(out []int16, buf []int32, fold *kernels.FIRFold, firCoefs []int16, firOrder, firFracs int, maxIndexQ16, idxInc int32) []int16 {
+	if fold != nil {
+		// The loops below visit indexQ16 = 0, idxInc, ... < maxIndexQ16.
+		n := 0
+		if maxIndexQ16 > 0 {
+			n = int((maxIndexQ16-1)/idxInc) + 1
+		}
+		base := len(out)
+		out = slices.Grow(out, n)[:base+n]
+		kernels.DecimateFold(out[base:], buf, fold, idxInc)
+		return out
+	}
 	switch firOrder {
 	case resamplerDownOrderFIR0:
 		for indexQ16 := int32(0); indexQ16 < maxIndexQ16; indexQ16 += idxInc {

@@ -106,3 +106,13 @@ func energy64Arch(x []float64) (int, float32) { return 0, 0 }
 func nlsfSearchArch(s *NLSFSearch, shape *NLSFShape, order int) (int32, int) {
 	return nlsfSearchGeneric(s, shape, order)
 }
+
+func ltpResidual32Arch(dst, x, past []float32, b *[5]float32, gain float32) int { return 0 }
+
+func decimateFoldArch(dst []int16, buf []int32, f *FIRFold, incQ16 int32) bool { return false }
+
+func hasSILKAnalysis() bool { return false }
+
+func polyQ16Arch(y *[8]int32, p, q *[9]int32, x *[8]int32, dd int) bool { return false }
+
+func burgStepArch(b *Burg, n int) bool { return false }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	framing "github.com/darui3018823/opus/internal"
 	"github.com/darui3018823/opus/internal/celt"
@@ -2329,10 +2330,8 @@ func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 		if len(e.silkInputResamplers) == 0 {
 			return mono
 		}
-		in := e.silkInScratch[0][:0]
-		for _, v := range mono {
-			in = append(in, silk.Float2Int16Sample(v))
-		}
+		in := slices.Grow(e.silkInScratch[0][:0], len(mono))[:len(mono)]
+		silk.Float2Int16s(in, mono)
 		e.silkInScratch[0] = in
 		out0 := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in)
 		e.silkResScratch[0] = out0
@@ -2384,8 +2383,13 @@ func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 		if c < len(e.silkInScratch) {
 			in, res = e.silkInScratch[c][:0], e.silkResScratch[c][:0]
 		}
-		for i := 0; i < n; i++ {
-			in = append(in, silk.Float2Int16Sample(pcm[i*ch+c]))
+		if ch == 1 {
+			in = slices.Grow(in, n)[:n]
+			silk.Float2Int16s(in, pcm[:n])
+		} else {
+			for i := 0; i < n; i++ {
+				in = append(in, silk.Float2Int16Sample(pcm[i*ch+c]))
+			}
 		}
 		res = e.silkInputResamplers[c].ProcessAppend(res, in)
 		if c < len(e.silkInScratch) {

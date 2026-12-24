@@ -82,3 +82,9 @@ func pvqPlaceArch(s *PVQSearch, n, pulses int, xy, yy float32) (int, float32, fl
 func haarArch(dst, src []float32, stride int) int { return 0 }
 
 func stereoMergeArch(x, y []float32, mid, lgain, rgain float32) int { return 0 }
+
+func tonalPhaseArch(b *TonalBins, re, im *[480]float32) bool { return false }
+
+func tonalEnergyArch(b *TonalBins, re, im *[480]float32) bool { return false }
+
+func gemmAccumArch(out []float32, w []int8, rows, stride int, x []float32) int { return 0 }

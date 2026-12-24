@@ -181,11 +181,12 @@ func opPVQSearchScratch(X []float32, iy []int32, k, n int, s *kernels.PVQSearch)
 }
 
 // algQuant is the encoder-side counterpart of algUnquant (celt/vq.c alg_quant,
-// float build with resynth). It forward-rotates X, searches for the pulse
-// vector, range-codes it, then reconstructs X exactly as the decoder will
-// (normalise_residual + inverse rotation) so that subsequent bands fold off the
-// identical normalised spectrum. Returns the band collapse mask.
-func algQuant(X []float32, n, k, spread, b int, enc *entcode.Encoder, gain float64, qs *quantAllBandsScratch) uint {
+// float build). It forward-rotates X, searches for the pulse vector and
+// range-codes it. With resynth it then reconstructs X exactly as the decoder
+// will (normalise_residual + inverse rotation), so that subsequent bands fold
+// off the identical normalised spectrum, and returns the band collapse mask;
+// without, X is left rotated and the mask is zero.
+func algQuant(X []float32, n, k, spread, b int, enc *entcode.Encoder, gain float64, qs *quantAllBandsScratch, resynth bool) uint {
 	expRotation(X, n, 1, b, k, spread)
 	var iy []int32
 	var ps *kernels.PVQSearch
@@ -196,6 +197,9 @@ func algQuant(X []float32, n, k, spread, b int, enc *entcode.Encoder, gain float
 	}
 	yy := opPVQSearchScratch(X, iy, k, n, ps)
 	encodePulses(enc, iy, n, k)
+	if !resynth {
+		return 0
+	}
 	normaliseResidual(iy, X, n, yy, gain)
 	expRotation(X, n, -1, b, k, spread)
 	return extractCollapseMask(iy, n, b)

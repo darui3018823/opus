@@ -2,7 +2,6 @@
 
 #include "textflag.h"
 
-
 // Eight lanes loaded at offset 28-4*k hold 2.0 in lane k and zero elsewhere.
 DATA pvqTwo<>+0(SB)/4, $0
 DATA pvqTwo<>+4(SB)/4, $0

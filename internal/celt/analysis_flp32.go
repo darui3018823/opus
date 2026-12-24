@@ -1,6 +1,10 @@
 package celt
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // Float32-faithful ports of the libopus 1.6.1 float-build frame analysis in
 // celt/celt_encoder.c (tone_lpc, tone_detect, transient_analysis,
@@ -10,17 +14,37 @@ import "math"
 // expressions that promote to double (sqrt, floor, acos, exp) are kept in
 // float64 exactly where libopus does.
 
-// toneLPC mirrors tone_lpc: a least-squares 2-tap LPC fit over forward and
-// backward prediction at the given delay. It returns fail when the
-// normal-equation determinant is too small.
-func toneLPC(x []float32, delay int) (lpc [2]float32, fail bool) {
-	n := len(x)
-	var r00, r01, r11, r02, r12, r22 float32
-	for i := 0; i < n-2*delay; i++ {
-		r00 += float32(x[i] * x[i])
-		r01 += float32(x[i] * x[i+delay])
-		r02 += float32(x[i] * x[i+2*delay])
+// toneMaxLog is the base-2 logarithm of the longest delay toneDetect tries
+// at 48 kHz.
+const toneMaxLog = 5
+
+// toneProducts holds the sums of x[i]*x[i], x[i]*x[i+d] and x[i]*x[i+2*d]
+// over i < n-2*d, for every delay d = 1<<k.
+type toneProducts [toneMaxLog + 1][3]float32
+
+// compute fills t for x and the delays up to 1<<maxLog. The sums of different delays are prefixes of the
+// same serial sums, one per lag 0, 1, 2, 4, ..., 2*maxDelay, so all delays
+// together take one pass.
+func (t *toneProducts) compute(x []float32, maxLog int) {
+	lags := [toneMaxLog + 3]int{0, 1, 2, 4, 8, 16, 32, 64}
+	var sums [toneMaxLog + 3]float32
+	pos := 0
+	for k := maxLog; k >= 0; k-- {
+		end := len(x) - 2<<uint(k)
+		kernels.LagProducts(x[pos:end], x[pos:], lags[:k+3], sums[:k+3])
+		t[k] = [3]float32{sums[0], sums[k+1], sums[k+2]}
+		pos = end
 	}
+}
+
+// toneLPC mirrors tone_lpc: a least-squares 2-tap LPC fit over forward and
+// backward prediction at the given delay. products holds that delay's sums
+// from toneProducts. It returns fail when the normal-equation determinant is
+// too small.
+func toneLPC(x []float32, delay int, products [3]float32) (lpc [2]float32, fail bool) {
+	n := len(x)
+	r00, r01, r02 := products[0], products[1], products[2]
+	var r11, r12, r22 float32
 	var edges float32
 	for i := 0; i < delay; i++ {
 		edges += float32(x[n+i-2*delay]*x[n+i-2*delay]) - float32(x[i]*x[i])
@@ -83,13 +107,19 @@ func toneDetect(in [][]float32, n int, fs int, scratch []float32) (freq float32,
 	} else {
 		x = in[0][:n]
 	}
-	delay := 1
-	lpc, fail := toneLPC(x, delay)
+	var products toneProducts
+	maxLog := 0 // of the longest delay the loop below can reach
+	for maxLog < toneMaxLog && 1<<uint(maxLog) <= fs/3000 {
+		maxLog++
+	}
+	products.compute(x, maxLog)
+	k, delay := 0, 1
+	lpc, fail := toneLPC(x, delay, products[k])
 	// If our LPC filter resonates too close to DC, retry the analysis with
 	// down-sampling.
-	for delay <= fs/3000 && (fail || (lpc[0] > 1 && lpc[1] < 0)) {
-		delay *= 2
-		lpc, fail = toneLPC(x, delay)
+	for delay <= fs/3000 && k < maxLog && (fail || (lpc[0] > 1 && lpc[1] < 0)) {
+		k, delay = k+1, 2*delay
+		lpc, fail = toneLPC(x, delay, products[k])
 	}
 	// Check that our filter has complex roots.
 	if !fail && float32(lpc[0]*lpc[0])+float32(float32(3.999999)*lpc[1]) < 0 {

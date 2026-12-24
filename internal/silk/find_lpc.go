@@ -1,6 +1,10 @@
 package silk
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // find_lpc.go — Linear Prediction Coefficients analysis and NLSF interpolation
 // Ported from libopus silk/float/find_LPC_FLP.c, silk/interpolate.c, and
@@ -119,38 +123,24 @@ func silkLPCAnalysisFilterFLP32(r, predCoef, s []float64, length, order int) {
 	if order <= 0 || length <= order {
 		return
 	}
-	// Convert the coefficients once, stored reversed so rev[j] multiplies
-	// w[j] = s[ix-order+j]; the descending j loop keeps libopus' tap order
-	// (PredCoef[0]*s[ix-1] first).
-	var revBuf [silkMaxLPCOrder]float32
-	rev := revBuf[:]
-	if order > len(rev) {
-		rev = make([]float32, order)
+	// Every tap reads coefficients and samples as silk_float, so round each
+	// once.
+	var coefBuf [silkMaxLPCOrder]float32
+	coef := coefBuf[:]
+	if order > len(coef) {
+		coef = make([]float32, order)
 	}
-	rev = rev[:order]
+	coef = coef[:order]
 	for k, v := range predCoef[:order] {
-		rev[order-1-k] = float32(v)
+		coef[k] = float32(v)
 	}
-	r, s = r[:length], s[:length]
-	// Every tap reads s as silk_float, so round it once: each sample was
-	// converted order times before.
-	var sBuf [lpcAnalysisF32Max]float32
-	var sf []float32
-	if length <= len(sBuf) {
-		sf = sBuf[:length]
-	} else {
-		sf = make([]float32, length)
+	var sBuf, rBuf [lpcAnalysisF32Max]float32
+	sf, rf := sBuf[:], rBuf[:]
+	if length > len(sBuf) {
+		sf, rf = make([]float32, length), make([]float32, length)
 	}
-	for i, v := range s {
-		sf[i] = float32(v)
-	}
-	for ix := order; ix < len(sf); ix++ {
-		w := sf[ix-order : ix : ix]
-		rw := rev[:len(w)]
-		pred := float32(0)
-		for j := len(w) - 1; j >= 0; j-- {
-			pred += float32(w[j] * rw[j]) // rounded alone: no fused multiply-add
-		}
-		r[ix] = float64(sf[ix] - pred)
-	}
+	sf, rf = sf[:length], rf[:length-order]
+	kernels.Float64sToFloat32s(sf, s[:length])
+	kernels.LPCResidual32(rf, sf, coef)
+	kernels.Float32sToFloat64s(r[order:length], rf)
 }

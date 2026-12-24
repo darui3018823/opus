@@ -1,6 +1,10 @@
 package silk
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // Burg-method LPC analysis and accurate A→NLSF conversion.
 //
@@ -45,10 +49,17 @@ func silkBurgModifiedFLP(x []float64, minInvGain float64, subfrLength, nbSubfr, 
 
 	// Compute autocorrelations, added over subframes.
 	C0 := silkEnergyF32(xs)
+	var corrArr [24]float64
+	corr := corrArr[:]
+	if D > len(corrArr) {
+		corr = make([]float64, D)
+	}
+	corr = corr[:D]
 	for s := 0; s < nbSubfr; s++ {
 		xp := xs[s*subfrLength:]
-		for n := 1; n < D+1; n++ {
-			CFirstRow[n-1] += silkInnerProductF32(xp, xp[n:], subfrLength-n)
+		silkAutocorrLagsF32(xp[:subfrLength], 1, corr)
+		for n, v := range corr {
+			CFirstRow[n] += v
 		}
 	}
 	copy(CLastRow, CFirstRow)
@@ -221,6 +232,39 @@ func silkInnerProductF32(x, y []float32, n int) float64 {
 		result += float64(float64(x[i]) * float64(y[i]))
 	}
 	return result
+}
+
+// silkAutocorrLagsF32 sets each out[k] to silkInnerProductF32 of x and its
+// own copy first+k samples later, over their common length. The groups of
+// four samples that all lags of a block share are summed side by side.
+func silkAutocorrLagsF32(x []float32, first int, out []float64) {
+	const block = 8
+	for len(out) > 0 {
+		m := min(block, len(out))
+		lanes := (m + 3) &^ 3
+		var sums [block]float64
+		groups := max(0, (len(x)-(first+lanes-1))/4)
+		if groups > 0 {
+			kernels.LagProducts64(x, x[first:], groups, sums[:lanes])
+		}
+		for k := range out[:m] {
+			y := x[first+k:]
+			a := x[:len(y)]
+			result := sums[k]
+			i := 4 * groups
+			for ; i < len(y)-3; i += 4 {
+				xs, ys := a[i:i+4:i+4], y[i:i+4:i+4]
+				result += float64(float64(xs[0])*float64(ys[0])) + float64(float64(xs[1])*float64(ys[1])) +
+					float64(float64(xs[2])*float64(ys[2])) + float64(float64(xs[3])*float64(ys[3]))
+			}
+			for ; i < len(y); i++ {
+				result += float64(float64(a[i]) * float64(y[i]))
+			}
+			out[k] = result
+		}
+		first += m
+		out = out[m:]
+	}
 }
 
 func silkInnerProductFLP32(x, y []float64, n int) float64 {

@@ -69,11 +69,11 @@ func silkAutocorrelationFLP32(results, input []float64, n, count int) {
 	} else {
 		in = make([]float32, n)
 	}
-	for i, v := range input[:n] {
-		in[i] = float32(v)
-	}
-	for i := 0; i < count; i++ {
-		results[i] = f32(silkInnerProductF32(in, in[i:], n-i))
+	kernels.Float64sToFloat32s(in, input[:n])
+	results = results[:count]
+	silkAutocorrLagsF32(in, 0, results)
+	for i, v := range results {
+		results[i] = f32(v)
 	}
 }
 

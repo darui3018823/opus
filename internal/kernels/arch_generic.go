@@ -88,3 +88,9 @@ func tonalPhaseArch(b *TonalBins, re, im *[480]float32) bool { return false }
 func tonalEnergyArch(b *TonalBins, re, im *[480]float32) bool { return false }
 
 func gemmAccumArch(out []float32, w []int8, rows, stride int, x []float32) int { return 0 }
+
+func lagProductsArch(x, y []float32, lags []int, sums []float32) int { return 0 }
+
+func lagProducts64Arch(x, y []float32, groups int, sums []float64) int { return 0 }
+
+func lpcResidual32Arch(dst, s, coef []float32) int { return 0 }

@@ -241,28 +241,6 @@ func pitchSearch32(xLP []float32, y []float32, length, maxPitch int) int {
 	return 2*bestPitch[0] - offset
 }
 
-// dualInnerProd32 is dual_inner_prod_c.
-func dualInnerProd32(x, y01, y02 []float32, n int) (xy1, xy2 float32) {
-	for i := 0; i < n; i++ {
-		xy1 += float32(x[i] * y01[i])
-		xy2 += float32(x[i] * y02[i])
-	}
-	return xy1, xy2
-}
-
-// quadInnerProd32 is four celt_inner_prod sums of x against a, b, c and d,
-// side by side; each keeps its own index order.
-func quadInnerProd32(x, a, b, c, d []float32, n int) (sa, sb, sc, sd float32) {
-	x, a, b, c, d = x[:n], a[:n], b[:n], c[:n], d[:n]
-	for i, xi := range x {
-		sa += float32(xi * a[i])
-		sb += float32(xi * b[i])
-		sc += float32(xi * c[i])
-		sd += float32(xi * d[i])
-	}
-	return sa, sb, sc, sd
-}
-
 // computePitchGain32 is compute_pitch_gain (float build).
 func computePitchGain32(xy, xx, yy float32) float32 {
 	return xy / float32(math.Sqrt(float64(float32(1)+float32(xx*yy))))
@@ -293,27 +271,13 @@ func removeDoubling32(x []float32, maxPeriod, minPeriod, N, T0 int, prevPeriod i
 		yyLookup = make([]float32, maxPeriod+1)
 	}
 	yyLookup = yyLookup[:maxPeriod+1]
-	xx, xy := dualInnerProd32(xs, xs, x[maxPeriod-T0:], N)
-	yyLookup[0] = xx
-	yy := xx
-	for i := 1; i <= maxPeriod; i++ {
-		yy = yy + float32(at(-i)*at(-i)) - float32(at(N-i)*at(N-i))
-		if yy < 0 {
-			yyLookup[i] = 0
-		} else {
-			yyLookup[i] = yy
-		}
-	}
-	yy = yyLookup[T0]
-	bestXY := xy
-	bestYY := yy
-	g0 := computePitchGain32(xy, xx, yy)
-	g := g0
-	// The candidate lags T/k depend only on T0, so their correlations are
-	// computed up front, four serial sums at a time; each sum keeps the
-	// index order of celt_inner_prod.
+	// The correlations at lag 0, at T0 and at the candidate lags T/k, which
+	// depend only on T0, are all computed up front. lags holds them as
+	// offsets into x.
 	var t1s, t1bs [16]int
-	var xy1s, xy2s [16]float32
+	var lagArr [2 + 2*14]int
+	var sums [len(lagArr)]float32
+	lags := append(lagArr[:0], maxPeriod, maxPeriod-T0)
 	kEnd := 2
 	for ; kEnd <= 15; kEnd++ {
 		T1 := (2*T0 + kEnd) / (2 * kEnd)
@@ -332,19 +296,29 @@ func removeDoubling32(x []float32, maxPeriod, minPeriod, N, T0 int, prevPeriod i
 			T1b = (2*secondCheck[kEnd]*T0 + kEnd) / (2 * kEnd)
 		}
 		t1s[kEnd], t1bs[kEnd] = T1, T1b
+		lags = append(lags, maxPeriod-T1, maxPeriod-T1b)
 	}
-	for k := 2; k < kEnd; k += 2 {
-		if k+1 < kEnd {
-			xy1s[k], xy2s[k], xy1s[k+1], xy2s[k+1] = quadInnerProd32(xs,
-				x[maxPeriod-t1s[k]:], x[maxPeriod-t1bs[k]:], x[maxPeriod-t1s[k+1]:], x[maxPeriod-t1bs[k+1]:], N)
+	kernels.LagProducts(xs[:N], x, lags, sums[:len(lags)])
+	xx, xy := sums[0], sums[1]
+	yyLookup[0] = xx
+	yy := xx
+	for i := 1; i <= maxPeriod; i++ {
+		yy = yy + float32(at(-i)*at(-i)) - float32(at(N-i)*at(N-i))
+		if yy < 0 {
+			yyLookup[i] = 0
 		} else {
-			xy1s[k], xy2s[k] = dualInnerProd32(xs, x[maxPeriod-t1s[k]:], x[maxPeriod-t1bs[k]:], N)
+			yyLookup[i] = yy
 		}
 	}
+	yy = yyLookup[T0]
+	bestXY := xy
+	bestYY := yy
+	g0 := computePitchGain32(xy, xx, yy)
+	g := g0
 	// Look for any pitch at T/k.
 	for k := 2; k < kEnd; k++ {
 		T1, T1b := t1s[k], t1bs[k]
-		xy1, xy2 := xy1s[k], xy2s[k]
+		xy1, xy2 := sums[2*k-2], sums[2*k-1]
 		xy = float32(0.5) * (xy1 + xy2)
 		yy = float32(0.5) * (yyLookup[T1] + yyLookup[T1b])
 		g1 := computePitchGain32(xy, xx, yy)

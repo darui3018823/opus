@@ -976,7 +976,10 @@ func (e *Encoder) encodeDecidedFrameCore(pcm []float64, frameSize, nFrames, maxD
 	}
 	bw := decision.bandwidth
 	hybrid := decision.mode == framing.ModeHybrid && e.silkEncoder != nil && nFrames >= 1 && nFrames <= 6
-	if hybrid && e.silkSampleRate != 16000 {
+	if hybrid && e.silkSampleRate != 16000 && (!e.libopusModePolicy || !e.silkFramesCoded) {
+		// An encoder that has not coded a frame starts at the hybrid rate.
+		// Under the libopus policy a running one switches in
+		// silkInternalRateControl, which carries its state over.
 		if err := e.rebuildSILKEncoder(16000); err != nil {
 			return nil, err
 		}
@@ -1427,8 +1430,6 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 	}
 
 	inputChunkLen := unit * e.channels
-	silkFrameSize := e.silkSampleRate * e.silkFrameMsOrDefault() / 1000
-	silkChunkLen := silkFrameSize * streamChannels
 	celtEnd := celtEndBandForFramingBW(bw)
 	e.celtEncoder.SetStreamChannels(streamChannels)
 	if e.channels == 2 && streamChannels == 2 && e.silkPrevChannels == 1 && len(e.silkInputResamplers) > 1 {
@@ -1527,6 +1528,10 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 	// hybrid frame at that size, in VBR CELT shrinks the shared coder to the
 	// size it selects before the allocation.
 	nominalBytes := maxDataBytes - 1
+
+	// The rate control above may have switched the SILK internal rate.
+	silkFrameSize := e.silkSampleRate * e.silkFrameMsOrDefault() / 1000
+	silkChunkLen := silkFrameSize * streamChannels
 
 	frames := make([][]byte, 0, nFrames)
 	var rangeFinal uint32

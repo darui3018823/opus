@@ -1770,6 +1770,12 @@ Behavior changes from the audit fixes that callers can observe:
   cells remain open (a multistream hybrid bitrate jump and a 1e-13
   projection float sample), recorded in
   `.claude/tasks/investigation/v1.8.1-chaos-ctl-hunt-2026-11-23.md`.
+- After v1.9.1: a hybrid packet that follows a SILK-only packet at 8 or
+  12 kHz now carries the SILK encoder state over to 16 kHz like
+  `silk_control_encoder`, instead of starting a fresh encoder. Forcing a
+  wider bandwidth mid-stream takes this path, and so does a surround bitrate
+  change; it was the multistream bitrate jump listed under v1.9.1. Gate:
+  `TestAuditHybridRateSwitch`.
 - `oggopus`: `PacketWriter` keeps the granule of a packet completed on a page
   that ends inside the next packet (it wrote -1, which `Reader` rejected);
   `Writer.Close` before any audio packet returns `ErrInvalidOpusStream`;

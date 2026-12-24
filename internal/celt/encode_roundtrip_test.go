@@ -339,9 +339,9 @@ func TestStereoAnalysisDecision(t *testing.T) {
 	const lm = 3
 	hi := int(EBands48000[13]) << lm // bands the analysis actually inspects
 
-	corr := make([]float64, 2*frameLen)
+	corr := make([]float32, 2*frameLen)
 	for j := 0; j < hi; j++ {
-		v := math.Sin(float64(j))
+		v := float32(math.Sin(float64(j)))
 		corr[j] = v
 		corr[frameLen+j] = v // L == R
 	}
@@ -350,10 +350,10 @@ func TestStereoAnalysisDecision(t *testing.T) {
 	}
 
 	rng := rand.New(rand.NewSource(1))
-	decorr := make([]float64, 2*frameLen)
+	decorr := make([]float32, 2*frameLen)
 	for j := 0; j < hi; j++ {
-		decorr[j] = rng.NormFloat64()
-		decorr[frameLen+j] = rng.NormFloat64() // independent
+		decorr[j] = float32(rng.NormFloat64())
+		decorr[frameLen+j] = float32(rng.NormFloat64()) // independent
 	}
 	if !stereoAnalysis(decorr, frameLen, lm) {
 		t.Errorf("decorrelated channels: got dual_stereo=false, want true (independent L/R)")

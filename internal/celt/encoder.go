@@ -9,6 +9,7 @@ import (
 
 	"github.com/darui3018823/opus/internal/dsp"
 	"github.com/darui3018823/opus/internal/entcode"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 var encDebug = os.Getenv("OPUS_ENC_DEBUG") != ""
@@ -153,11 +154,11 @@ type coarseScratch struct {
 
 // frameScratch holds encodeRange's per-frame buffers.
 type frameScratch struct {
-	x, bandE, logE, logE2, coarseError []float64
-	bufs, pe                           [][]float64
-	xq                                 []float32
-	tfRes                              []int
-	collapse                           []byte
+	bandE, logE, logE2, coarseError []float64
+	x                               []float32
+	bufs                            [][]float32
+	tfRes                           []int
+	collapse                        []byte
 }
 
 // scratchF64 returns s resized to n and zeroed, growing it when needed.
@@ -184,20 +185,21 @@ func scratchInt(s *[]int, n int) []int {
 	return out
 }
 
-// scratchRows returns rows[:n] with each row of length m, zeroed.
-func scratchRows(rows *[][]float64, n, m int) [][]float64 {
+// scratchRows returns rows[:n] with each row of length m. The caller
+// overwrites every element.
+func scratchRows(rows *[][]float32, n, m int) [][]float32 {
 	if cap(*rows) < n {
-		*rows = make([][]float64, n)
+		*rows = make([][]float32, n)
 	}
 	out := (*rows)[:n]
 	for c := range out {
-		out[c] = scratchF64(&out[c], m)
+		out[c] = growFloat32(out[c], m)
 	}
 	return out
 }
 
 // appendTraceRows copies rows into dst's rows, reusing their storage.
-func appendTraceRows(dst [][]float64, rows [][]float64) [][]float64 {
+func appendTraceRows(dst [][]float64, rows [][]float32) [][]float64 {
 	full := dst[:cap(dst)]
 	dst = dst[:0]
 	for c, row := range rows {
@@ -205,22 +207,41 @@ func appendTraceRows(dst [][]float64, rows [][]float64) [][]float64 {
 		if c < len(full) {
 			buf = full[c][:0]
 		}
-		dst = append(dst, append(buf, row...))
+		for _, v := range row {
+			buf = append(buf, float64(v))
+		}
+		dst = append(dst, buf)
 	}
 	return dst
+}
+
+// averageInto sets a[i] to the float32 mean 0.5*a[i] + 0.5*b[i].
+func averageInto(a, b []float32) {
+	b = b[:len(a)]
+	for i, v := range a {
+		a[i] = float32(0.5*v) + float32(0.5*b[i])
+	}
+}
+
+// scaleUpsampled scales the MDCT bins of a zero-stuffed input below its
+// Nyquist frequency by the upsampling factor and clears the rest.
+func scaleUpsampled(coeffs []float32, upsample int) {
+	bound := len(coeffs) / upsample
+	kernels.Scale(coeffs, coeffs[:bound], float32(upsample))
+	clear(coeffs[bound:])
 }
 
 type Encoder struct {
 	// Forward MDCT outputs reused between frames: mdctOut/mdctCoeffs hold
 	// compute_mdcts' result for the frame, mdctLong the logE2 long block.
-	mdctOut    [2][]float64
-	mdctCoeffs [2][]float64
-	mdctShort  []float64
-	mdctLong   [2][]float64
+	mdctOut    [2][]float32
+	mdctCoeffs [2][]float32
+	mdctShort  []float32
+	mdctLong   [2][]float32
 	// qab is the quant_all_bands scratch reused between frames.
 	qab         quantAllBandsScratch
 	lastTrace   FrameTrace
-	traceCoeffs [][]float64
+	traceCoeffs [][]float32
 	// traceBandLogE keeps the unbiased band energies for the trace.
 	traceBandLogE []float64
 	// coarse holds quantCoarseEnergy's two-pass snapshots.
@@ -235,7 +256,7 @@ type Encoder struct {
 	shortCeltMode *dsp.CELTMode // forward MDCT for transient short blocks (NBase-point)
 
 	// Per-channel streaming state.
-	overlap    [][]float64 // MDCT analysis overlap memory (Overlap samples each)
+	overlap    [][]float32 // MDCT analysis overlap memory (Overlap samples each)
 	preemphMem []float64   // pre-emphasis filter memory (×32768 domain: 0.85*prev)
 
 	// Encoder configuration.
@@ -303,8 +324,6 @@ type Encoder struct {
 	prefilterMem   [][]float32
 	window32       []float32 // the overlap window in float32 for the comb filter
 	prefilterPre   [][]float32
-	prefilterY     []float32
-	prefilterY2    []float32 // channel 0's filter output, kept for the stereo L1 sum
 	prefilterPitch []float32
 	// upsample is st->upsample (resampling_factor(Fs)): an input below 48 kHz
 	// reaches the 48 kHz mode zero-stuffed by this factor; the MDCT bins
@@ -401,7 +420,7 @@ func NewEncoder(frameSize, sampleRate, channels int, config *EncoderConfig) (*En
 		mode:          mode,
 		celtMode:      celtMode,
 		shortCeltMode: shortCeltMode,
-		overlap:       make([][]float64, channels),
+		overlap:       make([][]float32, channels),
 		preemphMem:    make([]float64, channels),
 		bitrate:       config.Bitrate,
 		complexity:    config.Complexity,
@@ -414,7 +433,7 @@ func NewEncoder(frameSize, sampleRate, channels int, config *EncoderConfig) (*En
 	e.prefilterMem = make([][]float32, channels)
 	e.window32 = celtWindow(overlap)
 	for c := 0; c < channels; c++ {
-		e.overlap[c] = make([]float64, overlap)
+		e.overlap[c] = make([]float32, overlap)
 		e.prefilterMem[c] = make([]float32, combFilterMaxPeriod)
 	}
 
@@ -605,7 +624,8 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	_ = sourceSilence
 
 	// --- Analysis: pre-emphasis, forward MDCT, band energy, normalisation ---
-	X := scratchF64(&e.frame.x, ch*frameLen)
+	X := growFloat32(e.frame.x, ch*frameLen)
+	e.frame.x = X
 	// bandE holds per-band amplitude in libopus channel-major [c*nbEBands+i]
 	// layout (used by stereo intensity/split inside quant_all_bands).
 	bandE := scratchF64(&e.frame.bandE, 2*nbEBands)
@@ -615,38 +635,33 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// [overlap(prev) ‖ preemph(frame)], length frameSize+overlap. This is the
 	// time-domain signal both the transient detector and the forward MDCT read.
 	bufs := scratchRows(&e.frame.bufs, CC, frameSize+ov)
-	pes := scratchRows(&e.frame.pe, CC, frameSize)
 	for c := 0; c < CC; c++ {
 		// celt_preemphasis (float build): x = CELT_SIG_SCALE * pcm,
 		// inp = x - m, m = coef0 * x, all in float32 with the 48 kHz mode's
 		// coef0 = 0.8500061035f. The state stays in a float32 local (the
 		// stored float64 holds a float32 value exactly).
-		pe := pes[c][:frameSize]
+		buf := bufs[c]
+		// The analysis (tone / transient detectors) sees the raw pre-emphasised
+		// history; run_prefilter swaps in the filtered tail before the MDCT.
+		copy(buf[:ov], e.prefilterMem[c][combFilterMaxPeriod-ov:])
+		pe := buf[ov:][:frameSize]
 		mem := float32(e.preemphMem[c])
 		coef := float32(preemphCoef0)
 		if CC == 1 {
 			for i, s := range samples[:frameSize] {
 				x := float32(float32(s) * 32768)
-				pe[i] = float64(x - mem)
+				pe[i] = x - mem
 				mem = float32(coef * x) // explicit rounding: no FMA into the next x - mem
 			}
 		} else {
 			src := samples[c : c+(frameSize-1)*CC+1]
 			for i := range pe {
 				x := float32(float32(src[i*CC]) * 32768)
-				pe[i] = float64(x - mem)
+				pe[i] = x - mem
 				mem = float32(coef * x) // explicit rounding: no FMA into the next x - mem
 			}
 		}
 		e.preemphMem[c] = float64(mem)
-
-		buf := bufs[c]
-		// The analysis (tone / transient detectors) sees the raw pre-emphasised
-		// history; run_prefilter swaps in the filtered tail before the MDCT.
-		for i := 0; i < ov; i++ {
-			buf[i] = float64(e.prefilterMem[c][combFilterMaxPeriod-ov+i])
-		}
-		copy(buf[ov:], pe)
 	}
 	// libopus input silence test: the peak over the frame plus the previous
 	// frame's overlap region against one LSB of the declared input depth.
@@ -822,21 +837,21 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// (M interleaved short blocks when transient), the overlap-state copy,
 	// and for a stereo input coded as a mono stream the average of the two
 	// channels' coefficients. The result holds C channels.
-	computeMDCTs := func(transient bool) [][]float64 {
+	computeMDCTs := func(transient bool) [][]float32 {
 		out := e.mdctOut[:CC]
 		for c := 0; c < CC; c++ {
 			buf := bufs[c]
-			e.mdctCoeffs[c] = growFloat64(e.mdctCoeffs[c], frameSize)
+			e.mdctCoeffs[c] = growFloat32(e.mdctCoeffs[c], frameSize)
 			coeffs := e.mdctCoeffs[c]
 			if transient {
 				// M short MDCTs over overlapping NBase windows, interleaved into the
 				// layout the decoder's transient synthesis expects (coeff k+i*M).
-				e.mdctShort = growFloat64(e.mdctShort, nBase)
+				e.mdctShort = growFloat32(e.mdctShort, nBase)
 				for b := 0; b < M; b++ {
 					sub := buf[b*nBase : b*nBase+nBase+ov]
 					sc := e.shortCeltMode.CLTMDCTForwardInto(sub, e.mdctShort)
-					for i := 0; i < nBase; i++ {
-						coeffs[b+i*M] = sc[i]
+					for i, v := range sc {
+						coeffs[b+i*M] = v
 					}
 				}
 			} else {
@@ -846,54 +861,43 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 			out[c] = coeffs
 		}
 		if CC == 2 && ch == 1 {
-			for i := range out[0] {
-				out[0][i] = float64(float32(float32(0.5)*float32(out[0][i])) + float32(float32(0.5)*float32(out[1][i])))
-			}
+			averageInto(out[0], out[1])
 			out = out[:1]
 		}
 		if e.upsample > 1 {
 			// Zero-stuffed input: scale the bins below the input Nyquist by
 			// the factor and clear the rest.
-			bound := frameSize / e.upsample
 			for c := 0; c < ch; c++ {
-				for i := 0; i < bound; i++ {
-					out[c][i] = float64(float32(out[c][i]) * float32(e.upsample))
-				}
-				for i := bound; i < frameSize; i++ {
-					out[c][i] = 0
-				}
+				scaleUpsampled(out[c], e.upsample)
 			}
 		}
 		return out
 	}
 	if cap(e.traceCoeffs) < ch {
-		e.traceCoeffs = make([][]float64, ch)
+		e.traceCoeffs = make([][]float32, ch)
 	}
 	traceCoeffs := e.traceCoeffs[:ch]
 	computeSpectrum := func(transient bool) {
 		allCoeffs := computeMDCTs(transient)
+		// compute_band_energies / amp2Log2 / normalise_bands in float32.
+		var amps [2][NumBands48000]float32
+		bandAmplitudes(&amps, allCoeffs, lm)
 		for c := 0; c < ch; c++ {
 			coeffs := allCoeffs[c]
 			traceCoeffs[c] = coeffs
 
-			base := c * frameLen
 			for i := 0; i < numBands; i++ {
-				lo := M * int(EBands48000[i])
-				hi := M * int(EBands48000[i+1])
-				// compute_band_energies / amp2Log2 / normalise_bands in float32.
-				amp := bandEnergy32(coeffs[lo:hi])
+				amp := amps[c][i]
 				if e.lfe && i >= 2 && i < end {
 					// LFE: every band above the second is kept 40 dB below
 					// the first.
-					a := min(float32(amp), float32(float32(1e-4)*float32(bandE[c*nbEBands])))
-					amp = float64(max(a, float32(1e-15)))
+					a := min(amp, float32(float32(1e-4)*amps[c][0]))
+					amp = max(a, float32(1e-15))
 				}
-				bandE[c*nbEBands+i] = amp
-				logE[c*numBands+i] = amp2Log2Band(amp, i)
-				g := float32(normaliseGain32(amp))
-				for j := lo; j < hi; j++ {
-					X[base+j] = float64(float32(coeffs[j]) * g)
-				}
+				bandE[c*nbEBands+i] = float64(amp)
+				logE[c*numBands+i] = float64(amp2Log2Band(amp, i))
+				lo, hi := M*int(EBands48000[i]), M*int(EBands48000[i+1])
+				kernels.Scale(X[c*frameLen+lo:], coeffs[lo:hi], normaliseGain32(amp))
 			}
 		}
 	}
@@ -904,28 +908,20 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// overlap state already advanced by computeSpectrum.
 	computeLogE2Long := func(corr float64) {
 		for c := 0; c < ch; c++ {
-			e.mdctLong[0] = growFloat64(e.mdctLong[0], frameSize)
+			e.mdctLong[0] = growFloat32(e.mdctLong[0], frameSize)
 			longCoeffs := e.celtMode.CLTMDCTForwardInto(bufs[c], e.mdctLong[0])
 			if CC == 2 && ch == 1 {
-				e.mdctLong[1] = growFloat64(e.mdctLong[1], frameSize)
+				e.mdctLong[1] = growFloat32(e.mdctLong[1], frameSize)
 				other := e.celtMode.CLTMDCTForwardInto(bufs[1], e.mdctLong[1])
-				for i := range longCoeffs {
-					longCoeffs[i] = float64(float32(float32(0.5)*float32(longCoeffs[i])) + float32(float32(0.5)*float32(other[i])))
-				}
+				averageInto(longCoeffs, other)
 			}
 			if e.upsample > 1 {
-				bound := frameSize / e.upsample
-				for i := 0; i < bound; i++ {
-					longCoeffs[i] = float64(float32(longCoeffs[i]) * float32(e.upsample))
-				}
-				for i := bound; i < frameSize; i++ {
-					longCoeffs[i] = 0
-				}
+				scaleUpsampled(longCoeffs, e.upsample)
 			}
+			var amps [2][NumBands48000]float32
+			bandAmplitudes(&amps, [][]float32{longCoeffs}, lm)
 			for i := 0; i < numBands; i++ {
-				lo := M * int(EBands48000[i])
-				hi := M * int(EBands48000[i+1])
-				logE2[c*numBands+i] = float64(float32(amp2Log2Band(bandEnergy32(longCoeffs[lo:hi]), i)) + float32(corr))
+				logE2[c*numBands+i] = float64(amp2Log2Band(amps[0][i], i) + float32(corr))
 			}
 		}
 	}
@@ -1439,20 +1435,10 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	quantFineEnergy(enc, start, end, quantLogE, coarseError, eBits, ch, numBands, totalBits)
 	e.lastTrace.TellFine = enc.ECTell()
 
-	// PVQ for all bands, on a float32 copy of X (every value in X is
-	// float32-rounded, so the copy is exact).
-	Xq := e.frame.xq[:0]
-	if cap(Xq) < len(X) {
-		Xq = make([]float32, len(X))
-	}
-	Xq = Xq[:len(X)]
-	e.frame.xq = Xq
-	for j, v := range X {
-		Xq[j] = float32(v)
-	}
+	// PVQ for all bands.
 	var Y []float32
 	if ch == 2 {
-		Y = Xq[frameLen:]
+		Y = X[frameLen:]
 	}
 	if cap(e.frame.collapse) < numBands*ch {
 		e.frame.collapse = make([]byte, numBands*ch)
@@ -1463,7 +1449,7 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	}
 	totalBitsQ3 := totalBits<<3 - antiCollapseRsv
 	bandTells := e.bandTellScratch[:0]
-	e.foldSeed = quantAllBandsEncodeTrace(enc, bandE, start, end, Xq[:frameLen], Y, collapse,
+	e.foldSeed = quantAllBandsEncodeTrace(enc, bandE, start, end, X[:frameLen], Y, collapse,
 		pulses, isTransient, spread, dualStereo, intensity, tfRes,
 		totalBitsQ3, balance, lm, codedBands, e.foldSeed, e.disableInv, e.complexity, &bandTells, &e.qab)
 	e.bandTellScratch = bandTells

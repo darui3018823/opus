@@ -234,9 +234,9 @@ func (pf *PostFilter) combFilter(offset, n, period0, period1 int, gain0, gain1 f
 	}
 	overlap = min(overlap, n)
 	start := pf.pos + offset
-	kernels.CombOverlap(pf.mem, start, overlap, period0, period1, &g, window)
+	kernels.CombOverlap(pf.mem[start:], pf.mem, start, overlap, period0, period1, &g, window)
 	if gain1 == 0 {
 		return
 	}
-	kernels.CombConst(pf.mem, start+overlap, n-overlap, period1, g[3], g[4], g[5])
+	kernels.CombConst(pf.mem[start+overlap:], pf.mem, start+overlap, n-overlap, period1, g[3], g[4], g[5])
 }

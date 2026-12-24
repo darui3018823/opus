@@ -144,3 +144,58 @@ func tdacWindowGeneric(buf, w []float32, from int) {
 		buf[j] = float32(wi*x2) + float32(wj*x1)
 	}
 }
+
+// MDCTPreRotate writes clt_mdct_forward's pre-rotated and scaled folded
+// input into the bit-reversed FFT input: for i < n4,
+//
+//	re, im = f[2i], f[2i+1]
+//	fout[bitrev[i]] = ((re*t0 - im*t1)*scale, (im*t0 + re*t1)*scale),  t0, t1 = trig[i], trig[n4+i]
+//
+// bitrev must have exactly n4 entries.
+func MDCTPreRotate(fout, f, trig []float32, scale float32, bitrev *BitRev, n4 int) {
+	if n4 <= 0 {
+		return
+	}
+	mdctCheck(n4, len(f), len(trig), len(fout))
+	br := bitrev.idx
+	if len(br) != n4 {
+		panic("kernels: bitrev size mismatch")
+	}
+	mdctPreGeneric(fout, f, trig, scale, br, n4, mdctPreArch(fout, f, trig, scale, br, n4))
+}
+
+func mdctPreGeneric(fout, f, trig []float32, scale float32, bitrev []int, n4, from int) {
+	for i := from; i < n4; i++ {
+		re, im := f[2*i], f[2*i+1]
+		t0, t1 := trig[i], trig[n4+i]
+		yr := float32(re*t0) - float32(im*t1)
+		yi := float32(im*t0) + float32(re*t1)
+		b := bitrev[i]
+		fout[2*b], fout[2*b+1] = yr*scale, yi*scale
+	}
+}
+
+// MDCTPostRotate is clt_mdct_forward's post-rotation for stride 1: for
+// i < n4,
+//
+//	fr, fi = fout[2i], fout[2i+1]
+//	out[2i] = fi*t1 - fr*t0, out[2*n4-1-2i] = fr*t1 + fi*t0,  t0, t1 = trig[i], trig[n4+i]
+func MDCTPostRotate(out, fout, trig []float32, n4 int) {
+	if n4 <= 0 {
+		return
+	}
+	mdctCheck(n4, len(out), len(trig), len(fout))
+	done := mdctPostArch(out, fout, trig, n4)
+	mdctPostGeneric(out, fout, trig, n4, done)
+}
+
+// mdctPostGeneric handles from <= i < n4-from; the kernels work inwards from
+// both ends.
+func mdctPostGeneric(out, fout, trig []float32, n4, from int) {
+	for i := from; i < n4-from; i++ {
+		fr, fi := fout[2*i], fout[2*i+1]
+		t0, t1 := trig[i], trig[n4+i]
+		out[2*i] = float32(fi*t1) - float32(fr*t0)
+		out[2*n4-1-2*i] = float32(fr*t1) + float32(fi*t0)
+	}
+}

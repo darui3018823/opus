@@ -208,7 +208,7 @@ func patchTransientDecision(newE, oldE []float64, stride, start, end, C int, thr
 // per-channel stride of frameLen, so the right channel begins at X[frameLen]. It
 // returns true when coding the channels independently (dual stereo) is expected
 // to be cheaper than mid/side.
-func stereoAnalysis(X []float64, frameLen, lm int) bool {
+func stereoAnalysis(X []float32, frameLen, lm int) bool {
 	// opus_val32 is float in the float build: every sum, the 0.707107
 	// scaling and both products are float32 operations, in libopus order.
 	const epsilon = float32(1e-15)
@@ -217,8 +217,8 @@ func stereoAnalysis(X []float64, frameLen, lm int) bool {
 	abs32 := func(v float32) float32 { return float32(math.Abs(float64(v))) }
 	for i := 0; i < 13; i++ {
 		for j := int(EBands48000[i]) << uint(lm); j < int(EBands48000[i+1])<<uint(lm); j++ {
-			l := float32(X[j])
-			r := float32(X[frameLen+j])
+			l := X[j]
+			r := X[frameLen+j]
 			m := l + r
 			s := l - r
 			sumLR += abs32(l) + abs32(r)
@@ -469,13 +469,11 @@ const tfMaxLevels = 5
 // adds its terms in index order, so the values are identical, while the
 // separate chains of float additions overlap instead of running one after
 // another. The comparisons then run in tfAnalysis's order.
-func tfBandMetric32(lv *[tfMaxLevels][maxPVQN]float32, x []float64, N, lm int, isTransient, narrow bool, bias float32) int {
+func tfBandMetric32(lv *[tfMaxLevels][maxPVQN]float32, x []float32, N, lm int, isTransient, narrow bool, bias float32) int {
 	// Level slots: 0 is the band as is; with isTransient && !narrow slot 1
 	// is the extra freq-resolution level; the k loop's levels follow.
 	src := lv[0][:N]
-	for j, v := range x[:N] {
-		src[j] = float32(v)
-	}
+	copy(src, x)
 	var bArg [tfMaxLevels]int // l1_metric's LM argument per slot
 	var level [tfMaxLevels]int
 	n := 1
@@ -575,7 +573,7 @@ func l1Sums(lv *[tfMaxLevels][maxPVQN]float32, n, N int, sums *[tfMaxLevels]floa
 // X is the normalised spectrum, channel-major with per-channel stride n0; tfChan
 // selects the analysed channel. importance[] weights each band's contribution;
 // tfEstimate biases l1_metric toward frequency resolution at low transient energy.
-func tfAnalysis(end int, isTransient bool, tfRes []int, lambda int, X []float64, n0, lm, tfChan int, tfEstimate float64, importance []int) int {
+func tfAnalysis(end int, isTransient bool, tfRes []int, lambda int, X []float32, n0, lm, tfChan int, tfEstimate float64, importance []int) int {
 	isT := 0
 	if isTransient {
 		isT = 1

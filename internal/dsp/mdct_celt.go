@@ -279,104 +279,73 @@ func libopusMDCTTwiddle(n, index int) float32 {
 // in+b*N over a buffer of stride B*N+overlap). Output is N MDCT coefficients
 // matching the layout consumed by CLTMDCTBackward.
 func (m *CELTMode) CLTMDCTForward(in []float64) []float64 {
-	return m.CLTMDCTForwardInto(in, make([]float64, m.N))
+	return toFloat64s(m.CLTMDCTForwardInto(toFloat32s(in), make([]float32, m.N)))
 }
 
-// CLTMDCTForwardInto is CLTMDCTForward writing the N coefficients into dst,
-// which must not alias in. It returns dst[:N].
-func (m *CELTMode) CLTMDCTForwardInto(in []float64, dst []float64) []float64 {
+// CLTMDCTForwardInto is CLTMDCTForward on float32 storage, writing the N
+// coefficients into dst, which must not alias in. It returns dst[:N].
+func (m *CELTMode) CLTMDCTForwardInto(in, dst []float32) []float32 {
 	return m.cltMDCTForward(in, dst, opusFFTPlanIndex(m.N/2) >= 0)
 }
 
 // cltMDCTForward is CLTMDCTForwardInto. With static set (a static-mode FFT
 // size), the pre-rotation goes straight into the FFT's bit-reversed float32
-// buffer and the post-rotation reads it back; the generic path's float64
-// round trips are exact, so both give identical coefficients.
-func (m *CELTMode) cltMDCTForward(in []float64, dst []float64, static bool) []float64 {
+// buffer and the post-rotation reads it back; the generic path goes through
+// the Complex FFT interface, whose float64 round trips are exact, so both
+// give identical coefficients.
+func (m *CELTMode) cltMDCTForward(in, dst []float32, static bool) []float32 {
 	N := m.N        // libopus N2 (e.g. 960)
-	N2 := N         // 960
 	N4 := N / 2     // 480
 	ov := m.Overlap // 120
-	w := m.Window   // length ov (float32-exact values)
+	w := m.Window32
 	// st->scale of the N/4-point KISS FFT: 1.f/nfft.
 	scale := float32(1) / float32(N4)
 
-	if len(m.fwdF) != N2 {
-		m.fwdF = make([]float32, N2)
+	if len(m.fwdF) != N {
+		m.fwdF = make([]float32, N)
 		m.fwdIn = make([]opusComplex, N4)
 	}
 	f := m.fwdF
 
-	// Window, shuffle, fold (libopus clt_mdct_forward "Window, shuffle, fold").
-	xp1 := ov >> 1
-	xp2 := N2 - 1 + (ov >> 1)
-	wp1 := ov >> 1
-	wp2 := (ov >> 1) - 1
-	yp := 0
+	// Window, shuffle, fold (libopus clt_mdct_forward "Window, shuffle,
+	// fold"). up and down are the positions xp1 and xp2 of iteration 0; they
+	// move by two per iteration, in opposite directions.
+	up, down := ov>>1, N-1+(ov>>1)
 	nfold := (ov + 3) >> 2
-	i := 0
-	x := func(k int) float32 { return float32(in[k]) }
-	win := func(k int) float32 { return float32(w[k]) }
-	for ; i < nfold; i++ {
-		f[yp] = float32(x(xp1+N2)*win(wp2)) + float32(x(xp2)*win(wp1))
-		yp++
-		f[yp] = float32(x(xp1)*win(wp1)) - float32(x(xp2-N2)*win(wp2))
-		yp++
-		xp1 += 2
-		xp2 -= 2
-		wp1 += 2
-		wp2 -= 2
+	for i := 0; i < nfold; i++ {
+		xp1, xp2 := up+2*i, down-2*i
+		wp1, wp2 := ov>>1+2*i, ov>>1-1-2*i
+		f[2*i] = float32(in[xp1+N]*w[wp2]) + float32(in[xp2]*w[wp1])
+		f[2*i+1] = float32(in[xp1]*w[wp1]) - float32(in[xp2-N]*w[wp2])
 	}
 	// Flat middle (no window).
-	wp1 = 0
-	wp2 = ov - 1
-	for ; i < N4-nfold; i++ {
-		f[yp] = x(xp2)
-		yp++
-		f[yp] = x(xp1)
-		yp++
-		xp1 += 2
-		xp2 -= 2
+	if n := N4 - 2*nfold; n > 0 {
+		mid := f[2*nfold:][:2*n]
+		a := in[up+2*nfold:][:2*n]         // forwards from xp1
+		b := in[down-2*nfold-2*n+1:][:2*n] // backwards from xp2
+		for k := 0; k+1 < len(mid); k += 2 {
+			mid[k] = b[len(b)-1-k]
+			mid[k+1] = a[k]
+		}
 	}
-	for ; i < N4; i++ {
-		f[yp] = float32(-x(xp1-N2)*win(wp1)) + float32(x(xp2)*win(wp2))
-		yp++
-		f[yp] = float32(x(xp1)*win(wp2)) + float32(x(xp2+N2)*win(wp1))
-		yp++
-		xp1 += 2
-		xp2 -= 2
-		wp1 += 2
-		wp2 -= 2
+	for i := N4 - nfold; i < N4; i++ {
+		xp1, xp2 := up+2*i, down-2*i
+		wp1 := 2 * (i - (N4 - nfold))
+		wp2 := ov - 1 - wp1
+		f[2*i] = float32(-in[xp1-N]*w[wp1]) + float32(in[xp2]*w[wp2])
+		f[2*i+1] = float32(in[xp1]*w[wp2]) + float32(in[xp2+N]*w[wp1])
 	}
 
+	// Pre-rotation (float build: scaled before the FFT), the N/4-point
+	// complex FFT and the post-rotation for stride 1.
+	out := dst[:N]
 	if static {
 		trig := m.twiddles()
 		plan := getOpusFFTPlan(N4)
 		fout := m.fwdIn
-		bitrev := plan.bitrev[:N4]
-		// Pre-rotation (float build: scale before the FFT).
-		for i := 0; i < N4; i++ {
-			t0 := trig[i]
-			t1 := trig[N4+i]
-			re := f[2*i]
-			im := f[2*i+1]
-			yr := float32(re*t0) - float32(im*t1)
-			yi := float32(im*t0) + float32(re*t1)
-			fout[bitrev[i]] = opusComplex{r: yr * scale, i: yi * scale}
-		}
+		kernels.MDCTPreRotate(floats(fout), f, trig, scale, plan.bitrevK, N4)
 		plan.transform(fout)
-		// Post-rotation (stride=1): out[2i]=yr from the low end, out[N2-1-2i]=yi.
-		out := dst[:N2]
-		for i := 0; i < N4; i++ {
-			t0 := trig[i]
-			t1 := trig[N4+i]
-			fr := fout[i].r
-			fi := fout[i].i
-			yr := float32(fi*t1) - float32(fr*t0)
-			yi := float32(fr*t1) + float32(fi*t0)
-			out[2*i] = float64(yr)
-			out[N2-1-2*i] = float64(yi)
-		}
+		kernels.MDCTPostRotate(out, floats(fout), trig, N4)
 		return out
 	}
 
@@ -385,7 +354,6 @@ func (m *CELTMode) cltMDCTForward(in []float64, dst []float64, static bool) []fl
 		m.fwdFC = make([]Complex, N4)
 		m.fwdZ = make([]Complex, N4)
 	}
-	// Pre-rotation (float build: scale before the FFT).
 	fc := m.fwdFC
 	for i := 0; i < N4; i++ {
 		t0 := libopusMDCTTwiddle(N, i)
@@ -396,21 +364,14 @@ func (m *CELTMode) cltMDCTForward(in []float64, dst []float64, static bool) []fl
 		yi := float32(im*t0) + float32(re*t1)
 		fc[i] = Complex{Real: float64(yr * scale), Imag: float64(yi * scale)}
 	}
-
-	// N/4 complex FFT with libopus' float KISS FFT (bit reversal inside).
 	z := opusFFTInto(fc, m.fwdIn, m.fwdZ)
-
-	// Post-rotation (stride=1): out[2i]=yr from the low end, out[N2-1-2i]=yi.
-	out := dst[:N2]
 	for i := 0; i < N4; i++ {
 		t0 := libopusMDCTTwiddle(N, i)
 		t1 := libopusMDCTTwiddle(N, N4+i)
 		fr := float32(z[i].Real)
 		fi := float32(z[i].Imag)
-		yr := float32(fi*t1) - float32(fr*t0)
-		yi := float32(fr*t1) + float32(fi*t0)
-		out[2*i] = float64(yr)
-		out[N2-1-2*i] = float64(yi)
+		out[2*i] = float32(fi*t1) - float32(fr*t0)
+		out[N-1-2*i] = float32(fr*t1) + float32(fi*t0)
 	}
 	return out
 }

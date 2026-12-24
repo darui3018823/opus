@@ -424,57 +424,22 @@ func combFilter32(y []float32, x []float32, xi, T0, T1, N int, g0, g1 float32, t
 	if T1 < combFilterMinPeriod {
 		T1 = combFilterMinPeriod
 	}
-	g00 := float32(g0 * pfCombGains32[tapset0][0])
-	g01 := float32(g0 * pfCombGains32[tapset0][1])
-	g02 := float32(g0 * pfCombGains32[tapset0][2])
-	g10 := float32(g1 * pfCombGains32[tapset1][0])
-	g11 := float32(g1 * pfCombGains32[tapset1][1])
-	g12 := float32(g1 * pfCombGains32[tapset1][2])
-	x1 := x[xi-T1+1]
-	x2 := x[xi-T1]
-	x3 := x[xi-T1-1]
-	x4 := x[xi-T1-2]
+	t0, t1 := &pfCombGains32[tapset0], &pfCombGains32[tapset1]
+	g := kernels.CombGains{
+		float32(g0 * t0[0]), float32(g0 * t0[1]), float32(g0 * t0[2]),
+		float32(g1 * t1[0]), float32(g1 * t1[1]), float32(g1 * t1[2]),
+	}
 	// If the filter didn't change, we don't need the overlap.
 	if g0 == g1 && T0 == T1 && tapset0 == tapset1 {
 		overlap = 0
 	}
-	i := 0
-	for ; i < overlap; i++ {
-		x0 := x[xi+i-T1+2]
-		f := float32(window[i] * window[i])
-		v := x[xi+i]
-		v += float32(float32((1-f)*g00) * x[xi+i-T0])
-		v += float32(float32((1-f)*g01) * (x[xi+i-T0+1] + x[xi+i-T0-1]))
-		v += float32(float32((1-f)*g02) * (x[xi+i-T0+2] + x[xi+i-T0-2]))
-		v += float32(float32(f*g10) * x2)
-		v += float32(float32(f*g11) * (x1 + x3))
-		v += float32(float32(f*g12) * (x0 + x4))
-		y[i] = v
-		x4 = x3
-		x3 = x2
-		x2 = x1
-		x1 = x0
-	}
+	kernels.CombOverlap(y, x, xi, overlap, T0, T1, &g, window)
 	if g1 == 0 {
 		copy(y[overlap:N], x[xi+overlap:xi+N])
 		return
 	}
 	// Compute the part with the constant filter (comb_filter_const_c).
-	x4 = x[xi+i-T1-2]
-	x3 = x[xi+i-T1-1]
-	x2 = x[xi+i-T1]
-	x1 = x[xi+i-T1+1]
-	for ; i < N; i++ {
-		x0 := x[xi+i-T1+2]
-		v := x[xi+i] + float32(g10*x2)
-		v += float32(g11 * (x1 + x3))
-		v += float32(g12 * (x0 + x4))
-		y[i] = v
-		x4 = x3
-		x3 = x2
-		x2 = x1
-		x1 = x0
-	}
+	kernels.CombConst(y[overlap:], x, xi+overlap, N-overlap, T1, g[3], g[4], g[5])
 }
 
 var pfCombGains32 = [3][3]float32{
@@ -498,12 +463,11 @@ type prefilterResult struct {
 }
 
 // runPrefilter mirrors run_prefilter. in holds the per-channel analysis
-// buffers (overlap + N pre-emphasised samples, float64 storage of float32
-// values); on return the frame part is comb-filtered and the overlap part
+// buffers (overlap + N pre-emphasised samples); on return the frame part is comb-filtered and the overlap part
 // replaced by the previous frame's filtered tail (st->in_mem). The
 // prefilter history, in_mem and the period/gain/tapset state live on the
 // encoder.
-func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfEstimate float32,
+func (e *Encoder) runPrefilter(in [][]float32, N, overlap int, enabled bool, tfEstimate float32,
 	nbAvailableBytes int, toneFreq, toneishness float32, window []float32) prefilterResult {
 	CC := len(in)
 	maxPeriod := combFilterMaxPeriod
@@ -513,15 +477,11 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 		for c := range e.prefilterPre {
 			e.prefilterPre[c] = make([]float32, N+maxPeriod)
 		}
-		e.prefilterY = make([]float32, N)
-		e.prefilterY2 = make([]float32, N)
 	}
 	pre := e.prefilterPre
 	for c := 0; c < CC; c++ {
 		copy(pre[c], e.prefilterMem[c])
-		for i := 0; i < N; i++ {
-			pre[c][maxPeriod+i] = float32(in[c][overlap+i])
-		}
+		copy(pre[c][maxPeriod:], in[c][overlap:overlap+N])
 	}
 	var gain1 float32
 	pitchIndex := minPeriod
@@ -637,11 +597,9 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 	if e.prefilterPeriod < minPeriod {
 		e.prefilterPeriod = minPeriod
 	}
-	y := e.prefilterY[:N]
 	var before, after [2]float32
 	cancelPitch := false
-	// pre[c][maxPeriod:] holds float32(in[c][overlap:]), the samples the
-	// L1 norms are taken over. The sums are serial, so stereo adds both
+	// pre[c][maxPeriod:] holds the unfiltered in[c][overlap:]. The sums are serial, so stereo adds both
 	// channels' sums in one loop to overlap the two chains.
 	if CC == 2 {
 		before[0], before[1] = absSum2(pre[0][maxPeriod:maxPeriod+N], pre[1][maxPeriod:maxPeriod+N])
@@ -649,24 +607,18 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 		before[0] = absSum1(pre[0][maxPeriod : maxPeriod+N])
 	}
 	for c := 0; c < CC; c++ {
+		y := in[c][overlap : overlap+N]
 		if offset > 0 {
 			combFilter32(y, pre[c], maxPeriod, e.prefilterPeriod, e.prefilterPeriod, offset,
 				-e.prefilterGain, -e.prefilterGain, e.prefilterTapset, e.prefilterTapset, nil, 0)
 		}
 		combFilter32(y[offset:], pre[c], maxPeriod+offset, e.prefilterPeriod, pitchIndex, N-offset,
 			-e.prefilterGain, -gain1, e.prefilterTapset, res.tapset, window, overlap)
-		if CC == 1 {
-			after[0] = absSum1(y)
-		} else if c == 0 {
-			// Keep channel 0's output for the joint sum below.
-			copy(e.prefilterY2[:N], y)
-		}
-		for i, v := range y {
-			in[c][overlap+i] = float64(v)
-		}
 	}
 	if CC == 2 {
-		after[0], after[1] = absSum2(e.prefilterY2[:N], y)
+		after[0], after[1] = absSum2(in[0][overlap:overlap+N], in[1][overlap:overlap+N])
+	} else {
+		after[0] = absSum1(in[0][overlap : overlap+N])
 	}
 	if CC == 2 {
 		var thresh [2]float32
@@ -687,14 +639,10 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 	// If needed, revert to a gain of zero.
 	if cancelPitch {
 		for c := 0; c < CC; c++ {
-			for i := 0; i < N; i++ {
-				in[c][overlap+i] = float64(pre[c][maxPeriod+i])
-			}
+			y := in[c][overlap : overlap+N]
+			copy(y, pre[c][maxPeriod:])
 			combFilter32(y[offset:], pre[c], maxPeriod+offset, e.prefilterPeriod, pitchIndex, overlap,
 				-e.prefilterGain, 0, e.prefilterTapset, res.tapset, window, overlap)
-			for i := 0; i < overlap; i++ {
-				in[c][overlap+offset+i] = float64(y[offset+i])
-			}
 		}
 		gain1 = 0
 		res.pfOn = false
@@ -704,12 +652,8 @@ func (e *Encoder) runPrefilter(in [][]float64, N, overlap int, enabled bool, tfE
 		// The MDCT overlap comes from the previous filtered frame (st->in_mem,
 		// kept in e.overlap); the new tail is the filtered frame's last
 		// overlap samples.
-		for i := 0; i < overlap; i++ {
-			in[c][i] = e.overlap[c][i]
-		}
-		for i := 0; i < overlap; i++ {
-			e.overlap[c][i] = in[c][N+i]
-		}
+		copy(in[c][:overlap], e.overlap[c])
+		copy(e.overlap[c], in[c][N:N+overlap])
 		if N > maxPeriod {
 			copy(e.prefilterMem[c], pre[c][N:N+maxPeriod])
 		} else {

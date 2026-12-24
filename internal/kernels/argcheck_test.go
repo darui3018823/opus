@@ -96,6 +96,10 @@ func TestIMDCTRotationsCheckN4(t *testing.T) {
 	mustPanic(t, "short buffers", func() {
 		IMDCTPreRotate(fout, buf, trig, NewBitRev(make([]int, 8)), 8)
 	})
+	mustPanic(t, "short buffers", func() {
+		MDCTPreRotate(fout, buf, trig, 1, NewBitRev(make([]int, 8)), 8)
+	})
+	mustPanic(t, "short buffers", func() { MDCTPostRotate(buf, fout, trig, 8) })
 	mustPanic(t, "short TDAC buffer", func() { TDACWindow(buf[:7:7], make([]float32, 8)) })
 }
 
@@ -110,12 +114,13 @@ func TestNewBitRevCopiesPermutation(t *testing.T) {
 
 func TestCombRejectsOverflowingPeriod(t *testing.T) {
 	x := make([]float32, 4)
-	mustPanic(t, "const", func() { CombConst(x, 0, 4, math.MaxInt, 1, 1, 1) })
+	mustPanic(t, "const", func() { CombConst(x, x, 0, 4, math.MaxInt, 1, 1, 1) })
 	var g CombGains
 	w := make([]float32, 4)
-	mustPanic(t, "overlap p0", func() { CombOverlap(x, 0, 4, math.MaxInt, 15, &g, w) })
-	mustPanic(t, "overlap p1", func() { CombOverlap(x, 0, 4, 15, math.MaxInt, &g, w) })
+	mustPanic(t, "overlap p0", func() { CombOverlap(x, x, 0, 4, math.MaxInt, 15, &g, w) })
+	mustPanic(t, "overlap p1", func() { CombOverlap(x, x, 0, 4, 15, math.MaxInt, &g, w) })
 	long := make([]float32, 32)
-	mustPanic(t, "huge n", func() { CombConst(long, 20, math.MaxInt, 15, 1, 1, 1) })
-	CombConst(long, 20, 12, 15, 1, 1, 1)
+	mustPanic(t, "huge n", func() { CombConst(long[20:], long, 20, math.MaxInt, 15, 1, 1, 1) })
+	mustPanic(t, "short output", func() { CombConst(long[21:], long, 20, 12, 15, 1, 1, 1) })
+	CombConst(long[20:], long, 20, 12, 15, 1, 1, 1)
 }

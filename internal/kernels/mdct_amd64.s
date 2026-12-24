@@ -183,3 +183,128 @@ tdacloop:
 	DECQ   CX
 	JNZ    tdacloop
 	RET
+
+// func mdctPreSSE(fout, f, trig *float32, bitrev *int, n4, blocks int, scale float32)
+TEXT ·mdctPreSSE(SB), NOSPLIT, $0-52
+	MOVQ   fout+0(FP), DI
+	MOVQ   f+8(FP), SI
+	MOVQ   trig+16(FP), R8
+	MOVQ   bitrev+24(FP), R9
+	MOVQ   n4+32(FP), DX
+	MOVQ   blocks+40(FP), CX
+	MOVSS  scale+48(FP), X12
+	SHUFPS $0, X12, X12
+	LEAQ   (R8)(DX*4), R11 // trig[n4+i]
+
+fpreloop:
+	MOVUPS 0(SI), X0
+	MOVUPS 16(SI), X2
+	MOVAPS X0, X1
+	SHUFPS $0x88, X2, X0 // re
+	SHUFPS $0xDD, X2, X1 // im
+	MOVUPS (R8), X6      // t0
+	MOVUPS (R11), X7     // t1
+	MOVAPS X0, X8        // yr = re*t0 - im*t1
+	MULPS  X6, X8
+	MOVAPS X1, X9
+	MULPS  X7, X9
+	SUBPS  X9, X8
+	MULPS  X6, X1        // yi = im*t0 + re*t1
+	MULPS  X7, X0
+	ADDPS  X0, X1
+	MULPS  X12, X8
+	MULPS  X12, X1
+
+	MOVAPS   X8, X10 // (yr, yi) pairs
+	UNPCKLPS X1, X10
+	UNPCKHPS X1, X8
+	MOVQ     0(R9), AX
+	MOVLPS   X10, (DI)(AX*8)
+	MOVQ     8(R9), AX
+	MOVHPS   X10, (DI)(AX*8)
+	MOVQ     16(R9), AX
+	MOVLPS   X8, (DI)(AX*8)
+	MOVQ     24(R9), AX
+	MOVHPS   X8, (DI)(AX*8)
+
+	ADDQ $32, SI
+	ADDQ $16, R8
+	ADDQ $16, R11
+	ADDQ $32, R9
+	DECQ CX
+	JNZ  fpreloop
+	RET
+
+// func mdctPostSSE(out, fout, trig *float32, n4, blocks int)
+TEXT ·mdctPostSSE(SB), NOSPLIT, $0-40
+	MOVQ out+0(FP), DI
+	MOVQ fout+8(FP), SI
+	MOVQ trig+16(FP), R8
+	MOVQ n4+24(FP), DX
+	MOVQ blocks+32(FP), CX
+	LEAQ -32(SI)(DX*8), R9  // fout[n4-4-i]
+	LEAQ (R8)(DX*4), R10    // trig[n4+i]
+	LEAQ -16(R8)(DX*4), R11 // trig[n4-4-i]
+	LEAQ -16(R8)(DX*8), R12 // trig[2n4-4-i]
+	LEAQ -32(DI)(DX*8), R13 // out[2n4-8-2i]
+
+fpostloop:
+	// Low end: k = i..i+3
+	MOVUPS 0(SI), X0
+	MOVUPS 16(SI), X2
+	MOVAPS X0, X1
+	SHUFPS $0x88, X2, X0 // fr
+	SHUFPS $0xDD, X2, X1 // fi
+	MOVUPS (R8), X2      // t0
+	MOVUPS (R10), X3     // t1
+	MOVAPS X1, X4        // yr = fi*t1 - fr*t0
+	MULPS  X3, X4
+	MOVAPS X0, X5
+	MULPS  X2, X5
+	SUBPS  X5, X4
+	MULPS  X3, X0        // yi = fr*t1 + fi*t0
+	MULPS  X2, X1
+	ADDPS  X1, X0
+
+	// High end: k = n4-4-i..n4-1-i
+	MOVUPS 0(R9), X6
+	MOVUPS 16(R9), X2
+	MOVAPS X6, X7
+	SHUFPS $0x88, X2, X6 // fr
+	SHUFPS $0xDD, X2, X7 // fi
+	MOVUPS (R11), X2     // t0
+	MOVUPS (R12), X3     // t1
+	MOVAPS X7, X8        // yr
+	MULPS  X3, X8
+	MOVAPS X6, X5
+	MULPS  X2, X5
+	SUBPS  X5, X8
+	MULPS  X3, X6        // yi
+	MULPS  X2, X7
+	ADDPS  X7, X6
+
+	// yi of one end interleaves, reversed, with yr of the other.
+	SHUFPS   $0x1B, X6, X6
+	SHUFPS   $0x1B, X0, X0
+	MOVAPS   X4, X5
+	UNPCKLPS X6, X4
+	UNPCKHPS X6, X5
+	MOVUPS   X4, 0(DI)
+	MOVUPS   X5, 16(DI)
+	MOVAPS   X8, X5
+	UNPCKLPS X0, X8
+	UNPCKHPS X0, X5
+	MOVUPS   X8, 0(R13)
+	MOVUPS   X5, 16(R13)
+
+	ADDQ $32, SI
+	SUBQ $32, R9
+	ADDQ $16, R8
+	ADDQ $16, R10
+	SUBQ $16, R11
+	SUBQ $16, R12
+	ADDQ $32, DI
+	SUBQ $32, R13
+	DECQ CX
+	JNZ  fpostloop
+	RET

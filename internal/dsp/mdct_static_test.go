@@ -42,15 +42,15 @@ func TestMDCTForwardStaticMatchesGeneric(t *testing.T) {
 		fast := NewCELTMode(n, 120, window)
 		slow := NewCELTMode(n, 120, window)
 		for trial := 0; trial < 200; trial++ {
-			in := make([]float64, n+120)
+			in := make([]float32, n+120)
 			scale := math.Pow(10, float64(rng.Intn(9)-4))
 			for i := range in {
-				in[i] = float64(float32(rng.NormFloat64() * scale))
+				in[i] = float32(rng.NormFloat64() * scale)
 			}
-			got := fast.cltMDCTForward(in, make([]float64, n), true)
-			want := slow.cltMDCTForward(in, make([]float64, n), false)
+			got := fast.cltMDCTForward(in, make([]float32, n), true)
+			want := slow.cltMDCTForward(in, make([]float32, n), false)
 			for i := range want {
-				if math.Float64bits(got[i]) != math.Float64bits(want[i]) {
+				if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
 					t.Fatalf("n=%d trial %d: [%d] = %v, want %v", n, trial, i, got[i], want[i])
 				}
 			}

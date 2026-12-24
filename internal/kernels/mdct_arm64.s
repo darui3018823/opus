@@ -150,3 +150,100 @@ tdacloop:
 	SUBS   $1, R3
 	BNE    tdacloop
 	RET
+
+// func mdctPreNEON(fout, f, trig *float32, bitrev *int, n4, blocks int, scale float32)
+TEXT ·mdctPreNEON(SB), NOSPLIT, $0-52
+	MOVD  fout+0(FP), R0
+	MOVD  f+8(FP), R1
+	MOVD  trig+16(FP), R2
+	MOVD  bitrev+24(FP), R3
+	MOVD  n4+32(FP), R4
+	MOVD  blocks+40(FP), R5
+	FMOVS scale+48(FP), F16
+	VDUP  V16.S[0], V16.S4
+	ADD   R4<<2, R2, R7 // trig[n4+i]
+
+fpreloop:
+	VLD2.P 32(R1), [V4.S4, V5.S4] // re | im
+	VLD1.P 16(R2), [V6.S4]        // t0
+	VLD1.P 16(R7), [V7.S4]        // t1
+	VFMUL  V6.S4, V4.S4, V8.S4    // re*t0
+	VFMUL  V7.S4, V5.S4, V9.S4    // im*t1
+	VFSUB  V9.S4, V8.S4, V10.S4   // yr
+	VFMUL  V6.S4, V5.S4, V8.S4    // im*t0
+	VFMUL  V7.S4, V4.S4, V9.S4    // re*t1
+	VFADD  V9.S4, V8.S4, V11.S4   // yi
+	VFMUL  V16.S4, V10.S4, V10.S4
+	VFMUL  V16.S4, V11.S4, V11.S4
+
+	VZIP1 V11.S4, V10.S4, V12.S4 // (yr0, yi0, yr1, yi1)
+	VZIP2 V11.S4, V10.S4, V13.S4
+	MOVD.P 8(R3), R8
+	ADD    R8<<3, R0, R8
+	VST1   V12.D[0], (R8)
+	MOVD.P 8(R3), R8
+	ADD    R8<<3, R0, R8
+	VST1   V12.D[1], (R8)
+	MOVD.P 8(R3), R8
+	ADD    R8<<3, R0, R8
+	VST1   V13.D[0], (R8)
+	MOVD.P 8(R3), R8
+	ADD    R8<<3, R0, R8
+	VST1   V13.D[1], (R8)
+
+	SUBS $1, R5
+	BNE  fpreloop
+	RET
+
+// func mdctPostNEON(out, fout, trig *float32, n4, blocks int)
+TEXT ·mdctPostNEON(SB), NOSPLIT, $0-40
+	MOVD out+0(FP), R0
+	MOVD fout+8(FP), R1
+	MOVD trig+16(FP), R2
+	MOVD n4+24(FP), R4
+	MOVD blocks+32(FP), R5
+	ADD  R4<<3, R1, R6
+	SUB  $32, R6       // fout[n4-4-i]
+	ADD  R4<<2, R2, R7 // trig[n4+i]
+	SUB  $16, R7, R9   // trig[n4-4-i]
+	ADD  R4<<3, R2, R10
+	SUB  $16, R10      // trig[2n4-4-i]
+	ADD  R4<<3, R0, R11
+	SUB  $32, R11      // out[2n4-8-2i]
+
+fpostloop:
+	// Low end: k = i..i+3
+	VLD2.P 32(R1), [V0.S4, V1.S4] // fr | fi
+	VLD1.P 16(R2), [V2.S4]        // t0
+	VLD1.P 16(R7), [V3.S4]        // t1
+	VFMUL  V3.S4, V1.S4, V4.S4
+	VFMUL  V2.S4, V0.S4, V5.S4
+	VFSUB  V5.S4, V4.S4, V19.S4   // yr = fi*t1 - fr*t0
+	VFMUL  V3.S4, V0.S4, V4.S4
+	VFMUL  V2.S4, V1.S4, V5.S4
+	VFADD  V5.S4, V4.S4, V22.S4   // yi = fr*t1 + fi*t0
+
+	// High end: k = n4-4-i..n4-1-i
+	VLD2  (R6), [V0.S4, V1.S4]
+	VLD1  (R9), [V2.S4]
+	VLD1  (R10), [V3.S4]
+	VFMUL V3.S4, V1.S4, V4.S4
+	VFMUL V2.S4, V0.S4, V5.S4
+	VFSUB V5.S4, V4.S4, V21.S4
+	VFMUL V3.S4, V0.S4, V4.S4
+	VFMUL V2.S4, V1.S4, V5.S4
+	VFADD V5.S4, V4.S4, V20.S4
+
+	// yi of one end interleaves, reversed, with yr of the other.
+	REV4(V20)
+	REV4(V22)
+	VST2.P [V19.S4, V20.S4], 32(R0)
+	VST2   [V21.S4, V22.S4], (R11)
+
+	SUB  $32, R6
+	SUB  $16, R9
+	SUB  $16, R10
+	SUB  $32, R11
+	SUBS $1, R5
+	BNE  fpostloop
+	RET

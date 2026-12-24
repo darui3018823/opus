@@ -168,11 +168,11 @@ func fuzzComb(t *testing.T, s *fuzzSource) {
 	a := append([]float32(nil), x...)
 	b := append([]float32(nil), x...)
 	if s.intn(2) == 0 {
-		CombConst(a, start, n, p1, g[3], g[4], g[5])
-		CombConstGeneric(b, start, n, p1, g[3], g[4], g[5])
+		CombConst(a[start:], a, start, n, p1, g[3], g[4], g[5])
+		CombConstGeneric(b[start:], b, start, n, p1, g[3], g[4], g[5])
 	} else {
-		CombOverlap(a, start, n, p0, p1, &g, w)
-		CombOverlapGeneric(b, start, n, p0, p1, &g, w)
+		CombOverlap(a[start:], a, start, n, p0, p1, &g, w)
+		CombOverlapGeneric(b[start:], b, start, n, p0, p1, &g, w)
 	}
 	if i := sameSlices(a, b); i >= 0 {
 		t.Fatalf("comb p0 %d p1 %d n %d: x[%d] got %v want %v", p0, p1, n, i, a[i], b[i])
@@ -229,6 +229,17 @@ func fuzzIMDCT(t *testing.T, s *fuzzSource) {
 	IMDCTPostRotateGeneric(bb, fout, trig, n4)
 	if i := sameSlices(ba, bb); i >= 0 {
 		t.Fatalf("imdct post n4 %d: buf %d got %v want %v", n4, i, ba[i], bb[i])
+	}
+	scale := s.f32()
+	MDCTPreRotate(a, x, trig, scale, NewBitRev(perm), n4)
+	mdctPreGeneric(b, x, trig, scale, perm, n4, 0)
+	if i := sameSlices(a, b); i >= 0 {
+		t.Fatalf("mdct pre n4 %d: float %d got %v want %v", n4, i, a[i], b[i])
+	}
+	MDCTPostRotate(ba, fout, trig, n4)
+	mdctPostGeneric(bb, fout, trig, n4, 0)
+	if i := sameSlices(ba, bb); i >= 0 {
+		t.Fatalf("mdct post n4 %d: %d got %v want %v", n4, i, ba[i], bb[i])
 	}
 	w := s.f32s(2 * s.intn(70))
 	wa := s.f32s(len(w))

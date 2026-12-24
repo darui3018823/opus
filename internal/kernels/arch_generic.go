@@ -41,11 +41,15 @@ func imdctPreArch(fout []float32, x []float32, trig []float32, bitrev []int, n4 
 
 func imdctPostArch(buf []float32, fout, trig []float32, n4 int) int { return 0 }
 
+func mdctPreArch(fout, f, trig []float32, scale float32, bitrev []int, n4 int) int { return 0 }
+
+func mdctPostArch(out, fout, trig []float32, n4 int) int { return 0 }
+
 func tdacWindowArch(buf, w []float32) int { return 0 }
 
-func combConstArch(x []float32, start, n, period int, g0, g1, g2 float32) int { return 0 }
+func combConstArch(y, x []float32, start, n, period int, g0, g1, g2 float32) int { return 0 }
 
-func combOverlapArch(x []float32, start, n, p0, p1 int, g *CombGains, w []float32) int {
+func combOverlapArch(y, x []float32, start, n, p0, p1 int, g *CombGains, w []float32) int {
 	return 0
 }
 

@@ -3,11 +3,9 @@
 #include "textflag.h"
 
 // Four rotations per pass. Products are rounded before they are added
-// (MULPS then ADDPS/SUBPS, no FMA), float64 inputs are rounded to float32
-// with CVTPD2PS like float32(x), and outputs are widened with CVTPS2PD,
-// which is exact.
+// (MULPS then ADDPS/SUBPS).
 
-// func imdctPreSSE(fout *float32, x *float64, trig *float32, bitrev *int, n4, blocks int)
+// func imdctPreSSE(fout *float32, x *float32, trig *float32, bitrev *int, n4, blocks int)
 TEXT ·imdctPreSSE(SB), NOSPLIT, $0-48
 	MOVQ fout+0(FP), DI
 	MOVQ x+8(FP), SI
@@ -16,37 +14,19 @@ TEXT ·imdctPreSSE(SB), NOSPLIT, $0-48
 	MOVQ n4+32(FP), DX
 	MOVQ blocks+40(FP), CX
 	// R10: x[2n4-8-2i] (backward window), R11: trig[n4+i]
-	MOVQ DX, AX
-	SHLQ $4, AX
-	LEAQ -64(SI)(AX*1), R10
+	LEAQ -32(SI)(DX*8), R10
 	LEAQ (R8)(DX*4), R11
 
 preloop:
 	// xp1 = x[2i], x[2i+2], x[2i+4], x[2i+6]
-	MOVUPD   0(SI), X0
-	CVTPD2PS X0, X0
-	MOVUPD   16(SI), X1
-	CVTPD2PS X1, X1
-	MOVLHPS  X1, X0
-	MOVUPD   32(SI), X2
-	CVTPD2PS X2, X2
-	MOVUPD   48(SI), X3
-	CVTPD2PS X3, X3
-	MOVLHPS  X3, X2
-	SHUFPS   $0x88, X2, X0
+	MOVUPS 0(SI), X0
+	MOVUPS 16(SI), X2
+	SHUFPS $0x88, X2, X0
 	// xp2 = x[2n4-1-2i], x[2n4-3-2i], ... (odd slots of the window, reversed)
-	MOVUPD   0(R10), X4
-	CVTPD2PS X4, X4
-	MOVUPD   16(R10), X1
-	CVTPD2PS X1, X1
-	MOVLHPS  X1, X4
-	MOVUPD   32(R10), X5
-	CVTPD2PS X5, X5
-	MOVUPD   48(R10), X3
-	CVTPD2PS X3, X3
-	MOVLHPS  X3, X5
-	SHUFPS   $0xDD, X5, X4
-	SHUFPS   $0x1B, X4, X4
+	MOVUPS 0(R10), X4
+	MOVUPS 16(R10), X5
+	SHUFPS $0xDD, X5, X4
+	SHUFPS $0x1B, X4, X4
 
 	MOVUPS (R8), X6  // t0
 	MOVUPS (R11), X7 // t1
@@ -74,8 +54,8 @@ preloop:
 	MOVQ     24(R9), AX
 	MOVHPS   X11, (DI)(AX*8)
 
-	ADDQ $64, SI
-	SUBQ $64, R10
+	ADDQ $32, SI
+	SUBQ $32, R10
 	ADDQ $16, R8
 	ADDQ $16, R11
 	ADDQ $32, R9
@@ -83,15 +63,7 @@ preloop:
 	JNZ  preloop
 	RET
 
-// STORE4D widens four float32 (lo pair, hi pair of x) to float64 at m.
-#define STORE4D(x, m0, m16) \
-	CVTPS2PD x, X14 \
-	MOVUPD   X14, m0 \
-	MOVHLPS  x, x \
-	CVTPS2PD x, X14 \
-	MOVUPD   X14, m16
-
-// func imdctPostSSE(buf *float64, fout, trig *float32, n4, blocks int)
+// func imdctPostSSE(buf *float32, fout, trig *float32, n4, blocks int)
 TEXT ·imdctPostSSE(SB), NOSPLIT, $0-40
 	MOVQ buf+0(FP), DI
 	MOVQ fout+8(FP), SI
@@ -102,9 +74,7 @@ TEXT ·imdctPostSSE(SB), NOSPLIT, $0-40
 	LEAQ (R8)(DX*4), R10     // trig[n4+i]
 	LEAQ -16(R8)(DX*4), R11  // trig[n4-4-i]
 	LEAQ -16(R8)(DX*8), R12  // trig[2n4-4-i]
-	MOVQ DX, AX
-	SHLQ $4, AX
-	LEAQ -64(DI)(AX*1), R13 // buf[2n4-8-2i]
+	LEAQ -32(DI)(DX*8), R13 // buf[2n4-8-2i]
 
 postloop:
 	// Forward: fout[i..i+3], re = .i, im = .r
@@ -154,8 +124,8 @@ postloop:
 	UNPCKLPS X11, X12
 	MOVAPS   X4, X13
 	UNPCKHPS X11, X13
-	STORE4D(X12, 0(DI), 16(DI))
-	STORE4D(X13, 32(DI), 48(DI))
+	MOVUPS   X12, 0(DI)
+	MOVUPS   X13, 16(DI)
 
 	// buf[2n4-8-2i..] = yr2_3, yi_3, yr2_2, yi_2, ..., yr2_0, yi_0
 	SHUFPS   $0x1B, X10, X10
@@ -164,8 +134,8 @@ postloop:
 	UNPCKLPS X5, X12
 	MOVAPS   X10, X13
 	UNPCKHPS X5, X13
-	STORE4D(X12, 0(R13), 16(R13))
-	STORE4D(X13, 32(R13), 48(R13))
+	MOVUPS   X12, 0(R13)
+	MOVUPS   X13, 16(R13)
 
 	ADDQ $32, SI
 	SUBQ $32, R9
@@ -173,8 +143,43 @@ postloop:
 	ADDQ $16, R10
 	SUBQ $16, R11
 	SUBQ $16, R12
-	ADDQ $64, DI
-	SUBQ $64, R13
+	ADDQ $32, DI
+	SUBQ $32, R13
 	DECQ CX
 	JNZ  postloop
+	RET
+
+// func tdacWindowSSE(buf, w *float32, n, blocks int)
+TEXT ·tdacWindowSSE(SB), NOSPLIT, $0-32
+	MOVQ buf+0(FP), DI
+	MOVQ w+8(FP), SI
+	MOVQ n+16(FP), DX
+	MOVQ blocks+24(FP), CX
+	LEAQ -16(DI)(DX*4), R8
+	LEAQ -16(SI)(DX*4), R9
+
+tdacloop:
+	MOVUPS (DI), X0      // x2
+	MOVUPS (R8), X1
+	SHUFPS $0x1B, X1, X1 // x1
+	MOVUPS (SI), X2      // wi
+	MOVUPS (R9), X3
+	SHUFPS $0x1B, X3, X3 // wj
+	MOVAPS X0, X4
+	MULPS  X3, X4
+	MOVAPS X1, X5
+	MULPS  X2, X5
+	SUBPS  X5, X4
+	MULPS  X2, X0
+	MULPS  X3, X1
+	ADDPS  X1, X0
+	SHUFPS $0x1B, X0, X0
+	MOVUPS X4, (DI)
+	MOVUPS X0, (R8)
+	ADDQ   $16, DI
+	ADDQ   $16, SI
+	SUBQ   $16, R8
+	SUBQ   $16, R9
+	DECQ   CX
+	JNZ    tdacloop
 	RET

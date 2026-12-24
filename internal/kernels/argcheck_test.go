@@ -88,7 +88,7 @@ func TestIMDCTRotationsCheckN4(t *testing.T) {
 
 	// 2*big wraps around to 8; the check must still reject it.
 	big := math.MaxInt/2 + 5
-	buf := make([]float64, 8)
+	buf := make([]float32, 8)
 	fout := make([]float32, 8)
 	trig := make([]float32, 8)
 	mustPanic(t, "overflowing n4", func() { IMDCTPostRotate(buf, fout, trig, big) })
@@ -96,6 +96,7 @@ func TestIMDCTRotationsCheckN4(t *testing.T) {
 	mustPanic(t, "short buffers", func() {
 		IMDCTPreRotate(fout, buf, trig, NewBitRev(make([]int, 8)), 8)
 	})
+	mustPanic(t, "short TDAC buffer", func() { TDACWindow(buf[:7:7], make([]float32, 8)) })
 }
 
 func TestNewBitRevCopiesPermutation(t *testing.T) {

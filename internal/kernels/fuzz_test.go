@@ -205,14 +205,7 @@ func fuzzFFT(t *testing.T, s *fuzzSource) {
 
 func fuzzIMDCT(t *testing.T, s *fuzzSource) {
 	n4 := []int{60, 120, 240, 480, 4, 8, 12, 1 + s.intn(64)}[s.intn(8)]
-	x := make([]float64, 2*n4)
-	for i := range x {
-		if s.intn(4) == 0 {
-			x[i] = math.Float64frombits(uint64(s.u32())<<32 | uint64(s.u32()))
-		} else {
-			x[i] = float64(s.f32())
-		}
-	}
+	x := s.f32s(2 * n4)
 	trig := s.f32s(2 * n4)
 	perm := make([]int, n4)
 	for i := range perm {
@@ -230,14 +223,20 @@ func fuzzIMDCT(t *testing.T, s *fuzzSource) {
 		t.Fatalf("imdct pre n4 %d: float %d got %v want %v", n4, i, a[i], b[i])
 	}
 	fout := s.f32s(2 * n4)
-	ba := make([]float64, 2*n4)
-	bb := make([]float64, 2*n4)
+	ba := make([]float32, 2*n4)
+	bb := make([]float32, 2*n4)
 	IMDCTPostRotate(ba, fout, trig, n4)
 	IMDCTPostRotateGeneric(bb, fout, trig, n4)
-	for i := range ba {
-		if math.Float64bits(ba[i]) != math.Float64bits(bb[i]) && !(ba[i] != ba[i] && bb[i] != bb[i]) {
-			t.Fatalf("imdct post n4 %d: buf %d got %v want %v", n4, i, ba[i], bb[i])
-		}
+	if i := sameSlices(ba, bb); i >= 0 {
+		t.Fatalf("imdct post n4 %d: buf %d got %v want %v", n4, i, ba[i], bb[i])
+	}
+	w := s.f32s(2 * s.intn(70))
+	wa := s.f32s(len(w))
+	wb := append([]float32(nil), wa...)
+	TDACWindow(wa, w)
+	tdacWindowGeneric(wb, w, 0)
+	if i := sameSlices(wa, wb); i >= 0 {
+		t.Fatalf("tdac n %d: %d got %v want %v", len(w), i, wa[i], wb[i])
 	}
 }
 

@@ -37,33 +37,19 @@ func applyFinalFineEnergyLogE(dec *entcode.Decoder, logE []float64, numBands, ch
 	}
 }
 
-func denormalizedMDCTViaBandProcessor(frameLen, numBands, channels, lm int, X []float64, logE []float64) [][]float64 {
+// denormalizedMDCT scales each band of the channels in X, frameLen
+// coefficients apart, by its decoded amplitude.
+func denormalizedMDCT(frameLen, numBands, channels, lm int, X []float32, logE []float64) [][]float64 {
 	M := 1 << uint(lm)
-	mode := NewModeEx(M*FrameSize2_5ms, 48000, numBands, channels)
-
 	out := make([][]float64, channels)
-	for c := 0; c < channels; c++ {
-		bp := NewBandProcessor(mode)
-		base := c * frameLen
+	for c := range out {
+		out[c] = make([]float64, frameLen)
 		for i := 0; i < numBands; i++ {
-			b := bp.bands[i]
-			start := M * int(EBands48000[i])
-			if base+start+b.Size <= len(X) {
-				copy(b.Coeffs, X[base+start:base+start+b.Size])
+			g := float32(logEAmplitude(logE[c*numBands+i], i))
+			for j := M * int(EBands48000[i]); j < M*int(EBands48000[i+1]); j++ {
+				out[c][j] = float64(X[c*frameLen+j] * g)
 			}
-			amp := logEAmplitude(logE[c*numBands+i], i)
-			b.Energy = amp * amp
 		}
-		bp.DenormalizeBands()
-		coeffs := bp.AssembleMDCT()
-		if len(coeffs) < frameLen {
-			padded := make([]float64, frameLen)
-			copy(padded, coeffs)
-			coeffs = padded
-		} else if len(coeffs) > frameLen {
-			coeffs = coeffs[:frameLen]
-		}
-		out[c] = coeffs
 	}
 	return out
 }

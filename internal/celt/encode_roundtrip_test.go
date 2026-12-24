@@ -39,7 +39,7 @@ func TestCeltSilenceRoundTrip(t *testing.T) {
 				t.Errorf("ch=%d frame=%d silence range mismatch: enc=%08x dec=%08x", ch, f, er, dr)
 			}
 			var peak float64
-			for _, v := range out {
+			for _, v := range widen(out) {
 				if a := math.Abs(v); a > peak {
 					peak = a
 				}
@@ -306,7 +306,7 @@ func TestCeltTransientRoundTrip(t *testing.T) {
 			if er, dr := enc.FinalRange(), dec.LastFinalRange(); er != dr {
 				t.Fatalf("complexity=%d frame=%d range mismatch: enc=%08x dec=%08x", complexity, f, er, dr)
 			}
-			out = append(out, dout...)
+			out = append(out, widen(dout)...)
 		}
 		return out
 	}
@@ -445,7 +445,7 @@ func TestCeltStereoDecisionRoundTrip(t *testing.T) {
 				if er, dr := enc.FinalRange(), dec.LastFinalRange(); er != dr {
 					t.Fatalf("frame=%d range mismatch: enc=%08x dec=%08x", f, er, dr)
 				}
-				for _, v := range out {
+				for _, v := range widen(out) {
 					if a := math.Abs(v); a > peak {
 						peak = a
 					}

@@ -2,15 +2,14 @@
 
 #include "textflag.h"
 
-// Four rotations per pass, as in mdct_amd64.s. VLD2 splits float64 pairs
-// into even and odd vectors; FCVTN rounds like float32(x), FCVTL widens
-// exactly; REV64 followed by EXT #8 reverses four lanes.
+// Four rotations per pass, as in mdct_amd64.s. VLD2 splits pairs into even
+// and odd vectors; REV64 followed by EXT #8 reverses four lanes.
 
 #define REV4(v) \
 	VREV64 v.S4, v.S4 \
 	VEXT   $8, v.B16, v.B16, v.B16
 
-// func imdctPreNEON(fout *float32, x *float64, trig *float32, bitrev *int, n4, blocks int)
+// func imdctPreNEON(fout *float32, x *float32, trig *float32, bitrev *int, n4, blocks int)
 TEXT ·imdctPreNEON(SB), NOSPLIT, $0-48
 	MOVD fout+0(FP), R0
 	MOVD x+8(FP), R1
@@ -18,22 +17,16 @@ TEXT ·imdctPreNEON(SB), NOSPLIT, $0-48
 	MOVD bitrev+24(FP), R3
 	MOVD n4+32(FP), R4
 	MOVD blocks+40(FP), R5
-	ADD  R4<<4, R1, R6 // x[2n4]
-	SUB  $64, R6       // backward window x[2n4-8-2i]
+	ADD  R4<<3, R1, R6 // x[2n4]
+	SUB  $32, R6       // backward window x[2n4-8-2i]
 	ADD  R4<<2, R2, R7 // trig[n4+i]
 
 preloop:
-	VLD2.P  32(R1), [V0.D2, V1.D2] // x[2i], x[2i+2] | odd
-	VLD2.P  32(R1), [V2.D2, V3.D2] // x[2i+4], x[2i+6] | odd
-	VFCVTN  V0.D2, V4.S2
-	VFCVTN2 V2.D2, V4.S4           // xp1
-	VLD2    (R6), [V0.D2, V1.D2]   // odd slots y1, y3
-	ADD     $32, R6, R8
-	VLD2    (R8), [V2.D2, V3.D2]   // odd slots y5, y7
-	VFCVTN  V1.D2, V5.S2
-	VFCVTN2 V3.D2, V5.S4           // y1, y3, y5, y7
-	REV4(V5)                       // xp2
-	SUB     $64, R6
+	VLD2.P 32(R1), [V4.S4, V5.S4] // xp1 | odd
+	VLD2   (R6), [V0.S4, V1.S4]   // even | xp2 reversed
+	VORR   V1.B16, V1.B16, V5.B16
+	REV4(V5)                      // xp2
+	SUB    $32, R6
 
 	VLD1.P 16(R2), [V6.S4] // t0
 	VLD1.P 16(R7), [V7.S4] // t1
@@ -63,17 +56,7 @@ preloop:
 	BNE  preloop
 	RET
 
-// STORE2D writes the four lanes of a and b interleaved as float64:
-// a0, b0, a1, b1, a2, b2, a3, b3.
-#define STORE2D(a, b, ptr) \
-	VFCVTL  a.S2, V20.D2 \
-	VFCVTL  b.S2, V21.D2 \
-	VST2.P  [V20.D2, V21.D2], 32(ptr) \
-	VFCVTL2 a.S4, V20.D2 \
-	VFCVTL2 b.S4, V21.D2 \
-	VST2.P  [V20.D2, V21.D2], 32(ptr)
-
-// func imdctPostNEON(buf *float64, fout, trig *float32, n4, blocks int)
+// func imdctPostNEON(buf *float32, fout, trig *float32, n4, blocks int)
 TEXT ·imdctPostNEON(SB), NOSPLIT, $0-40
 	MOVD buf+0(FP), R0
 	MOVD fout+8(FP), R1
@@ -86,8 +69,8 @@ TEXT ·imdctPostNEON(SB), NOSPLIT, $0-40
 	SUB  $16, R7, R9   // trig[n4-4-i]
 	ADD  R4<<3, R2, R10
 	SUB  $16, R10      // trig[2n4-4-i]
-	ADD  R4<<4, R0, R11
-	SUB  $64, R11      // buf[2n4-8-2i]
+	ADD  R4<<3, R0, R11
+	SUB  $32, R11      // buf[2n4-8-2i]
 
 postloop:
 	// Forward: re = .i, im = .r
@@ -117,17 +100,53 @@ postloop:
 	VFSUB  V13.S4, V12.S4, V15.S4 // yi2 = re*t1' - im*t0'
 
 	// buf[2i..] = yr0, yi2_0, yr1, yi2_1, ...
-	STORE2D(V6, V15, R0)
+	VORR   V15.B16, V15.B16, V20.B16
+	VORR   V6.B16, V6.B16, V19.B16
+	VST2.P [V19.S4, V20.S4], 32(R0)
 	// buf[2n4-8-2i..] = yr2_3, yi_3, ..., yr2_0, yi_0
 	REV4(V14)
 	REV4(V7)
-	MOVD R11, R12
-	STORE2D(V14, V7, R12)
+	VORR V14.B16, V14.B16, V19.B16
+	VORR V7.B16, V7.B16, V20.B16
+	VST2 [V19.S4, V20.S4], (R11)
 
 	SUB  $32, R6
 	SUB  $16, R9
 	SUB  $16, R10
-	SUB  $64, R11
+	SUB  $32, R11
 	SUBS $1, R5
 	BNE  postloop
+	RET
+
+// func tdacWindowNEON(buf, w *float32, n, blocks int)
+TEXT ·tdacWindowNEON(SB), NOSPLIT, $0-32
+	MOVD buf+0(FP), R0
+	MOVD w+8(FP), R1
+	MOVD n+16(FP), R2
+	MOVD blocks+24(FP), R3
+	ADD  R2<<2, R0, R4
+	SUB  $16, R4
+	ADD  R2<<2, R1, R5
+	SUB  $16, R5
+
+tdacloop:
+	VLD1   (R0), [V0.S4] // x2
+	VLD1   (R4), [V1.S4]
+	REV4(V1)             // x1
+	VLD1.P 16(R1), [V2.S4] // wi
+	VLD1   (R5), [V3.S4]
+	REV4(V3)             // wj
+	VFMUL  V3.S4, V0.S4, V4.S4
+	VFMUL  V2.S4, V1.S4, V5.S4
+	VFSUB  V5.S4, V4.S4, V4.S4
+	VFMUL  V2.S4, V0.S4, V6.S4
+	VFMUL  V3.S4, V1.S4, V7.S4
+	VFADD  V7.S4, V6.S4, V6.S4
+	REV4(V6)
+	VST1.P [V4.S4], 16(R0)
+	VST1   [V6.S4], (R4)
+	SUB    $16, R4
+	SUB    $16, R5
+	SUBS   $1, R3
+	BNE    tdacloop
 	RET

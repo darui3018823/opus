@@ -1,21 +1,9 @@
 package kernels
 
 import (
-	"math"
 	"math/rand"
 	"testing"
 )
-
-func fillFloat64(r *rand.Rand, s []float64, special bool) {
-	for i := range s {
-		if special && r.Intn(4) == 0 {
-			// values that round differently to float32, and overflow
-			s[i] = [...]float64{1e39, -1e39, 1 + 1.0/(1<<24), 3.4028235677973366e38, 1e-46, -0.0}[r.Intn(6)]
-			continue
-		}
-		s[i] = r.NormFloat64() * 1000
-	}
-}
 
 func bitrevPerm(r *rand.Rand, n int) []int {
 	return r.Perm(n)
@@ -27,8 +15,8 @@ func TestIMDCTRotationsMatchGeneric(t *testing.T) {
 		for trial := 0; trial < 400; trial++ {
 			n4 := []int{60, 120, 240, 480, 4, 8, 12}[trial%7]
 			special := trial%3 == 0
-			x := make([]float64, 2*n4)
-			fillFloat64(r, x, special)
+			x := make([]float32, 2*n4)
+			fillFloat32(r, x, special)
 			trig := make([]float32, 2*n4)
 			fillFloat32(r, trig, special)
 			br := bitrevPerm(r, n4)
@@ -40,17 +28,34 @@ func TestIMDCTRotationsMatchGeneric(t *testing.T) {
 				t.Fatalf("pre n4 %d trial %d: float %d got %v want %v", n4, trial, i, a[i], b[i])
 			}
 			fillFloat32(r, a, special)
-			ba := make([]float64, 2*n4)
-			bb := make([]float64, 2*n4)
+			ba := make([]float32, 2*n4)
+			bb := make([]float32, 2*n4)
 			for i := range ba {
 				ba[i], bb[i] = 7, 7
 			}
 			IMDCTPostRotate(ba, a, trig, n4)
 			IMDCTPostRotateGeneric(bb, a, trig, n4)
-			for i := range ba {
-				if math.Float64bits(ba[i]) != math.Float64bits(bb[i]) && !(ba[i] != ba[i] && bb[i] != bb[i]) {
-					t.Fatalf("post n4 %d trial %d: buf %d got %v want %v", n4, trial, i, ba[i], bb[i])
-				}
+			if i := sameSlices(ba, bb); i >= 0 {
+				t.Fatalf("post n4 %d trial %d: buf %d got %v want %v", n4, trial, i, ba[i], bb[i])
+			}
+		}
+	})
+}
+
+func TestTDACWindowMatchesGeneric(t *testing.T) {
+	withPaths(t, func(t *testing.T) {
+		r := rand.New(rand.NewSource(72))
+		for trial := 0; trial < 300; trial++ {
+			n := 2 * r.Intn(70)
+			w := make([]float32, n)
+			a := make([]float32, n+1)
+			fillFloat32(r, w, trial%3 == 0)
+			fillFloat32(r, a, trial%3 == 0)
+			b := append([]float32(nil), a...)
+			TDACWindow(a, w)
+			tdacWindowGeneric(b, w, 0)
+			if i := sameSlices(a, b); i >= 0 {
+				t.Fatalf("n %d trial %d: %d got %v want %v", n, trial, i, a[i], b[i])
 			}
 		}
 	})
@@ -59,13 +64,13 @@ func TestIMDCTRotationsMatchGeneric(t *testing.T) {
 func BenchmarkIMDCTRotations(b *testing.B) {
 	r := rand.New(rand.NewSource(71))
 	const n4 = 480
-	x := make([]float64, 2*n4)
-	fillFloat64(r, x, false)
+	x := make([]float32, 2*n4)
+	fillFloat32(r, x, false)
 	trig := make([]float32, 2*n4)
 	fillFloat32(r, trig, false)
 	br := bitrevPerm(r, n4)
 	f := make([]float32, 2*n4)
-	buf := make([]float64, 2*n4)
+	buf := make([]float32, 2*n4)
 	b.Run("generic", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			IMDCTPreRotateGeneric(f, x, trig, br, n4)

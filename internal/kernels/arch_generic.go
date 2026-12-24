@@ -35,11 +35,13 @@ func fftRadix3Arch(f, t []float32, epi float32, m, groups, mm int) bool { return
 
 func fftRadix5Arch(f, t []float32, ya, yb [2]float32, m, groups, mm int) bool { return false }
 
-func imdctPreArch(fout []float32, x []float64, trig []float32, bitrev []int, n4 int) int {
+func imdctPreArch(fout []float32, x []float32, trig []float32, bitrev []int, n4 int) int {
 	return 0
 }
 
-func imdctPostArch(buf []float64, fout, trig []float32, n4 int) int { return 0 }
+func imdctPostArch(buf []float32, fout, trig []float32, n4 int) int { return 0 }
+
+func tdacWindowArch(buf, w []float32) int { return 0 }
 
 func combConstArch(x []float32, start, n, period int, g0, g1, g2 float32) int { return 0 }
 
@@ -56,6 +58,16 @@ func lpcAnalysisArch(out []int16, in []int32, b []int16, length, order int) int 
 func warpedAutocorr4Arch(c, s *[MaxShapeOrder + 1][4]float64, x [][4]float64, order int, warping float64) bool {
 	return false
 }
+
+func scaleArch(dst, src []float32, g float32) int { return 0 }
+
+func scaleInt32Arch(dst []float32, src []int32, g float32) int { return 0 }
+
+func i16ToF32Arch(dst []float32, src []int16) int { return 0 }
+
+func interleaveI16Arch(dst []float32, l, r []int16) int { return 0 }
+
+func withinUnitArch(x []float32) (int, bool) { return 0, true }
 
 func hasPVQ() bool { return false }
 

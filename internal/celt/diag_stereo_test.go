@@ -182,16 +182,10 @@ func TestOracleTraceStereo(t *testing.T) {
 		diagDec, _ := NewDecoderEx(M*FrameSize2_5ms, 48000, numBands, ch)
 		copy(diagDec.prevLogE, oldLogE)
 		copy(diagDec.prevLogE2, oldLogE2)
-		for c := 0; c < ch; c++ {
-			for i := 0; i < numBands; i++ {
-				amp := logEAmplitude(quantLogE[c*numBands+i], i)
-				diagDec.bandProcs[c].bands[i].Energy = amp * amp
-			}
-		}
 		diagDec.antiCollapse(X, collapse, pulses, quantLogE, lm, frameLen, seed, 0, numBands)
 	}
 
-	dumpDenormalizedMDCT(denormalizedMDCTViaBandProcessor(frameLen, numBands, ch, lm, float32sToFloat64(X), quantLogE), numBands, lm)
+	dumpDenormalizedMDCT(denormalizedMDCT(frameLen, numBands, ch, lm, X, quantLogE), numBands, lm)
 
 	got := dec.GetRng()
 	fmt.Printf("\nFinal rng: got=%08x expected=%08x match=%v\n", got, expectedFinal, got == expectedFinal)

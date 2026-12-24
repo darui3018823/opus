@@ -619,7 +619,7 @@ type MultistreamDecoder struct {
 	decoders       []*Decoder
 	// outBuf holds the mapped PCM of the int16 and projection paths, which
 	// convert it before returning.
-	outBuf []float64
+	outBuf []float32
 }
 
 // NewMultistreamDecoder creates a multistream decoder. channels and streams
@@ -720,7 +720,8 @@ func (d *MultistreamDecoder) GetLastPacketDuration() int {
 
 // DecodeFloat decodes a multistream packet to interleaved float64 PCM.
 func (d *MultistreamDecoder) DecodeFloat(data []byte) ([]float64, error) {
-	return d.decodeMapped(data, false, false)
+	pcm, err := d.decodeMapped(data, false, true)
+	return widenPCM(pcm), err
 }
 
 // decodeMapped decodes every elementary stream and maps it to the output
@@ -728,20 +729,18 @@ func (d *MultistreamDecoder) DecodeFloat(data []byte) ([]float64, error) {
 // API soft-clips each stream with its own memory before the mapping.
 // With reuse the result is d.outBuf, valid until the next decode; otherwise
 // it is caller-owned.
-func (d *MultistreamDecoder) decodeMapped(data []byte, softClip, reuse bool) ([]float64, error) {
+func (d *MultistreamDecoder) decodeMapped(data []byte, softClip, reuse bool) ([]float32, error) {
 	packets, duration, err := splitMultistreamPackets(data, d.streams, d.sampleRate)
 	if err != nil {
 		return nil, err
 	}
-	var out []float64
+	var out []float32
 	if reuse {
-		if cap(d.outBuf) < duration*d.channels {
-			d.outBuf = make([]float64, duration*d.channels)
-		}
-		out = d.outBuf[:duration*d.channels]
+		d.outBuf = growFloat32s(d.outBuf, duration*d.channels)
+		out = d.outBuf
 		clear(out)
 	} else {
-		out = make([]float64, duration*d.channels)
+		out = make([]float32, duration*d.channels)
 	}
 	for stream, packet := range packets {
 		decode := d.decoders[stream].decodeFloatShared
@@ -752,34 +751,14 @@ func (d *MultistreamDecoder) decodeMapped(data []byte, softClip, reuse bool) ([]
 		if err != nil {
 			return nil, fmt.Errorf("stream %d: %w", stream, err)
 		}
-		streamChannels := d.decoders[stream].Channels()
-		for outputChannel, mapped := range d.mapping {
-			if mapped == 255 {
-				continue
-			}
-			sourceStream, sourceChannel := codedChannelLocation(int(mapped), d.coupledStreams)
-			if sourceStream != stream || sourceChannel >= streamChannels {
-				continue
-			}
-			for i := 0; i < duration; i++ {
-				out[i*d.channels+outputChannel] = streamPCM[i*streamChannels+sourceChannel]
-			}
-		}
+		d.mapStreamFloat(out, streamPCM, stream, duration)
 	}
 	return out, nil
 }
 
 // DecodeFloat32 decodes a multistream packet to interleaved float32 PCM.
 func (d *MultistreamDecoder) DecodeFloat32(data []byte) ([]float32, error) {
-	pcm, err := d.DecodeFloat(data)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]float32, len(pcm))
-	for i := range out {
-		out[i] = float32(pcm[i])
-	}
-	return out, nil
+	return d.decodeMapped(data, false, false)
 }
 
 // Decode decodes a multistream packet to interleaved int16 PCM.
@@ -801,7 +780,7 @@ func (d *MultistreamDecoder) Decode(data []byte, pcm []int16) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	floatToInt16(pcm[:required], floatPCM)
+	float32ToInt16(pcm[:required], floatPCM)
 	return duration, nil
 }
 
@@ -817,17 +796,23 @@ func (d *MultistreamDecoder) DecodePLC(pcm []int16, frameSize int) (int, error) 
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
 
-	floatPCM, err := d.DecodePLCFloat(frameSize)
+	floatPCM, err := d.DecodePLCFloat32(frameSize)
 	if err != nil {
 		return 0, err
 	}
-	floatToInt16(pcm[:required], floatPCM)
+	float32ToInt16(pcm[:required], floatPCM)
 	return frameSize, nil
 }
 
 // DecodePLCFloat performs packet-loss concealment on every elementary stream
 // and returns interleaved float64 PCM.
 func (d *MultistreamDecoder) DecodePLCFloat(frameSize int) ([]float64, error) {
+	pcm, err := d.DecodePLCFloat32(frameSize)
+	return widenPCM(pcm), err
+}
+
+// DecodePLCFloat32 is DecodePLCFloat with float32 output.
+func (d *MultistreamDecoder) DecodePLCFloat32(frameSize int) ([]float32, error) {
 	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
 	if !isValidLossFrameSize(frameSize, d.sampleRate) {
 		return nil, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
@@ -837,27 +822,13 @@ func (d *MultistreamDecoder) DecodePLCFloat(frameSize int) ([]float64, error) {
 			return nil, fmt.Errorf("stream %d: %w", stream, err)
 		}
 	}
-	out := make([]float64, frameSize*d.channels)
+	out := make([]float32, frameSize*d.channels)
 	for stream, dec := range d.decoders {
-		streamPCM, err := dec.DecodePLCFloat(frameSize)
+		streamPCM, err := dec.DecodePLCFloat32(frameSize)
 		if err != nil {
 			return nil, fmt.Errorf("stream %d: %w", stream, err)
 		}
 		d.mapStreamFloat(out, streamPCM, stream, frameSize)
-	}
-	return out, nil
-}
-
-// DecodePLCFloat32 is DecodePLCFloat with float32 output.
-func (d *MultistreamDecoder) DecodePLCFloat32(frameSize int) ([]float32, error) {
-	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	pcm, err := d.DecodePLCFloat(frameSize)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]float32, len(pcm))
-	for i := range out {
-		out[i] = float32(pcm[i])
 	}
 	return out, nil
 }
@@ -872,11 +843,11 @@ func (d *MultistreamDecoder) DecodePLC24(pcm []int32, frameSize int) (int, error
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodePLCFloat(frameSize)
+	floatPCM, err := d.DecodePLCFloat32(frameSize)
 	if err != nil {
 		return 0, err
 	}
-	floatToInt24(pcm[:required], floatPCM)
+	float32ToInt24(pcm[:required], floatPCM)
 	return frameSize, nil
 }
 
@@ -908,11 +879,11 @@ func (d *MultistreamDecoder) DecodeFECWithDuration(data []byte, pcm []int16, fra
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodeFECFloat(data, frameSize)
+	floatPCM, err := d.DecodeFECFloat32(data, frameSize)
 	if err != nil {
 		return 0, err
 	}
-	floatToInt16(pcm[:required], floatPCM)
+	float32ToInt16(pcm[:required], floatPCM)
 	return frameSize, nil
 }
 
@@ -921,9 +892,15 @@ func (d *MultistreamDecoder) DecodeFECWithDuration(data []byte, pcm []int16, fra
 // frameSize samples (opus_multistream_decode_native: len == 0 runs the PLC
 // whatever decode_fec says).
 func (d *MultistreamDecoder) DecodeFECFloat(data []byte, frameSize int) ([]float64, error) {
+	pcm, err := d.DecodeFECFloat32(data, frameSize)
+	return widenPCM(pcm), err
+}
+
+// DecodeFECFloat32 is DecodeFECFloat with float32 output.
+func (d *MultistreamDecoder) DecodeFECFloat32(data []byte, frameSize int) ([]float32, error) {
 	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
 	if len(data) == 0 {
-		return d.DecodePLCFloat(frameSize)
+		return d.DecodePLCFloat32(frameSize)
 	}
 	if !isValidLossFrameSize(frameSize, d.sampleRate) {
 		return nil, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
@@ -941,7 +918,7 @@ func (d *MultistreamDecoder) DecodeFECFloat(data []byte, frameSize int) ([]float
 	}
 
 	staged := make([]*Decoder, len(d.decoders))
-	out := make([]float64, frameSize*d.channels)
+	out := make([]float32, frameSize*d.channels)
 	for stream, packet := range packets {
 		staged[stream], err = d.decoders[stream].cloneState()
 		if err != nil {
@@ -949,9 +926,9 @@ func (d *MultistreamDecoder) DecodeFECFloat(data []byte, frameSize int) ([]float
 		}
 		// staged[stream] is already a copy, so decode FEC on it in place
 		// instead of through DecodeFECFloat, which would copy it again.
-		var streamPCM []float64
+		var streamPCM []float32
 		if len(packet) == 0 {
-			streamPCM, err = staged[stream].DecodePLCFloat(frameSize)
+			streamPCM, err = staged[stream].DecodePLCFloat32(frameSize)
 		} else if err = staged[stream].validateFECState(packet, frameSize); err == nil {
 			streamPCM, err = staged[stream].decodeFECStaged(packet, frameSize)
 		}
@@ -966,20 +943,6 @@ func (d *MultistreamDecoder) DecodeFECFloat(data []byte, frameSize int) ([]float
 	return out, nil
 }
 
-// DecodeFECFloat32 is DecodeFECFloat with float32 output.
-func (d *MultistreamDecoder) DecodeFECFloat32(data []byte, frameSize int) ([]float32, error) {
-	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	pcm, err := d.DecodeFECFloat(data, frameSize)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]float32, len(pcm))
-	for i := range out {
-		out[i] = float32(pcm[i])
-	}
-	return out, nil
-}
-
 // DecodeFEC24 decodes recovery data to signed 24-bit PCM stored in int32.
 func (d *MultistreamDecoder) DecodeFEC24(data []byte, pcm []int32, frameSize int) (int, error) {
 	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
@@ -990,15 +953,15 @@ func (d *MultistreamDecoder) DecodeFEC24(data []byte, pcm []int32, frameSize int
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodeFECFloat(data, frameSize)
+	floatPCM, err := d.DecodeFECFloat32(data, frameSize)
 	if err != nil {
 		return 0, err
 	}
-	floatToInt24(pcm[:required], floatPCM)
+	float32ToInt24(pcm[:required], floatPCM)
 	return frameSize, nil
 }
 
-func (d *MultistreamDecoder) mapStreamFloat(out, streamPCM []float64, stream, duration int) {
+func (d *MultistreamDecoder) mapStreamFloat(out, streamPCM []float32, stream, duration int) {
 	streamChannels := d.decoders[stream].Channels()
 	for outputChannel, mapped := range d.mapping {
 		if mapped == 255 {
@@ -1029,13 +992,11 @@ func (d *MultistreamDecoder) Decode24(data []byte, pcm []int32) (int, error) {
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodeFloat(data)
+	floatPCM, err := d.decodeMapped(data, false, true)
 	if err != nil {
 		return 0, err
 	}
-	for i, sample := range floatPCM {
-		pcm[i] = res2Int24(sample)
-	}
+	float32ToInt24(pcm[:required], floatPCM)
 	return duration, nil
 }
 

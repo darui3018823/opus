@@ -59,7 +59,7 @@ func TestTV01Packet0FrameRangesMatchLibopus(t *testing.T) {
 			t.Fatalf("frame %d Go CELT decode: %v", i, err)
 		}
 		goPCM := make([]int16, len(goFloat))
-		floatToInt16(goPCM, goFloat)
+		float32ToInt16(goPCM, goFloat)
 		goRange := goDec.LastFinalRange()
 
 		singlePacket := make([]byte, 1, len(frame)+1)
@@ -95,7 +95,7 @@ func TestTV01Packet0FrameRangesMatchLibopus(t *testing.T) {
 		floatMaxIndex := -1
 		var dot, refEnergy float64
 		for sample := range goPCM {
-			goSample := float32(goFloat[sample])
+			goSample := goFloat[sample]
 			dot += float64(goSample) * float64(refFloat[sample])
 			refEnergy += float64(refFloat[sample]) * float64(refFloat[sample])
 			floatDeltaLSB := math.Abs(float64(goSample-refFloat[sample])) * 32768
@@ -133,7 +133,7 @@ func TestTV01Packet0FrameRangesMatchLibopus(t *testing.T) {
 		scale := dot / refEnergy
 		var scaledAbsLSB, scaledMaxLSB float64
 		for sample := range goFloat {
-			deltaLSB := math.Abs(float64(float32(goFloat[sample]))-scale*float64(refFloat[sample])) * 32768
+			deltaLSB := math.Abs(float64(goFloat[sample])-scale*float64(refFloat[sample])) * 32768
 			scaledAbsLSB += deltaLSB
 			if deltaLSB > scaledMaxLSB {
 				scaledMaxLSB = deltaLSB
@@ -143,7 +143,7 @@ func TestTV01Packet0FrameRangesMatchLibopus(t *testing.T) {
 			i, scale, scaledAbsLSB/float64(len(goFloat)), scaledMaxLSB)
 		if firstDiff >= 0 {
 			t.Logf("frame=%d sample=%d Go=%g (%08x) libopus=%g (%08x)", i, firstDiff,
-				float32(goFloat[firstDiff]), math.Float32bits(float32(goFloat[firstDiff])),
+				goFloat[firstDiff], math.Float32bits(goFloat[firstDiff]),
 				refFloat[firstDiff], math.Float32bits(refFloat[firstDiff]))
 		}
 
@@ -156,7 +156,7 @@ func TestTV01Packet0FrameRangesMatchLibopus(t *testing.T) {
 			t.Fatalf("frame %d isolated Go decode: %v", i, err)
 		}
 		isolatedPCM := make([]int16, len(isolatedFloat))
-		floatToInt16(isolatedPCM, isolatedFloat)
+		float32ToInt16(isolatedPCM, isolatedFloat)
 		isolatedRef, err := cgoref.NewDecoder(SampleRate48kHz, ChannelsStereo)
 		if err != nil {
 			t.Fatalf("frame %d isolated libopus decoder: %v", i, err)

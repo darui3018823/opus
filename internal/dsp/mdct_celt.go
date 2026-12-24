@@ -14,16 +14,17 @@ type CELTMode struct {
 	N       int       // frame size (e.g. 960)
 	Overlap int       // overlap size (e.g. 120)
 	Window  []float64 // synthesis window of length Overlap (rising ramp, 0→1)
+	// Window32 is Window, whose values are all float32, as float32.
+	Window32 []float32
 	// Forward MDCT scratch (a mode belongs to one encoder or decoder).
 	fwdF  []float32
 	fwdFC []Complex
 	fwdZ  []Complex
 	fwdIn []opusComplex
 	// Backward MDCT scratch.
-	bwdF   []Complex
-	bwdZ   []Complex
-	bwdIn  []opusComplex
-	bwdBuf []float64
+	bwdF  []Complex
+	bwdZ  []Complex
+	bwdIn []opusComplex
 	// trig caches libopusMDCTTwiddle(N, i) for i < N.
 	trig []float32
 }
@@ -58,7 +59,9 @@ func NewCELTMode(N, overlap int, window []float32) *CELTMode {
 	for i, v := range window {
 		w[i] = float64(v)
 	}
-	return &CELTMode{N: N, Overlap: overlap, Window: w}
+	w32 := make([]float32, overlap)
+	copy(w32, window)
+	return &CELTMode{N: N, Overlap: overlap, Window: w, Window32: w32}
 }
 
 // IMDCT computes the N-point CELT inverse MDCT and returns N raw (unwindowed)
@@ -102,12 +105,24 @@ func (m *CELTMode) IMDCT(X []float64) []float64 {
 // TDAC mirror/window step. Unlike IMDCT, this is not normalised by 2/N and the
 // samples are in libopus' internal half-overlap-shifted order.
 func (m *CELTMode) IMDCTRaw(X []float64) []float64 {
-	return m.imdctRawInto(X, make([]float64, m.N))
+	return toFloat64s(m.imdctRawInto(toFloat32s(X[:m.N]), make([]float32, m.N)))
+}
+
+func toFloat32s(x []float64) []float32 {
+	out := make([]float32, len(x))
+	kernels.Float64sToFloat32s(out, x)
+	return out
+}
+
+func toFloat64s(x []float32) []float64 {
+	out := make([]float64, len(x))
+	kernels.Float32sToFloat64s(out, x)
+	return out
 }
 
 // imdctRawInto is IMDCTRaw writing the N raw samples into buf. The FFT
 // scratch belongs to the mode.
-func (m *CELTMode) imdctRawInto(X []float64, buf []float64) []float64 {
+func (m *CELTMode) imdctRawInto(X, buf []float32) []float32 {
 	if opusFFTPlanIndex(m.N/2) >= 0 {
 		return m.imdctRawStatic(X, buf)
 	}
@@ -116,7 +131,7 @@ func (m *CELTMode) imdctRawInto(X []float64, buf []float64) []float64 {
 
 // imdctRawGeneric is the reference imdctRawInto through the Complex FFT
 // interface; it also serves sizes without a static FFT plan.
-func (m *CELTMode) imdctRawGeneric(X []float64, buf []float64) []float64 {
+func (m *CELTMode) imdctRawGeneric(X, buf []float32) []float32 {
 	N := m.N
 	N2 := N
 	N4 := N / 2
@@ -128,8 +143,8 @@ func (m *CELTMode) imdctRawGeneric(X []float64, buf []float64) []float64 {
 	}
 	f := m.bwdF
 	for i := 0; i < N4; i++ {
-		xp1 := float32(X[2*i])
-		xp2 := float32(X[N2-1-2*i])
+		xp1 := X[2*i]
+		xp2 := X[N2-1-2*i]
 		t0 := libopusMDCTTwiddle(N, i)
 		t1 := libopusMDCTTwiddle(N, N4+i)
 		yr := float32(xp2*t0) + float32(xp1*t1)
@@ -139,42 +154,41 @@ func (m *CELTMode) imdctRawGeneric(X []float64, buf []float64) []float64 {
 	z := opusFFTInto(f, m.bwdIn, m.bwdZ)
 	buf = buf[:N2]
 	for i, c := range z {
-		buf[2*i] = c.Real
-		buf[2*i+1] = c.Imag
+		buf[2*i] = float32(c.Real)
+		buf[2*i+1] = float32(c.Imag)
 	}
 
 	for i := 0; i < (N4+1)/2; i++ {
 		yp0 := 2 * i
 		yp1 := N2 - 2 - 2*i
 
-		re := float32(buf[yp0+1])
-		im := float32(buf[yp0])
+		re := buf[yp0+1]
+		im := buf[yp0]
 		t0 := libopusMDCTTwiddle(N, i)
 		t1 := libopusMDCTTwiddle(N, N4+i)
 		yr := float32(re*t0) + float32(im*t1)
 		yi := float32(re*t1) - float32(im*t0)
 
-		re = float32(buf[yp1+1])
-		im = float32(buf[yp1])
-		buf[yp0] = float64(yr)
-		buf[yp1+1] = float64(yi)
+		re = buf[yp1+1]
+		im = buf[yp1]
+		buf[yp0] = yr
+		buf[yp1+1] = yi
 
 		t0 = libopusMDCTTwiddle(N, N4-i-1)
 		t1 = libopusMDCTTwiddle(N, N2-i-1)
 		yr = float32(re*t0) + float32(im*t1)
 		yi = float32(re*t1) - float32(im*t0)
-		buf[yp1] = float64(yr)
-		buf[yp0+1] = float64(yi)
+		buf[yp1] = yr
+		buf[yp0+1] = yi
 	}
 	return buf
 }
 
 // imdctRawStatic is imdctRawInto for the static-mode FFT sizes. It performs
 // the same float32 operations in the same order, but writes the pre-rotation
-// straight into the FFT's bit-reversed float32 buffer and post-rotates from
-// it: the float64 round trips of the generic path are exact, so the output is
-// identical.
-func (m *CELTMode) imdctRawStatic(X []float64, buf []float64) []float64 {
+// straight into the FFT's bit-reversed buffer and post-rotates from it, so
+// the output is identical.
+func (m *CELTMode) imdctRawStatic(X, buf []float32) []float32 {
 	N := m.N
 	N2 := N
 	N4 := N / 2
@@ -190,8 +204,8 @@ func (m *CELTMode) imdctRawStatic(X []float64, buf []float64) []float64 {
 	} else {
 		bitrev := plan.bitrev[:N4]
 		for i := 0; i < N4; i++ {
-			xp1 := float32(X[2*i])
-			xp2 := float32(X[N2-1-2*i])
+			xp1 := X[2*i]
+			xp2 := X[N2-1-2*i]
 			t0 := trig[i]
 			t1 := trig[N4+i]
 			yr := float32(xp2*t0) + float32(xp1*t1)
@@ -222,15 +236,15 @@ func (m *CELTMode) imdctRawStatic(X []float64, buf []float64) []float64 {
 
 		re = fout[k1].i
 		im = fout[k1].r
-		buf[yp0] = float64(yr)
-		buf[yp1+1] = float64(yi)
+		buf[yp0] = yr
+		buf[yp1+1] = yi
 
 		t0 = trig[N4-i-1]
 		t1 = trig[N2-i-1]
 		yr = float32(re*t0) + float32(im*t1)
 		yi = float32(re*t1) - float32(im*t0)
-		buf[yp1] = float64(yr)
-		buf[yp0+1] = float64(yi)
+		buf[yp1] = yr
+		buf[yp0+1] = yi
 	}
 	return buf
 }
@@ -405,38 +419,24 @@ func (m *CELTMode) cltMDCTForward(in []float64, dst []float64, static bool) []fl
 // step matching libopus clt_mdct_backward. carry holds the ov/2 future samples
 // preserved from the previous call in libopus' decode_mem layout.
 func (m *CELTMode) CLTMDCTBackward(X []float64, carry []float64) []float64 {
-	return m.CLTMDCTBackwardInto(X, carry, make([]float64, m.N))
+	half := m.Overlap / 2
+	out := make([]float32, m.N+half)
+	kernels.Float64sToFloat32s(out[:half], carry[:half])
+	m.CLTMDCTBackwardInPlace(toFloat32s(X[:m.N]), out)
+	clear(carry)
+	kernels.Float32sToFloat64s(carry[:half], out[m.N:])
+	return toFloat64s(out[:m.N])
 }
 
-// CLTMDCTBackwardInto is CLTMDCTBackward writing the N output samples into
-// dst, which must not alias X or carry. It returns dst[:N].
-func (m *CELTMode) CLTMDCTBackwardInto(X []float64, carry []float64, dst []float64) []float64 {
-	N := m.N
-	ov := m.Overlap
-	half := ov / 2
-	if len(m.bwdBuf) != N+half {
-		m.bwdBuf = make([]float64, N+half)
-	}
-	buf := m.bwdBuf
-	copy(buf[:half], carry)
-	m.imdctRawInto(X, buf[half:])
-
-	for i := 0; i < half; i++ {
-		x1 := float32(buf[ov-1-i])
-		x2 := float32(buf[i])
-		wi := float32(m.Window[i])
-		wj := float32(m.Window[ov-1-i])
-		buf[i] = float64(float32(wj*x2) - float32(wi*x1))
-		buf[ov-1-i] = float64(float32(wi*x2) + float32(wj*x1))
-	}
-
-	copy(carry, buf[N:N+half])
-	for i := half; i < len(carry); i++ {
-		carry[i] = 0
-	}
-	dst = dst[:N]
-	copy(dst, buf[:N])
-	return dst
+// CLTMDCTBackwardInPlace is clt_mdct_backward on libopus's decode_mem layout:
+// out[:ov/2] holds the carry of the previous transform, out[:N] receives the
+// output samples and out[N:N+ov/2] the carry for the next one, which starts
+// there. X must not alias out.
+func (m *CELTMode) CLTMDCTBackwardInPlace(X, out []float32) {
+	half := m.Overlap / 2
+	out = out[:m.N+half]
+	m.imdctRawInto(X, out[half:])
+	kernels.TDACWindow(out, m.Window32)
 }
 
 // InverseOverlapAdd is the MDCT-IV overlap-add currently used by CELT synthesis.

@@ -133,11 +133,7 @@ func decodePulses(dec *entcode.Decoder, n, k int) ([]int32, float64) {
 // decodePulsesInto is decodePulses writing the pulse vector into iy (length
 // n) and returning its energy.
 func decodePulsesInto(iy []int32, dec *entcode.Decoder, n, k int) float64 {
-	v := cwrsV(n, k)
-	ft := uint32(v)
-	if v > uint64(0xFFFFFFFF) {
-		ft = 0xFFFFFFFF
-	}
+	ft := pvqV(n, k)
 	tb := 0
 	db := uint32(0)
 	if qabDebug {
@@ -146,9 +142,12 @@ func decodePulsesInto(iy []int32, dec *entcode.Decoder, n, k int) float64 {
 	}
 	idx := dec.DecodeUint(ft)
 	if qabDebug {
-		qabDP = append(qabDP, [8]uint64{uint64(n), uint64(k), v, uint64(idx), uint64(db), uint64(dec.GetDif()), uint64(tb), uint64(dec.TellFrac())})
+		qabDP = append(qabDP, [8]uint64{uint64(n), uint64(k), uint64(ft), uint64(idx), uint64(db), uint64(dec.GetDif()), uint64(tb), uint64(dec.TellFrac())})
 	}
-	cwrsiLibopusInto(iy, n, k, idx)
+	if n >= 2 && pvqURowsCover(n, k) {
+		return float64(cwrsiRows(iy[:n], k, idx))
+	}
+	cwrsiWide(iy[:n], n, k, idx)
 	ryy := 0.0
 	for _, y := range iy {
 		ryy += float64(y * y)

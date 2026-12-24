@@ -35,6 +35,14 @@ import (
 // (2k0+1) sign offset and (2*kAfter-1) magnitude offset, and the final n==1
 // element contributes its sign bit as the residual index.
 func icwrsLibopus(n, k int, y []int32) uint32 {
+	if n >= 2 && pvqURowsCover(n, k) {
+		return icwrsRows(y[:n], k)
+	}
+	return icwrsWide(n, k, y)
+}
+
+// icwrsWide is icwrsLibopus for any codebook size.
+func icwrsWide(n, k int, y []int32) uint32 {
 	var idx uint64
 	pos := 0
 
@@ -78,13 +86,7 @@ func encodePulses(enc *entcode.Encoder, iy []int32, n, k int) {
 	if k == 0 {
 		return
 	}
-	v := cwrsV(n, k)
-	ft := uint32(v)
-	if v > uint64(0xFFFFFFFF) {
-		ft = 0xFFFFFFFF
-	}
-	idx := icwrsLibopus(n, k, iy)
-	enc.EncodeUint(idx, ft)
+	enc.EncodeUint(icwrsLibopus(n, k, iy), pvqV(n, k))
 }
 
 // opPVQSearch finds an integer pulse vector iy (length n, sum(|iy|)=k) that

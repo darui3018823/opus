@@ -448,6 +448,15 @@ const maxPVQN = 176
 // cwrsiLibopusInto is cwrsiLibopus writing the n-entry pulse vector into y.
 func cwrsiLibopusInto(y []int32, n, k int, index uint32) []int32 {
 	y = y[:n]
+	if n >= 2 && pvqURowsCover(n, k) {
+		cwrsiRows(y, k, index)
+		return y
+	}
+	return cwrsiWide(y, n, k, index)
+}
+
+// cwrsiWide is cwrsiLibopusInto for any codebook size.
+func cwrsiWide(y []int32, n, k int, index uint32) []int32 {
 	clear(y)
 	i := uint64(index)
 	pos := 0

@@ -32,7 +32,14 @@ func innerProd32(x, y []float32, n int) float32 {
 // celtAutocorr32 is _celt_autocorr without a window.
 func celtAutocorr32(x []float32, ac []float32, lag, n int) {
 	fastN := n - lag
-	pitchXcorr32(x, x, ac, fastN, lag+1)
+	if lag < 8 {
+		// Few lags: one block of the arbitrary-lag kernel takes them all.
+		lags := [8]int{0, 1, 2, 3, 4, 5, 6, 7}
+		clear(ac[:lag+1])
+		kernels.LagProducts(x[:fastN], x, lags[:lag+1], ac[:lag+1])
+	} else {
+		pitchXcorr32(x, x, ac, fastN, lag+1)
+	}
 	for k := 0; k <= lag; k++ {
 		var d float32
 		for i := k + fastN; i < n; i++ {
@@ -75,38 +82,14 @@ func celtLPC32(lpc []float32, ac []float32, p int) {
 	}
 }
 
-// celtFIR5_32 is celt_fir5.
-func celtFIR5_32(x []float32, num [5]float32, n int) {
-	var mem0, mem1, mem2, mem3, mem4 float32
-	for i := 0; i < n; i++ {
-		sum := x[i]
-		sum += float32(num[0] * mem0)
-		sum += float32(num[1] * mem1)
-		sum += float32(num[2] * mem2)
-		sum += float32(num[3] * mem3)
-		sum += float32(num[4] * mem4)
-		mem4 = mem3
-		mem3 = mem2
-		mem2 = mem1
-		mem1 = mem0
-		mem0 = x[i]
-		x[i] = sum
-	}
-}
-
 // pitchDownsample32 is pitch_downsample with factor 2: a half-band
 // decimation followed by a 4th-order LPC whitening filter with a zero.
 func pitchDownsample32(x [][]float32, xLP []float32, length, C int) {
-	const factor = 2
-	const offset = factor / 2
-	for i := 1; i < length; i++ {
-		xLP[i] = float32(float32(0.25)*x[0][factor*i-offset]) + float32(float32(0.25)*x[0][factor*i+offset]) + float32(float32(0.5)*x[0][factor*i])
-	}
+	const offset = 1
+	kernels.HalfBand2(xLP[:length], x[0], false)
 	xLP[0] = float32(float32(0.25)*x[0][offset]) + float32(float32(0.5)*x[0][0])
 	if C == 2 {
-		for i := 1; i < length; i++ {
-			xLP[i] += float32(float32(0.25)*x[1][factor*i-offset]) + float32(float32(0.25)*x[1][factor*i+offset]) + float32(float32(0.5)*x[1][factor*i])
-		}
+		kernels.HalfBand2(xLP[:length], x[1], true)
 		xLP[0] += float32(float32(0.25)*x[1][offset]) + float32(float32(0.5)*x[1][0])
 	}
 	var ac [5]float32
@@ -133,7 +116,7 @@ func pitchDownsample32(x [][]float32, xLP []float32, length, C int) {
 	lpc2[2] = lpc[2] + float32(c1*lpc[1])
 	lpc2[3] = lpc[3] + float32(c1*lpc[2])
 	lpc2[4] = float32(c1 * lpc[3])
-	celtFIR5_32(xLP, lpc2, length)
+	kernels.FIRInPlace32(xLP[:length], lpc2[:]) // celt_fir5
 }
 
 // findBestPitch32 is find_best_pitch (float build).

@@ -670,22 +670,11 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	pcmSilence := false
 	{
 		sampleMax := e.overlapMax
-		nOverlap := ch * (frameSize - ov)
-		for i := 0; i < nOverlap && i < len(samples); i++ {
-			if v := float32(samples[i]); v > sampleMax {
-				sampleMax = v
-			} else if -v > sampleMax {
-				sampleMax = -v
-			}
+		nOverlap := min(ch*(frameSize-ov), len(samples))
+		if v := kernels.MaxAbs64(samples[:nOverlap]); v > sampleMax {
+			sampleMax = v
 		}
-		var overlapMax float32
-		for i := nOverlap; i < nOverlap+ch*ov && i < len(samples); i++ {
-			if v := float32(samples[i]); v > overlapMax {
-				overlapMax = v
-			} else if -v > overlapMax {
-				overlapMax = -v
-			}
-		}
+		overlapMax := kernels.MaxAbs64(samples[nOverlap:min(nOverlap+ch*ov, len(samples))])
 		e.overlapMax = overlapMax
 		if overlapMax > sampleMax {
 			sampleMax = overlapMax

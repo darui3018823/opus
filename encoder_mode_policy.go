@@ -40,14 +40,12 @@ func (m *stereoWidthState) compute(pcm []float64, frameSize, fs int) float32 {
 	var xx, xy, yy float32
 	// Unroll by 4 (the last two samples of a 2.5 ms 12 kHz frame are dropped).
 	for i := 0; i < frameSize-3; i += 4 {
-		var pxx, pxy, pyy float32
-		for k := 0; k < 4; k++ {
-			x := float32(pcm[2*(i+k)])
-			y := float32(pcm[2*(i+k)+1])
-			pxx += float32(x * x)
-			pxy += float32(x * y)
-			pyy += float32(y * y)
-		}
+		s := pcm[2*i : 2*i+8 : 2*i+8]
+		x0, y0, x1, y1 := float32(s[0]), float32(s[1]), float32(s[2]), float32(s[3])
+		x2, y2, x3, y3 := float32(s[4]), float32(s[5]), float32(s[6]), float32(s[7])
+		pxx := float32(x0*x0) + float32(x1*x1) + float32(x2*x2) + float32(x3*x3)
+		pxy := float32(x0*y0) + float32(x1*y1) + float32(x2*y2) + float32(x3*y3)
+		pyy := float32(y0*y0) + float32(y1*y1) + float32(y2*y2) + float32(y3*y3)
 		xx += pxx
 		xy += pxy
 		yy += pyy

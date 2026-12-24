@@ -94,3 +94,11 @@ func lagProductsArch(x, y []float32, lags []int, sums []float32) int { return 0 
 func lagProducts64Arch(x, y []float32, groups int, sums []float64) int { return 0 }
 
 func lpcResidual32Arch(dst, s, coef []float32) int { return 0 }
+
+func halfBand2Arch(dst, src []float32, add bool) int { return 0 }
+
+func firInPlace32Arch(x, coef []float32) int { return 0 }
+
+func maxAbs64Arch(x []float64) (int, float32) { return 0, 0 }
+
+func energy64Arch(x []float64) (int, float32) { return 0, 0 }

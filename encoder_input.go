@@ -1,9 +1,8 @@
 package opus
 
 import (
-	"math"
-
 	framing "github.com/darui3018823/opus/internal"
+	"github.com/darui3018823/opus/internal/kernels"
 	"github.com/darui3018823/opus/internal/silk"
 )
 
@@ -165,12 +164,7 @@ func (e *Encoder) conditionInput(pcm []float64, frameSize, nFrames int) []float6
 
 	// Float API guard: drop NaNs and signals large enough to produce them
 	// downstream (celt_inner_prod accumulates in float32).
-	var sum float32
-	for _, v := range out {
-		f := float32(v)
-		sum = float32(sum + float32(f*f))
-	}
-	if !(sum < floatAPIMaxEnergy) || math.IsNaN(float64(sum)) {
+	if !(kernels.EnergyEstimate64(out) < floatAPIMaxEnergy/2) && !(sumSquares(out) < floatAPIMaxEnergy) {
 		clear(out)
 		e.hpMem = [4]float32{}
 	}

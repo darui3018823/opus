@@ -403,6 +403,32 @@ type bandCtx struct {
 	disableInv    bool
 	avoidSplit    bool
 	qs            *quantAllBandsScratch
+	// memo is set during the two passes of the theta RDO, and node is then
+	// the position of the current partition: 1 for the band, 2 and 3 for its
+	// mid and side, 2n and 2n+1 for the halves of n.
+	memo *thetaMemo
+	node int
+}
+
+// thetaMemo keeps what the first pass of the theta RDO has derived from the
+// signal, for the second pass. Both start from the same band and split it at
+// the same places, so a partition that both reach has the same contents, and
+// only the bits it gets differ.
+type thetaMemo struct {
+	angles uint64 // the nodes with an entry in angle
+	leaves uint64 // the nodes with an entry in leaf
+	angle  [64]int32
+	leaf   [64]thetaLeaf
+	// pulses holds the leaves' pulse vectors, used of them so far.
+	pulses [2 * maxPVQN]int32
+	used   int
+}
+
+// thetaLeaf is a partition's pulse vector with k pulses, its position in
+// thetaMemo.pulses, its energy and its codebook index.
+type thetaLeaf struct {
+	k, at, yy int32
+	index     uint32
 }
 
 // celtAtanNorm is libopus celt_atan_norm (float build): a Remez
@@ -546,7 +572,18 @@ func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, st
 	}
 
 	// Pick the raw angle (0..16384) from the signal energies.
-	ithetaRaw := stereoIthetaF(X, Y, stereo, n)
+	var ithetaRaw int
+	if m := ctx.memo; m == nil {
+		ithetaRaw = stereoIthetaF(X, Y, stereo, n)
+	} else if node := uint(ctx.node) % 64; m.angles>>node&1 != 0 {
+		ithetaRaw = int(m.angle[node])
+	} else {
+		ithetaRaw = stereoIthetaF(X, Y, stereo, n)
+		if ctx.thetaRound < 0 {
+			m.angle[node] = int32(ithetaRaw)
+			m.angles |= 1 << node
+		}
+	}
 
 	tell := ctx.enc.TellFrac()
 	var split *thetaSplit
@@ -616,6 +653,8 @@ func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, st
 		itheta = int(split.theta)
 		if stereo {
 			if itheta == 0 {
+				// The other rounding is not zero and codes another mid.
+				ctx.memo = nil
 				intensityStereo(ctx, X, Y, n)
 			} else {
 				stereoSplit(X, Y, n)
@@ -728,8 +767,8 @@ var splitBits = func() (t [5][NumBands48000]int16) {
 // quantPartition is libopus quant_partition (bands.c).
 func quantPartition(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int, gain float64, fill int) uint {
 	i := ctx.i
-	spread := ctx.spread
 	B0 := B
+	node := ctx.node
 	var cm uint
 
 	if b > int(splitBits[lm+1][i]) {
@@ -776,18 +815,22 @@ func quantPartition(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, l
 		}
 		rebalance := ctx.remainingBits
 		if mbits >= sbits {
+			ctx.node = 2 * node
 			cm = quantPartition(ctx, X, n, mbits, B, lowband, lm, mulFloat32(gain, mid), fill)
 			rebalance = mbits - (rebalance - ctx.remainingBits)
 			if rebalance > 3<<bitres && itheta != 0 {
 				sbits += rebalance - (3 << bitres)
 			}
+			ctx.node = 2*node + 1
 			cm |= quantPartition(ctx, Y, n, sbits, B, nextLowband2, lm, mulFloat32(gain, side), fill>>uint(B)) << uint(B0>>1)
 		} else {
+			ctx.node = 2*node + 1
 			cm = quantPartition(ctx, Y, n, sbits, B, nextLowband2, lm, mulFloat32(gain, side), fill>>uint(B)) << uint(B0>>1)
 			rebalance = sbits - (rebalance - ctx.remainingBits)
 			if rebalance > 3<<bitres && itheta != 16384 {
 				mbits += rebalance - (3 << bitres)
 			}
+			ctx.node = 2 * node
 			cm |= quantPartition(ctx, X, n, mbits, B, lowband, lm, mulFloat32(gain, mid), fill)
 		}
 		return cm
@@ -805,7 +848,7 @@ func quantPartition(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, l
 	}
 
 	if q != 0 {
-		cm = algQuant(X, n, getPulses(q), spread, B, ctx.enc, gain, ctx.qs, ctx.resynth)
+		cm = algQuant(ctx, X, n, getPulses(q), B, gain)
 	} else if ctx.resynth {
 		cm, ctx.seed = foldBand(X[:n], B, lowband, float32(gain), uint(fill), ctx.seed)
 	}
@@ -992,6 +1035,7 @@ func quantBandStereo(ctx *bandCtx, X, Y []float32, n, b, B int, lowband []float3
 			ctx.enc.EncodeBits(uint32(sign), 1)
 		}
 		signf := float32(1 - 2*sign)
+		ctx.node = 2 + c
 		cm = quantBand(ctx, x2, n, mbits, B, lowband, lm, lowbandOut, 1.0, lowbandScratch, origFill)
 		if !ctx.resynth {
 			return cm
@@ -1024,18 +1068,22 @@ func quantBandStereo(ctx *bandCtx, X, Y []float32, n, b, B int, lowband []float3
 		ctx.remainingBits -= qalloc
 		rebalance := ctx.remainingBits
 		if mbits >= sbits {
+			ctx.node = 2
 			cm = quantBand(ctx, X, n, mbits, B, lowband, lm, lowbandOut, 1.0, lowbandScratch, fill)
 			rebalance = mbits - (rebalance - ctx.remainingBits)
 			if rebalance > 3<<bitres && itheta != 0 {
 				sbits += rebalance - (3 << bitres)
 			}
+			ctx.node = 3
 			cm |= quantBand(ctx, Y, n, sbits, B, nil, lm, nil, side, nil, fill>>uint(B))
 		} else {
+			ctx.node = 3
 			cm = quantBand(ctx, Y, n, sbits, B, nil, lm, nil, side, nil, fill>>uint(B))
 			rebalance = sbits - (rebalance - ctx.remainingBits)
 			if rebalance > 3<<bitres && itheta != 16384 {
 				mbits += rebalance - (3 << bitres)
 			}
+			ctx.node = 2
 			cm |= quantBand(ctx, X, n, mbits, B, lowband, lm, lowbandOut, 1.0, lowbandScratch, fill)
 		}
 	}
@@ -1123,7 +1171,9 @@ type quantAllBandsScratch struct {
 	// pvq is op_pvq_search's working storage.
 	pvq kernels.PVQSearch
 	rot rotationCache
-	// The theta RDO's range coder snapshots and band copies.
+	// The theta RDO's first pass, range coder snapshots and band copies.
+	memo                                 thetaMemo
+	noMemo                               bool // for tests: derive everything twice
 	encSave, encSave2                    entcode.Encoder
 	xSave, ySave, xSave2, ySave2, nSave2 []float32
 }
@@ -1312,6 +1362,12 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 				// Encode and round down.
 				ctx.thetaRound = -1
 				ctx.thetaRounded = false
+				memo := &qs.memo
+				memo.angles, memo.leaves, memo.used = 0, 0, 0
+				if qs.noMemo {
+					memo = nil
+				}
+				ctx.memo, ctx.node = memo, 1
 				xcm = quantBandStereo(ctx, Xband, Yband, N, b, B, lb, lm, out, lowbandScratch, cm)
 				// Without an angle to round, the second pass would repeat the
 				// first and lose the tie.
@@ -1339,6 +1395,7 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 					}
 					// Encode and round up.
 					ctx.thetaRound = 1
+					ctx.memo, ctx.node = memo, 1
 					xcm = quantBandStereo(ctx, Xband, Yband, N, b, B, lb, lm, out, lowbandScratch, cm)
 					dist1 := float32(w[0]*innerProd32(xSave, Xband, N)) + float32(w[1]*innerProd32(ySave, Yband, N))
 					if dist0 >= dist1 {
@@ -1352,6 +1409,7 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 						}
 					}
 				}
+				ctx.memo = nil
 			} else if Yband != nil {
 				ctx.thetaRound = 0
 				xcm = quantBandStereo(ctx, Xband, Yband, N, b, B, lb, lm, out, lowbandScratch, int(xcm|ycm))

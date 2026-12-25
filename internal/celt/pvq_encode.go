@@ -1,9 +1,6 @@
 package celt
 
-import (
-	"github.com/darui3018823/opus/internal/entcode"
-	"github.com/darui3018823/opus/internal/kernels"
-)
+import "github.com/darui3018823/opus/internal/kernels"
 
 // This file is the encoder-side counterpart to the decoder PVQ path in
 // quant_pvq.go / pvq.go. It is a faithful Go port of the libopus CELT
@@ -76,15 +73,6 @@ func icwrsWide(n, k int, y []int32) uint32 {
 		idx++
 	}
 	return uint32(idx)
-}
-
-// encodePulses range-codes the pulse vector iy, mirroring decodePulses. ft is
-// computed identically (clamped V(n,k)); idx = icwrsLibopus(n, iy) is < ft.
-func encodePulses(enc *entcode.Encoder, iy []int32, n, k int) {
-	if k == 0 {
-		return
-	}
-	enc.EncodeUint(icwrsLibopus(n, k, iy), pvqV(n, k))
 }
 
 // opPVQSearch finds an integer pulse vector iy (length n, sum(|iy|)=k) that
@@ -168,18 +156,40 @@ func opPVQSearchScratch(X []float32, iy []int32, k, n int, s *kernels.PVQSearch)
 // will (normalise_residual + inverse rotation), so that subsequent bands fold
 // off the identical normalised spectrum, and returns the band collapse mask;
 // without, X is left rotated and the mask is zero.
-func algQuant(X []float32, n, k, spread, b int, enc *entcode.Encoder, gain float64, qs *quantAllBandsScratch, resynth bool) uint {
-	if qs == nil {
-		qs = new(quantAllBandsScratch)
+//
+// In the second pass of the theta RDO, a partition that has as many pulses
+// as in the first has the same pulse vector too.
+func algQuant(ctx *bandCtx, X []float32, n, k, b int, gain float64) uint {
+	qs := ctx.qs
+	var iy []int32
+	var yy int32
+	memo, node := ctx.memo, uint(ctx.node)%64
+	if memo != nil && memo.leaves>>node&1 != 0 && int(memo.leaf[node].k) == k {
+		leaf := &memo.leaf[node]
+		iy = memo.pulses[leaf.at:][:n]
+		yy = leaf.yy
+		ctx.enc.EncodeUint(leaf.index, pvqV(n, k))
+	} else {
+		store := memo != nil && ctx.thetaRound < 0
+		if store {
+			iy = memo.pulses[memo.used:][:n]
+		} else {
+			iy = qs.iy[:n]
+		}
+		expRotation(X, n, 1, b, k, ctx.spread, &qs.rot)
+		yy = int32(opPVQSearchScratch(X, iy, k, n, &qs.pvq))
+		index := icwrsLibopus(n, k, iy)
+		ctx.enc.EncodeUint(index, pvqV(n, k))
+		if store {
+			memo.leaf[node] = thetaLeaf{k: int32(k), at: int32(memo.used), yy: yy, index: index}
+			memo.leaves |= 1 << node
+			memo.used += n
+		}
 	}
-	expRotation(X, n, 1, b, k, spread, &qs.rot)
-	iy := qs.iy[:n]
-	yy := opPVQSearchScratch(X, iy, k, n, &qs.pvq)
-	encodePulses(enc, iy, n, k)
-	if !resynth {
+	if !ctx.resynth {
 		return 0
 	}
-	normaliseResidual(iy, X[:n], int32(yy), float32(gain))
-	expRotation(X, n, -1, b, k, spread, &qs.rot)
+	normaliseResidual(iy, X[:n], yy, float32(gain))
+	expRotation(X, n, -1, b, k, ctx.spread, &qs.rot)
 	return extractCollapseMask(iy, n, b)
 }

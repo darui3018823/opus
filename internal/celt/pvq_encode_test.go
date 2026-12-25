@@ -86,7 +86,8 @@ func TestAlgQuantUnquantRoundtrip(t *testing.T) {
 
 			enc := entcode.NewEncoder(256)
 			gain := 1.0
-			maskEnc := algQuant(Xenc, c.n, c.k, c.spread, c.b, enc, gain, nil, true)
+			ctx := &bandCtx{spread: c.spread, enc: enc, resynth: true, qs: new(quantAllBandsScratch)}
+			maskEnc := algQuant(ctx, Xenc, c.n, c.k, c.b, gain)
 			enc.Flush()
 			data := enc.Bytes()
 

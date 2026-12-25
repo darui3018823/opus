@@ -173,28 +173,33 @@ func patchTransientDecision(newE, oldE []float64, stride, start, end, C int, thr
 	if end-1 <= from {
 		return false
 	}
-	spreadOld := make([]float64, end)
+	var spreadArr [32]float64
+	spreadOld := spreadArr[:]
+	if end > len(spreadArr) {
+		spreadOld = make([]float64, end)
+	}
+	spreadOld = spreadOld[:end]
 	if C == 1 {
 		spreadOld[start] = oldE[start]
 		for i := start + 1; i < end; i++ {
-			spreadOld[i] = math.Max(spreadOld[i-1]-1.0, oldE[i])
+			spreadOld[i] = max(spreadOld[i-1]-1.0, oldE[i])
 		}
 	} else {
-		spreadOld[start] = math.Max(oldE[start], oldE[stride+start])
+		spreadOld[start] = max(oldE[start], oldE[stride+start])
 		for i := start + 1; i < end; i++ {
-			spreadOld[i] = math.Max(spreadOld[i-1]-1.0,
-				math.Max(oldE[i], oldE[stride+i]))
+			spreadOld[i] = max(spreadOld[i-1]-1.0,
+				max(oldE[i], oldE[stride+i]))
 		}
 	}
 	for i := end - 2; i >= start; i-- {
-		spreadOld[i] = math.Max(spreadOld[i], spreadOld[i+1]-1.0)
+		spreadOld[i] = max(spreadOld[i], spreadOld[i+1]-1.0)
 	}
 	var meanDiff float64
 	for c := 0; c < C; c++ {
 		for i := from; i < end-1; i++ {
-			x1 := math.Max(0, newE[i+c*stride])
-			x2 := math.Max(0, spreadOld[i])
-			meanDiff += math.Max(0, x1-x2)
+			x1 := max(0, newE[i+c*stride])
+			x2 := max(0, spreadOld[i])
+			meanDiff += max(0, x1-x2)
 		}
 	}
 	meanDiff /= float64(C * (end - 1 - from))
@@ -212,6 +217,26 @@ func stereoAnalysis(X []float32, frameLen, lm int) bool {
 	// opus_val32 is float in the float build: every sum, the 0.707107
 	// scaling and both products are float32 operations, in libopus order.
 	const epsilon = float32(1e-15)
+	thetas := 13
+	// We don't need thetas for the lower bands with LM<=1.
+	if lm <= 1 {
+		thetas -= 8
+	}
+	w := int(EBands48000[13]) << uint(lm+1)
+	// The sums only decide which side is larger, so estimates settle it
+	// unless they lie close together: both the estimates and the serial sums
+	// below have w additions, so they differ by less than w*2^-23 < 2^-14.
+	n := w / 2
+	estLR, estMS := kernels.StereoAbsEstimate(X[:n], X[frameLen:][:n])
+	dual, joint := float32(w+thetas)*(float32(0.707107)*estMS), float32(w)*estLR
+	if joint > 1e-9 {
+		if dual > joint*(1+1.0/1024) {
+			return true
+		}
+		if dual < joint*(1-1.0/1024) {
+			return false
+		}
+	}
 	sumLR := epsilon
 	sumMS := epsilon
 	abs32 := func(v float32) float32 { return float32(math.Abs(float64(v))) }
@@ -226,12 +251,6 @@ func stereoAnalysis(X []float32, frameLen, lm int) bool {
 		}
 	}
 	sumMS = float32(0.707107) * sumMS // MULT16_32_Q15(QCONST16(0.707107f, 15), sumMS)
-	thetas := 13
-	// We don't need thetas for the lower bands with LM<=1.
-	if lm <= 1 {
-		thetas -= 8
-	}
-	w := int(EBands48000[13]) << uint(lm+1)
 	return float32(w+thetas)*sumMS > float32(w)*sumLR
 }
 

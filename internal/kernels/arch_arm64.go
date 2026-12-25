@@ -37,3 +37,7 @@ func absSumRowsArch(rows *[5][176]float32, blocks int, sums *[5]float32) bool { 
 func gain64Arch(x []float64, g float32) int { return 0 }
 
 func biquadStereoArch(dst, src []float64, coef *[6]float32, s *[4]float32) int { return 0 }
+
+func dotEstimateArch(x, y []float32, sums *[2]float32) int { return 0 }
+
+func stereoAbsEstimateArch(l, r []float32, sums *[2]float32) int { return 0 }

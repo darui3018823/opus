@@ -722,6 +722,13 @@ func allocTrimAnalysis32(X []float32, bandLogE []float64, nbEBands, end, lm, C, 
 		for i := 8; i < intensity; i++ {
 			lo := int(EBands48000[i]) << uint(lm)
 			n := (int(EBands48000[i+1]) - int(EBands48000[i])) << uint(lm)
+			// Only a new minimum needs the exact sum. The estimate is within
+			// n*2^-23 < 2^-15 of the sum of the magnitudes.
+			dot, mag := kernels.DotEstimate32(X[lo:][:n], X[N0+lo:][:n])
+			margin := mag * (1.0 / 4096)
+			if dot-margin > minXC || -dot-margin > minXC {
+				continue
+			}
 			p := innerProd32(X[lo:], X[N0+lo:], n)
 			if p < 0 {
 				p = -p

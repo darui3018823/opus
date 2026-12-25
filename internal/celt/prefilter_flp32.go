@@ -119,42 +119,67 @@ func pitchDownsample32(x [][]float32, xLP []float32, length, C int) {
 	kernels.FIRInPlace32(xLP[:length], lpc2[:]) // celt_fir5
 }
 
-// findBestPitch32 is find_best_pitch (float build).
-func findBestPitch32(xcorr []float32, y []float32, length, maxPitch int, bestPitch *[2]int) {
-	Syy := float32(1)
-	bestNum := [2]float32{-1, -1}
-	bestDen := [2]float32{0, 0}
-	bestPitch[0] = 0
-	bestPitch[1] = 1
-	for j := 0; j < length; j++ {
-		Syy += float32(y[j] * y[j])
-	}
-	for i := 0; i < maxPitch; i++ {
-		if xcorr[i] > 0 {
-			// Considering the range of xcorr16, this should avoid both
-			// underflows and overflows (inf) when squaring xcorr16.
-			xcorr16 := xcorr[i] * float32(1e-12)
-			num := float32(xcorr16 * xcorr16)
-			if float32(num*bestDen[1]) > float32(bestNum[1]*Syy) {
-				if float32(num*bestDen[0]) > float32(bestNum[0]*Syy) {
-					bestNum[1] = bestNum[0]
-					bestDen[1] = bestDen[0]
-					bestPitch[1] = bestPitch[0]
-					bestNum[0] = num
-					bestDen[0] = Syy
-					bestPitch[0] = i
-				} else {
-					bestNum[1] = num
-					bestDen[1] = Syy
-					bestPitch[1] = i
-				}
-			}
+// bestPitches holds find_best_pitch's two best candidates.
+type bestPitches struct {
+	num, den [2]float32
+	lag      [2]int
+}
+
+func newBestPitches() bestPitches {
+	return bestPitches{num: [2]float32{-1, -1}, lag: [2]int{0, 1}}
+}
+
+// consider is find_best_pitch's comparison for one lag with a positive
+// correlation xcorr and the energy Syy of its window.
+func (p *bestPitches) consider(xcorr, Syy float32, lag int) {
+	// Considering the range of xcorr16, this should avoid both underflows
+	// and overflows (inf) when squaring xcorr16.
+	xcorr16 := xcorr * float32(1e-12)
+	num := float32(xcorr16 * xcorr16)
+	if float32(num*p.den[1]) > float32(p.num[1]*Syy) {
+		if float32(num*p.den[0]) > float32(p.num[0]*Syy) {
+			p.num[1], p.den[1], p.lag[1] = p.num[0], p.den[0], p.lag[0]
+			p.num[0], p.den[0], p.lag[0] = num, Syy, lag
+		} else {
+			p.num[1], p.den[1], p.lag[1] = num, Syy, lag
 		}
-		Syy += float32(y[i+length]*y[i+length]) - float32(y[i]*y[i])
+	}
+}
+
+// slideEnergy moves the energy Syy of the window y[from:from+length] to
+// y[to:to+length], one sample at a time as find_best_pitch does.
+func slideEnergy(Syy float32, y []float32, length, from, to int) float32 {
+	if from >= to {
+		return Syy
+	}
+	out := y[from:to]
+	in := y[from+length:][:len(out)]
+	for i, v := range out {
+		Syy += float32(in[i]*in[i]) - float32(v*v)
 		if Syy < 1 {
 			Syy = 1
 		}
 	}
+	return Syy
+}
+
+// windowEnergies returns find_best_pitch's starting energies for the coarse
+// and the fine search: one plus the squares of y[0], y[2], ... and one plus
+// the squares of y[0], y[1], ..., for the coarse and the fine length. Both
+// sums are serial, so they run side by side.
+func windowEnergies(y []float32, coarseLen, fineLen int) (coarse, fine float32) {
+	coarse, fine = 1, 1
+	pairs := y[:2*coarseLen]
+	for i := 0; i+1 < len(pairs); i += 2 {
+		a := float32(pairs[i] * pairs[i])
+		coarse += a
+		fine += a
+		fine += float32(pairs[i+1] * pairs[i+1])
+	}
+	for _, v := range y[len(pairs):fineLen] {
+		fine += float32(v * v)
+	}
+	return coarse, fine
 }
 
 // pitchSearch32 is pitch_search: a coarse search at 4x decimation, a fine
@@ -181,34 +206,56 @@ func pitchSearch32(xLP []float32, y []float32, length, maxPitch int) int {
 	for j := 0; j < lag>>2; j++ {
 		yLP4[j] = y[2*j]
 	}
-	var bestPitch [2]int
+	// length>>1 is at least 2*(length>>2), so the coarse window is a prefix.
+	SyyCoarse, SyyFine := windowEnergies(y, length>>2, length>>1)
 	// Coarse search with 4x decimation.
 	pitchXcorr32(xLP4, yLP4, xcorr, length>>2, maxPitch>>2)
-	findBestPitch32(xcorr, yLP4, length>>2, maxPitch>>2, &bestPitch)
-	// Finer search with 2x decimation, only within two lags of the two
-	// coarse candidates. Each run of consecutive lags goes through the
-	// cross-correlation kernel, which sums every lag in index order with
-	// float32 rounding, as celt_inner_prod does, but several lags at once.
-	clear(xcorr)
-	near := func(i int) bool { return abs(i-2*bestPitch[0]) <= 2 || abs(i-2*bestPitch[1]) <= 2 }
-	for i := 0; i < maxPitch>>1; {
-		if !near(i) {
-			i++
-			continue
+	coarse := newBestPitches()
+	leaving := yLP4[:maxPitch>>2]
+	entering := yLP4[length>>2:][:len(leaving)]
+	for i, v := range xcorr[:len(leaving)] {
+		if v > 0 {
+			coarse.consider(v, SyyCoarse, i)
 		}
-		lo := i
-		for i < maxPitch>>1 && near(i) {
-			i++
-		}
-		run := xcorr[lo:i]
-		pitchXcorr32(xLP, y[lo:], run, length>>1, i-lo)
-		for k, sum := range run {
-			if sum < -1 {
-				run[k] = -1
-			}
+		SyyCoarse += float32(entering[i]*entering[i]) - float32(leaving[i]*leaving[i])
+		if SyyCoarse < 1 {
+			SyyCoarse = 1
 		}
 	}
-	findBestPitch32(xcorr, y, length>>1, maxPitch>>1, &bestPitch)
+	// Finer search with 2x decimation, only within two lags of the two
+	// coarse candidates. libopus sets every other correlation to zero, which
+	// find_best_pitch skips. The kernel sums each lag in index order, as
+	// celt_inner_prod does, but all of them at once.
+	near0, near1 := 2*coarse.lag[0], 2*coarse.lag[1]
+	if near0 > near1 {
+		near0, near1 = near1, near0
+	}
+	var lagArr [10]int
+	var sums [len(lagArr)]float32
+	lags := lagArr[:0]
+	for i := max(near0-2, 0); i <= near0+2 && i < maxPitch>>1; i++ {
+		lags = append(lags, i)
+	}
+	for i := max(near1-2, near0+3); i <= near1+2 && i < maxPitch>>1; i++ {
+		lags = append(lags, i)
+	}
+	kernels.LagProducts(xLP[:length>>1], y, lags, sums[:len(lags)])
+	clear(xcorr)
+	fine := newBestPitches()
+	at := 0
+	for k, i := range lags {
+		sum := sums[k]
+		if sum < -1 {
+			sum = -1
+		}
+		xcorr[i] = sum
+		SyyFine = slideEnergy(SyyFine, y, length>>1, at, i)
+		at = i
+		if sum > 0 {
+			fine.consider(sum, SyyFine, i)
+		}
+	}
+	bestPitch := fine.lag
 	// Refine by pseudo-interpolation.
 	offset := 0
 	if bestPitch[0] > 0 && bestPitch[0] < (maxPitch>>1)-1 {
@@ -243,7 +290,6 @@ func removeDoubling32(x []float32, maxPeriod, minPeriod, N, T0 int, prevPeriod i
 	prevPeriod /= 2
 	N /= 2
 	xs := x[maxPeriod:] // xs[-i] is x[maxPeriod-i]
-	at := func(i int) float32 { return x[maxPeriod+i] }
 	if T0 >= maxPeriod {
 		T0 = maxPeriod - 1
 	}
@@ -258,7 +304,7 @@ func removeDoubling32(x []float32, maxPeriod, minPeriod, N, T0 int, prevPeriod i
 	// depend only on T0, are all computed up front. lags holds them as
 	// offsets into x.
 	var t1s, t1bs [16]int
-	var lagArr [2 + 2*14]int
+	var lagArr [2 + 2*14 + 2]int
 	var sums [len(lagArr)]float32
 	lags := append(lagArr[:0], maxPeriod, maxPeriod-T0)
 	kEnd := 2
@@ -281,12 +327,25 @@ func removeDoubling32(x []float32, maxPeriod, minPeriod, N, T0 int, prevPeriod i
 		t1s[kEnd], t1bs[kEnd] = T1, T1b
 		lags = append(lags, maxPeriod-T1, maxPeriod-T1b)
 	}
+	// The final refinement needs the lags next to the chosen one, which is
+	// mostly T0. The kernel computes 16 lags as fast as one, so take T0's
+	// neighbours along unless they alone would need another pass.
+	around := len(lags)
+	if around%16 != 0 {
+		lags = append(lags, maxPeriod-T0-1, maxPeriod-T0+1)
+	}
 	kernels.LagProducts(xs[:N], x, lags, sums[:len(lags)])
 	xx, xy := sums[0], sums[1]
 	yyLookup[0] = xx
 	yy := xx
-	for i := 1; i <= maxPeriod; i++ {
-		yy = yy + float32(at(-i)*at(-i)) - float32(at(N-i)*at(N-i))
+	// The lags are at most maxLag: T0, or T0+T0/2 for the second lag of k=2.
+	// Lag i adds the sample before the window and drops its last one.
+	maxLag := max(T0, t1bs[2])
+	entering := x[maxPeriod-maxLag:][:maxLag]
+	leaving := x[maxPeriod+N-maxLag:][:maxLag]
+	for i := 1; i <= maxLag; i++ {
+		a, b := entering[maxLag-i], leaving[maxLag-i]
+		yy = yy + float32(a*a) - float32(b*b)
 		if yy < 0 {
 			yyLookup[i] = 0
 		} else {
@@ -344,11 +403,14 @@ func removeDoubling32(x []float32, maxPeriod, minPeriod, N, T0 int, prevPeriod i
 	} else {
 		pg = bestXY / (bestYY + 1)
 	}
-	// xcorr[k] is the correlation at lag T+k-1. The kernel's lag i starts
-	// at x[maxPeriod-T-1+i], so it yields them in reverse.
-	var rev [3]float32
-	pitchXcorr32(xs, x[maxPeriod-T-1:], rev[:], N, 3)
-	xcorr := [3]float32{rev[2], rev[1], rev[0]}
+	// xcorr[k] is the correlation at lag T+k-1.
+	var xcorr [3]float32
+	if T == T0 && around < len(lags) {
+		xcorr = [3]float32{sums[around+1], sums[1], sums[around]}
+	} else {
+		near := [3]int{maxPeriod - T + 1, maxPeriod - T, maxPeriod - T - 1}
+		kernels.LagProducts(xs[:N], x, near[:], xcorr[:])
+	}
 	offset := 0
 	if (xcorr[2] - xcorr[0]) > float32(0.7)*(xcorr[1]-xcorr[0]) {
 		offset = 1

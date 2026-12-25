@@ -1957,23 +1957,24 @@ func silkLPCInversePredGainQ12(aQ12 []int16, order int) int32 {
 
 		mult2Q := 32 - silkCLZ32(silkAbs32(rcMult1Q30))
 		rcMult2 := silkInverse32VarQ(rcMult1Q30, mult2Q+30)
-		for n := 0; n < (k+1)>>1; n++ {
-			tmp1 := aQA[n]
-			tmp2 := aQA[k-n-1]
-			tmp2RC := silkRShiftRound(int64(tmp2)*int64(rcQ31), 31)
-			v1 := int64(silkSUBSAT32(tmp1, tmp2RC)) * int64(rcMult2)
-			v1 = silkRShiftRound64(v1, mult2Q)
-			if v1 > math.MaxInt32 || v1 < math.MinInt32 {
+		// rcMult1Q30 is at least 1<<18 here, so mult2Q is above 1 and both
+		// rounding shifts have the general form of silk_RSHIFT_ROUND64.
+		sh := uint(mult2Q-1) & 63
+		rc, mult := int64(rcQ31), int64(rcMult2)
+		lo, hi := aQA[:(k+1)>>1], aQA[k>>1:k]
+		hi = hi[:len(lo)]
+		for n, tmp1 := range lo {
+			m := len(lo) - 1 - n
+			tmp2 := hi[m]
+			v1 := int64(silkSUBSAT32(tmp1, int32((int64(tmp2)*rc>>30+1)>>1))) * mult
+			v1 = (v1>>sh + 1) >> 1
+			v2 := int64(silkSUBSAT32(tmp2, int32((int64(tmp1)*rc>>30+1)>>1))) * mult
+			v2 = (v2>>sh + 1) >> 1
+			if v1 != int64(int32(v1)) || v2 != int64(int32(v2)) {
 				return 0
 			}
-			tmp1RC := silkRShiftRound(int64(tmp1)*int64(rcQ31), 31)
-			v2 := int64(silkSUBSAT32(tmp2, tmp1RC)) * int64(rcMult2)
-			v2 = silkRShiftRound64(v2, mult2Q)
-			if v2 > math.MaxInt32 || v2 < math.MinInt32 {
-				return 0
-			}
-			aQA[n] = int32(v1)
-			aQA[k-n-1] = int32(v2)
+			lo[n] = int32(v1)
+			hi[m] = int32(v2)
 		}
 	}
 	if aQA[0] > aLimitQ24 || aQA[0] < -aLimitQ24 {
@@ -1986,16 +1987,6 @@ func silkLPCInversePredGainQ12(aQ12 []int16, order int) int32 {
 		return 0
 	}
 	return invGainQ30
-}
-
-func silkRShiftRound64(v int64, shift int) int64 {
-	if shift <= 0 {
-		return v
-	}
-	if shift == 1 {
-		return (v >> 1) + (v & 1)
-	}
-	return ((v >> (shift - 1)) + 1) >> 1
 }
 
 func silkSMULWW(a, b int32) int32 {
@@ -2106,11 +2097,8 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 
 	// Shell-decode each full block.
 	for i := 0; i < iter; i++ {
-		blockStart := i * shellCodecFrameLength
 		if sumPulses[i] > 0 {
-			var tmpBuf [shellCodecFrameLength]int16
-			d.shellDecode(dec, tmpBuf[:], sumPulses[i], shellCodecFrameLength)
-			copy(pulses[blockStart:blockStart+shellCodecFrameLength], tmpBuf[:])
+			shellDecode(dec, (*[shellCodecFrameLength]int16)(pulses[i*shellCodecFrameLength:]), sumPulses[i])
 		}
 	}
 
@@ -2143,51 +2131,77 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 	return pulses[:frameLen]
 }
 
-// shellDecode decodes 16 pulse values using the silk_shell_decoder algorithm.
-func (d *Decoder) shellDecode(dec *entcode.Decoder, pulses []int16, n int, available int) {
-	if n <= 0 || available <= 0 {
+// shellDecode is silk_shell_decoder: it distributes total pulses (1..16) over
+// the zeroed block p. The counts are split top down, the left half of every
+// range before its right half; empty ranges have no symbols.
+func shellDecode(dec *entcode.Decoder, p *[shellCodecFrameLength]int16, total int) {
+	if total == 1 {
+		shellDecodeOne(dec, p[:], silkShellSingle[:])
 		return
 	}
-	buf := make([]int16, shellCodecFrameLength)
+	n := shellSplit(dec, &silkShellCodeTable3, total)
+	shellDecode8(dec, (*[8]int16)(p[:8]), n)
+	shellDecode8(dec, (*[8]int16)(p[8:]), total-n)
+}
 
-	splitDecode := func(p0, p1 *int16, total int, table []uint8) {
-		if total <= 0 {
-			*p0 = 0
-			*p1 = 0
-			return
+func shellDecode8(dec *entcode.Decoder, p *[8]int16, total int) {
+	if total <= 1 {
+		if total == 1 {
+			shellDecodeOne(dec, p[:], silkShellSingle[1:])
 		}
-		if total > 16 {
-			total = 16
+		return
+	}
+	n := shellSplit(dec, &silkShellCodeTable2, total)
+	shellDecode4(dec, (*[4]int16)(p[:4]), n)
+	shellDecode4(dec, (*[4]int16)(p[4:]), total-n)
+}
+
+func shellDecode4(dec *entcode.Decoder, p *[4]int16, total int) {
+	if total <= 1 {
+		if total == 1 {
+			shellDecodeOne(dec, p[:], silkShellSingle[2:])
 		}
-		off := int(silkShellCodeTableOffsets[total])
-		sym := dec.DecodeIcdf(table[off:off+total+1], 8)
-		*p0 = int16(sym)
-		*p1 = int16(total) - int16(sym)
+		return
 	}
+	n := shellSplit(dec, &silkShellCodeTable1, total)
+	shellDecode2(dec, (*[2]int16)(p[:2]), n)
+	shellDecode2(dec, (*[2]int16)(p[2:]), total-n)
+}
 
-	var p3 [2]int16
-	var p2 [4]int16
-	var p1 [8]int16
-
-	splitDecode(&p3[0], &p3[1], n, silkShellCodeTable3[:])
-	splitDecode(&p2[0], &p2[1], int(p3[0]), silkShellCodeTable2[:])
-	splitDecode(&p1[0], &p1[1], int(p2[0]), silkShellCodeTable1[:])
-	splitDecode(&buf[0], &buf[1], int(p1[0]), silkShellCodeTable0[:])
-	splitDecode(&buf[2], &buf[3], int(p1[1]), silkShellCodeTable0[:])
-	splitDecode(&p1[2], &p1[3], int(p2[1]), silkShellCodeTable1[:])
-	splitDecode(&buf[4], &buf[5], int(p1[2]), silkShellCodeTable0[:])
-	splitDecode(&buf[6], &buf[7], int(p1[3]), silkShellCodeTable0[:])
-	splitDecode(&p2[2], &p2[3], int(p3[1]), silkShellCodeTable2[:])
-	splitDecode(&p1[4], &p1[5], int(p2[2]), silkShellCodeTable1[:])
-	splitDecode(&buf[8], &buf[9], int(p1[4]), silkShellCodeTable0[:])
-	splitDecode(&buf[10], &buf[11], int(p1[5]), silkShellCodeTable0[:])
-	splitDecode(&p1[6], &p1[7], int(p2[3]), silkShellCodeTable1[:])
-	splitDecode(&buf[12], &buf[13], int(p1[6]), silkShellCodeTable0[:])
-	splitDecode(&buf[14], &buf[15], int(p1[7]), silkShellCodeTable0[:])
-
-	for i := 0; i < available && i < shellCodecFrameLength; i++ {
-		pulses[i] = buf[i]
+func shellDecode2(dec *entcode.Decoder, p *[2]int16, total int) {
+	n := total
+	switch total {
+	case 0:
+		return
+	case 1:
+		n = dec.DecodeIcdf2(silkShellSingle[3], 8)
+	default:
+		n = shellSplit(dec, &silkShellCodeTable0, total)
 	}
+	p[0], p[1] = int16(n), int16(total-n)
+}
+
+// shellSplit decodes how many of total pulses are in the left half.
+func shellSplit(dec *entcode.Decoder, table *[152]uint8, total int) int {
+	off := int(silkShellCodeTableOffsets[total])
+	return dec.DecodeIcdf(table[off:off+total+1], 8)
+}
+
+// silkShellSingle are the probabilities of a single pulse being in the right
+// half of a range of 16, 8, 4 and 2: the rows for one pulse of the tables.
+var silkShellSingle = [4]uint8{
+	silkShellCodeTable3[0], silkShellCodeTable2[0], silkShellCodeTable1[0], silkShellCodeTable0[0],
+}
+
+// shellDecodeOne places a single pulse in the zeroed range p of 1<<len(prob)
+// samples. Every split has a symbol, of two values, so the position is found
+// without branches on it.
+func shellDecodeOne(dec *entcode.Decoder, p []int16, prob []uint8) {
+	pos := 0
+	for _, q := range prob {
+		pos = 2*pos + 1 - dec.DecodeIcdf2(q, 8)
+	}
+	p[pos] = 1
 }
 
 // decodeSigns decodes signs for non-zero pulses.
@@ -2217,17 +2231,21 @@ func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, si
 		}
 		icdfVal := silkSignICDF[signRow][col]
 
-		blockStart := i * shellCodecFrameLength
-		end := blockStart + shellCodecFrameLength
-		if end > frameLen {
-			end = frameLen
+		// Which pulses are zero is hard to predict, so their positions are
+		// collected without branches.
+		block := pulses[i*shellCodecFrameLength:]
+		block = block[:min(len(block), shellCodecFrameLength)]
+		var idx [shellCodecFrameLength]uint8
+		n := 0
+		for k, p := range block {
+			idx[n&(shellCodecFrameLength-1)] = uint8(k)
+			n += int(uint16(p|-p) >> 15)
 		}
-		for k := blockStart; k < end; k++ {
-			if p := pulses[k]; p != 0 {
-				// Symbol 0 makes the pulse negative.
-				m := int16(dec.DecodeIcdf2(icdfVal, 8)) - 1
-				pulses[k] = (p ^ m) - m
-			}
+		for _, k := range idx[:n] {
+			// Symbol 0 makes the pulse negative.
+			m := int16(dec.DecodeIcdf2(icdfVal, 8)) - 1
+			p := &block[k&(shellCodecFrameLength-1)]
+			*p = (*p ^ m) - m
 		}
 	}
 }
@@ -2292,7 +2310,7 @@ func silkDIV32VarQ(a32, b32 int32, qres int) int32 {
 	a32Nrm := a32 << aHeadrm
 	bHeadrm := silkCLZ32(silkAbs32(b32)) - 1
 	b32Nrm := b32 << bHeadrm
-	b32Inv := int32((math.MaxInt32 >> 2) / int(b32Nrm>>16))
+	b32Inv := (math.MaxInt32 >> 2) / (b32Nrm >> 16)
 	result := silkSMULWB(a32Nrm, int16(b32Inv))
 	a32Nrm = a32Nrm - (silkSMMUL(b32Nrm, result) << 3)
 	result = silkSMLAWB(result, a32Nrm, int16(b32Inv))
@@ -2309,7 +2327,7 @@ func silkDIV32VarQ(a32, b32 int32, qres int) int32 {
 func silkInverse32VarQ(b32 int32, qres int) int32 {
 	bHeadrm := silkCLZ32(silkAbs32(b32)) - 1
 	b32Nrm := b32 << bHeadrm
-	b32Inv := int32((math.MaxInt32 >> 2) / int(b32Nrm>>16))
+	b32Inv := (math.MaxInt32 >> 2) / (b32Nrm >> 16)
 	result := b32Inv << 16
 	errQ32 := ((int32(1) << 29) - silkSMULWB(b32Nrm, int16(b32Inv))) << 3
 	result = silkSMLAWW(result, errQ32, b32Inv)

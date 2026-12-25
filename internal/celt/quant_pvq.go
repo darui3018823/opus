@@ -535,6 +535,35 @@ func stereoSplit(X, Y []float32, n int) {
 	}
 }
 
+// thetaSplit is what a coded angle step means for a band split: the angle
+// (16384 is pi/2), its cosine and sine, and log2 of its tangent in Q11.
+type thetaSplit struct {
+	theta, imid, iside, log2Tan int16
+}
+
+// thetaSplits holds the steps 0..qn of every resolution qn that computeQn
+// returns, from thetaRow[qn/2] on.
+var thetaRow, thetaSplits = func() (row [129]uint16, splits []thetaSplit) {
+	for qb := 1 << bitres >> 1; qb <= 8<<bitres; qb++ {
+		qn := thetaSteps(qb)
+		if row[qn/2] != 0 || qn == thetaSteps(1<<bitres>>1) && len(splits) > 0 {
+			continue
+		}
+		row[qn/2] = uint16(len(splits))
+		for i := 0; i <= qn; i++ {
+			theta := i * 16384 / qn
+			t := thetaSplit{theta: int16(theta)}
+			if i > 0 && i < qn {
+				imid, iside := bitexactCos(int16(theta)), bitexactCos(int16(16384-theta))
+				t.imid, t.iside = int16(imid), int16(iside)
+				t.log2Tan = int16(bitexactLog2Tan(iside, imid))
+			}
+			splits = append(splits, t)
+		}
+	}
+	return
+}()
+
 type splitResult struct {
 	inv, imid, iside, delta, itheta, qalloc int
 }
@@ -565,6 +594,7 @@ func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, st
 	}
 
 	tell := ctx.tellFrac()
+	var split *thetaSplit
 	itheta := 0
 	inv := 0
 	if qn != 1 {
@@ -666,7 +696,8 @@ func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, st
 				ctx.dec.DecodeUpdate(uint32(fl), uint32(fl+fs), uint32(ft))
 			}
 		}
-		itheta = int(uint32(itheta) * 16384 / uint32(qn))
+		split = &thetaSplits[int(thetaRow[uint(qn>>1)%uint(len(thetaRow))])+itheta]
+		itheta = int(split.theta)
 		if encode && stereo {
 			if itheta == 0 {
 				intensityStereo(ctx, X, Y, n)
@@ -712,9 +743,8 @@ func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, st
 		*fill &= ((1 << uint(B)) - 1) << uint(B)
 		delta = 16384
 	default:
-		imid = bitexactCos(int16(itheta))
-		iside = bitexactCos(int16(16384 - itheta))
-		delta = fracMul16((n-1)<<7, bitexactLog2Tan(iside, imid))
+		imid, iside = int(split.imid), int(split.iside)
+		delta = fracMul16((n-1)<<7, int(split.log2Tan))
 	}
 	if qabDebug {
 		qabTheta = append(qabTheta, [6]int{i, n, qn, itheta, qalloc, ctx.dec.TellFrac()})
@@ -738,10 +768,13 @@ func computeQn(n, b, offset, pulseCap int, stereo bool) int {
 	if qb < (1 << bitres >> 1) {
 		qn = 1
 	} else {
-		qn = int(exp2Table8[qb&0x7]) >> uint(14-(qb>>bitres))
-		qn = (qn + 1) >> 1 << 1
+		qn = thetaSteps(qb)
 	}
 	return qn
+}
+
+func thetaSteps(qb int) int {
+	return (int(exp2Table8[qb&0x7])>>(uint(14-(qb>>bitres))&63) + 1) >> 1 << 1
 }
 
 func quantBandN1(ctx *bandCtx, X, Y, lowbandOut []float32) uint {

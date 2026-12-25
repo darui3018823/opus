@@ -612,7 +612,7 @@ func computeAllocationShared(
 		totalN0 := int(EBands48000[codedBands]) - int(EBands48000[start])
 		percoeff := 0
 		if totalN0 > 0 && left > 0 {
-			percoeff = left / totalN0
+			percoeff = int(uint32(left) / uint32(totalN0))
 		}
 		leftRem := left - totalN0*percoeff
 		bandN0start := int(EBands48000[j]) - int(EBands48000[start])
@@ -718,7 +718,7 @@ func computeAllocationShared(
 		totalN0 := int(EBands48000[codedBands]) - int(EBands48000[start])
 		percoeff := 0
 		if totalN0 > 0 && left > 0 {
-			percoeff = left / totalN0
+			percoeff = int(uint32(left) / uint32(totalN0))
 		}
 		left -= totalN0 * percoeff
 		if allocDebug {
@@ -786,7 +786,7 @@ func computeAllocationShared(
 				fb = 0
 			}
 			if den > 0 {
-				fb = fb / den >> 3 // divide by den then >>BITRES
+				fb = int(uint32(fb)/uint32(den)) >> 3 // divide by den then >>BITRES
 			} else {
 				fb = 0
 			}

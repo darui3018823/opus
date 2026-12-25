@@ -71,24 +71,12 @@ func bitexactLog2Tan(isin, icos int) int {
 		fracMul16(icos, fracMul16(icos, -2597)+7932)
 }
 
-// isqrt32 matches libopus isqrt32 (mathops.c).
+// isqrt32 is libopus isqrt32 (mathops.c), the integer square root. A
+// float64 holds every uint32, and sqrt is correctly rounded: the root of a
+// value that is not a square is at least 2^-18 below the next integer, far
+// more than the rounding, so truncation gives the floor.
 func isqrt32(val uint32) int {
-	g := uint32(0)
-	bshift := (entcode.ILog(val) - 1) >> 1
-	b := uint32(1) << uint(bshift)
-	for {
-		t := ((g << 1) + b) << uint(bshift)
-		if t <= val {
-			g += b
-			val -= t
-		}
-		b >>= 1
-		bshift--
-		if bshift < 0 {
-			break
-		}
-	}
-	return int(g)
+	return int(math.Sqrt(float64(val)))
 }
 
 // celtCosNorm matches the float build's celt_cos_norm macro. The argument and
@@ -289,7 +277,7 @@ func expRotation(X []float32, length, dir, stride, k, spread int, rc *rotationCa
 	spreadFactor := [3]int{15, 10, 5}
 	p := rc.lookup(length, stride, spreadFactor[spread-1]*k)
 	c, s, stride2 := p.c, p.s, int(p.stride2)
-	ln := length / stride
+	ln := int(uint32(length) / uint32(stride))
 	if dir < 0 {
 		if stride2 != 0 {
 			for i := 0; i < stride; i++ {
@@ -317,7 +305,7 @@ func extractCollapseMask(iy []int32, n, b int) uint {
 	if b <= 1 {
 		return 1
 	}
-	n0 := n / b
+	n0 := int(uint32(n) / uint32(b))
 	var mask uint
 	for i := 0; i < b; i++ {
 		var tmp int32
@@ -678,7 +666,7 @@ func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, st
 				ctx.dec.DecodeUpdate(uint32(fl), uint32(fl+fs), uint32(ft))
 			}
 		}
-		itheta = itheta * 16384 / qn
+		itheta = int(uint32(itheta) * 16384 / uint32(qn))
 		if encode && stereo {
 			if itheta == 0 {
 				intensityStereo(ctx, X, Y, n)
@@ -739,7 +727,7 @@ func computeQn(n, b, offset, pulseCap int, stereo bool) int {
 	if stereo && n == 2 {
 		n2--
 	}
-	qb := (b + n2*offset) / n2
+	qb := int(int32(b+n2*offset) / int32(n2))
 	if v := b - pulseCap - (4 << bitres); v < qb {
 		qb = v
 	}
@@ -934,7 +922,7 @@ func quantBand(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int
 	longBlocks := boolToInt(B0 == 1)
 	var cm uint
 
-	nB = nB / B
+	nB = int(uint32(nB) / uint32(B))
 
 	if n == 1 {
 		return quantBandN1(ctx, X, nil, lowbandOut)
@@ -1308,7 +1296,7 @@ func quantAllBandsImpl(encode bool, enc *entcode.Encoder, dec *entcode.Decoder, 
 		ctx.remainingBits = remainingBits
 		var b int
 		if i <= codedBands-1 {
-			currBalance := balance / min(3, codedBands-i)
+			currBalance := int(int32(balance) / int32(min(3, codedBands-i)))
 			b = pulses[i] + currBalance
 			if b > remainingBits+1 {
 				b = remainingBits + 1

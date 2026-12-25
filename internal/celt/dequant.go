@@ -198,7 +198,12 @@ func decodeBandStereo(ctx *bandDecoder, X, Y []float32, b, B int, lowband []floa
 			if rebalance > 3<<bitres && itheta != 0 {
 				sbits += rebalance - (3 << bitres)
 			}
-			cm |= decodeBand(ctx, Y, sbits, B, nil, lm, nil, side, nil, fill>>B)
+			if itheta == 0 {
+				// No side: Y gets neither bits nor a fold.
+				clear(Y)
+			} else {
+				cm |= decodeBand(ctx, Y, sbits, B, nil, lm, nil, side, nil, fill>>B)
+			}
 		} else {
 			cm = decodeBand(ctx, Y, sbits, B, nil, lm, nil, side, nil, fill>>B)
 			rebalance = sbits - (rebalance - ctx.remainingBits)
@@ -207,7 +212,13 @@ func decodeBandStereo(ctx *bandDecoder, X, Y []float32, b, B int, lowband []floa
 			}
 			cm |= decodeBand(ctx, X, mbits, B, lowband, lm, out, 1, scratch, fill)
 		}
-		stereoMerge(X, Y, float64(mid), n)
+		if itheta == 0 {
+			// stereo_merge with the energies xp = side = 0.
+			g := float32(1 / float32(math.Sqrt(float64(mid*mid))))
+			kernels.StereoMerge(X, Y, mid, g, g)
+		} else {
+			stereoMerge(X, Y, float64(mid), n)
+		}
 	}
 	if inv {
 		for j, y := range Y {
@@ -398,8 +409,11 @@ func decodeAllBands(dec *entcode.Decoder, start, end int, X, Y []float32,
 	}
 	normOffset := M * int(EBands48000[start])
 	normLen := max(M*int(EBands48000[nbEBands-1])-normOffset, 0)
-	norm := zeroedFloat32(&qs.norm, C*normLen)
-	scratch := zeroedFloat32(&qs.scratch, M*int(EBands48000[nbEBands]))
+	// Not cleared: a band only folds from bins that earlier bands of the
+	// frame, or specialHybridFolding, have written.
+	qs.norm = growFloat32(qs.norm, C*normLen)
+	qs.scratch = growFloat32(qs.scratch, M*int(EBands48000[nbEBands]))
+	norm, scratch := qs.norm, qs.scratch
 
 	ctx := &bandDecoder{
 		dec:        dec,

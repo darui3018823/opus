@@ -95,6 +95,23 @@ func (e *Encoder) trackPeakSignalEnergy(pcm []float64, isSilence bool, analysis 
 	e.peakSignalEnergy = decayed
 }
 
+// nearPeakEnergy reports whether the frame energy times gain is less than the
+// pseudo SNR threshold below peak.
+func nearPeakEnergy(pcm []float64, peak, gain float32) bool {
+	// An estimate clearly on one side settles the comparison: it is within
+	// 0.2% of the exact energy.
+	if sum := kernels.EnergyEstimate64(pcm); sum > 1e-20 && sum < 1e20 {
+		level := float32(dtxPseudoSNRThreshold) * gain * (sum / float32(len(pcm)))
+		if peak < 0.99*level {
+			return true
+		}
+		if peak > 1.01*level {
+			return false
+		}
+	}
+	return peak < float32(float32(dtxPseudoSNRThreshold)*float32(gain*frameEnergy(pcm)))
+}
+
 // frameActivity is the per-frame voice activity decision of
 // opus_encode_frame_native (VAD_NO_DECISION when neither applies; SILK's
 // signal type fills it in after the SILK encode).
@@ -107,14 +124,14 @@ func (e *Encoder) frameActivity(pcm []float64, isSilence bool, analysis celt.Ana
 			return silk.VADActivity
 		}
 		// Mark as active if this noise frame is sufficiently loud.
-		if e.peakSignalEnergy < float32(float32(dtxPseudoSNRThreshold)*frameEnergy(pcm)) {
+		if nearPeakEnergy(pcm, e.peakSignalEnergy, 1) {
 			return silk.VADActivity
 		}
 		return silk.VADNoActivity
 	case mode == framing.ModeCELTOnly:
 		// Boosting peak energy a bit because we didn't just average the
 		// active frames.
-		if e.peakSignalEnergy < float32(float32(dtxPseudoSNRThreshold)*float32(float32(0.5)*frameEnergy(pcm))) {
+		if nearPeakEnergy(pcm, e.peakSignalEnergy, 0.5) {
 			return silk.VADActivity
 		}
 		return silk.VADNoActivity

@@ -67,6 +67,8 @@ func scaleArch(dst, src []float32, g float32) int { return 0 }
 
 func scaleInt32Arch(dst []float32, src []int32, g float32) int { return 0 }
 
+func sum32Arch(dst, a, b []float32) int { return 0 }
+
 func i16ToF32Arch(dst []float32, src []int16) int { return 0 }
 
 func interleaveI16Arch(dst []float32, l, r []int16) int { return 0 }
@@ -93,6 +95,10 @@ func lagProductsArch(x, y []float32, lags []int, sums []float32) int { return 0 
 
 func lagProducts64Arch(x, y []float32, groups int, sums []float64) int { return 0 }
 
+func transientForwardArch(t *TransientForward, a, b, tmpA, tmpB []float32, decay float32, x []float32, lagEnd int) int {
+	return 0
+}
+
 func lpcResidual32Arch(dst, s, coef []float32) int { return 0 }
 
 func halfBand2Arch(dst, src []float32, add bool) int { return 0 }
@@ -102,6 +108,8 @@ func firInPlace32Arch(x, coef []float32) int { return 0 }
 func maxAbs64Arch(x []float64) (int, float32) { return 0, 0 }
 
 func energy64Arch(x []float64) (int, float32) { return 0, 0 }
+
+func absSum32Arch(x []float32) (int, float32) { return 0, 0 }
 
 func nlsfSearchArch(s *NLSFSearch, shape *NLSFShape, order int) (int32, int) {
 	return nlsfSearchGeneric(s, shape, order)
@@ -128,3 +136,27 @@ func pvqPulsesArch(s *PVQSearch, iy []int32) bool { return false }
 func countBelowArch(x []float32, scale float32, n *[3]int) int { return 0 }
 
 func downmixClampArch(dst []float32, src []float64, stereo bool) int { return 0 }
+
+func preEmphasisArch(dst []float32, src []float64, coef float32, mem *float32) int { return 0 }
+
+func preEmphasisStereoArch(left, right []float32, src []float64, coef float32, mem *[2]float32) int {
+	return 0
+}
+
+func dcRejectStereoArch(dst, src []float64, coef, rest, tiny float32, m *[2]float32) int { return 0 }
+
+func stereoEnergiesArch(src []float64, sums *[4]float32) int { return 0 }
+
+func mdctFoldArch(f, in, w []float32, n int) bool { return false }
+
+func absSumRowsArch(rows *[5][176]float32, blocks int, sums *[5]float32) bool { return false }
+
+func gain64Arch(x []float64, g float32) int { return 0 }
+
+func biquadStereoArch(dst, src []float64, coef *[6]float32, s *[4]float32) int { return 0 }
+
+func dotEstimateArch(x, y []float32, sums *[2]float32) int { return 0 }
+
+func stereoAbsEstimateArch(l, r []float32, sums *[2]float32) int { return 0 }
+
+func mul32Arch(dst, a, b []float32) int { return 0 }

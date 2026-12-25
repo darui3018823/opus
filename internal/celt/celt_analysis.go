@@ -173,28 +173,33 @@ func patchTransientDecision(newE, oldE []float64, stride, start, end, C int, thr
 	if end-1 <= from {
 		return false
 	}
-	spreadOld := make([]float64, end)
+	var spreadArr [32]float64
+	spreadOld := spreadArr[:]
+	if end > len(spreadArr) {
+		spreadOld = make([]float64, end)
+	}
+	spreadOld = spreadOld[:end]
 	if C == 1 {
 		spreadOld[start] = oldE[start]
 		for i := start + 1; i < end; i++ {
-			spreadOld[i] = math.Max(spreadOld[i-1]-1.0, oldE[i])
+			spreadOld[i] = max(spreadOld[i-1]-1.0, oldE[i])
 		}
 	} else {
-		spreadOld[start] = math.Max(oldE[start], oldE[stride+start])
+		spreadOld[start] = max(oldE[start], oldE[stride+start])
 		for i := start + 1; i < end; i++ {
-			spreadOld[i] = math.Max(spreadOld[i-1]-1.0,
-				math.Max(oldE[i], oldE[stride+i]))
+			spreadOld[i] = max(spreadOld[i-1]-1.0,
+				max(oldE[i], oldE[stride+i]))
 		}
 	}
 	for i := end - 2; i >= start; i-- {
-		spreadOld[i] = math.Max(spreadOld[i], spreadOld[i+1]-1.0)
+		spreadOld[i] = max(spreadOld[i], spreadOld[i+1]-1.0)
 	}
 	var meanDiff float64
 	for c := 0; c < C; c++ {
 		for i := from; i < end-1; i++ {
-			x1 := math.Max(0, newE[i+c*stride])
-			x2 := math.Max(0, spreadOld[i])
-			meanDiff += math.Max(0, x1-x2)
+			x1 := max(0, newE[i+c*stride])
+			x2 := max(0, spreadOld[i])
+			meanDiff += max(0, x1-x2)
 		}
 	}
 	meanDiff /= float64(C * (end - 1 - from))
@@ -212,6 +217,26 @@ func stereoAnalysis(X []float32, frameLen, lm int) bool {
 	// opus_val32 is float in the float build: every sum, the 0.707107
 	// scaling and both products are float32 operations, in libopus order.
 	const epsilon = float32(1e-15)
+	thetas := 13
+	// We don't need thetas for the lower bands with LM<=1.
+	if lm <= 1 {
+		thetas -= 8
+	}
+	w := int(EBands48000[13]) << uint(lm+1)
+	// The sums only decide which side is larger, so estimates settle it
+	// unless they lie close together: both the estimates and the serial sums
+	// below have w additions, so they differ by less than w*2^-23 < 2^-14.
+	n := w / 2
+	estLR, estMS := kernels.StereoAbsEstimate(X[:n], X[frameLen:][:n])
+	dual, joint := float32(w+thetas)*(float32(0.707107)*estMS), float32(w)*estLR
+	if joint > 1e-9 {
+		if dual > joint*(1+1.0/1024) {
+			return true
+		}
+		if dual < joint*(1-1.0/1024) {
+			return false
+		}
+	}
 	sumLR := epsilon
 	sumMS := epsilon
 	abs32 := func(v float32) float32 { return float32(math.Abs(float64(v))) }
@@ -226,12 +251,6 @@ func stereoAnalysis(X []float32, frameLen, lm int) bool {
 		}
 	}
 	sumMS = float32(0.707107) * sumMS // MULT16_32_Q15(QCONST16(0.707107f, 15), sumMS)
-	thetas := 13
-	// We don't need thetas for the lower bands with LM<=1.
-	if lm <= 1 {
-		thetas -= 8
-	}
-	w := int(EBands48000[13]) << uint(lm+1)
 	return float32(w+thetas)*sumMS > float32(w)*sumLR
 }
 
@@ -502,18 +521,13 @@ func tfBandMetric32(lv *[tfMaxLevels][maxPVQN]float32, x []float32, N, lm int, i
 		prev = dst
 		n++
 	}
-	var sums [tfMaxLevels]float32
-	l1Sums(lv, n, N, &sums)
-	bestL1 := float32(0)
-	bestLevel := 0
-	for s := 0; s < n; s++ {
-		l1 := sums[s]
-		L1 := l1 + float32(float32(float32(bArg[s])*bias)*l1)
-		if s == 0 || L1 < bestL1 {
-			bestL1 = L1
-			bestLevel = level[s]
-		}
+	sums, estimated := kernels.AbsSumEstimates(lv, N)
+	best, sure := bestTFLevel(&sums, &bArg, n, bias)
+	if !estimated || !sure {
+		l1Sums(lv, n, N, &sums)
+		best, _ = bestTFLevel(&sums, &bArg, n, bias)
 	}
+	bestLevel := level[best]
 	var m int
 	if isTransient {
 		m = 2 * bestLevel
@@ -524,6 +538,30 @@ func tfBandMetric32(lv *[tfMaxLevels][maxPVQN]float32, x []float32, N, lm int, i
 		m--
 	}
 	return m
+}
+
+// bestTFLevel applies l1_metric's bias to the first n sums and returns the
+// first slot with the smallest result. sure means that it stays the smallest
+// if every sum changes by up to 2^-14 of itself: serial and estimated sums of
+// up to maxPVQN terms differ by less than maxPVQN*2^-23 < 2^-15 of the sum,
+// and the bias's roundings add a few 2^-24.
+func bestTFLevel(sums *[tfMaxLevels]float32, bArg *[tfMaxLevels]int, n int, bias float32) (best int, sure bool) {
+	var l1 [tfMaxLevels]float32
+	for s := 0; s < n; s++ {
+		l1[s] = sums[s] + float32(float32(float32(bArg[s])*bias)*sums[s])
+		if l1[s] < l1[best] {
+			best = s
+		}
+	}
+	limit := l1[best] * (1 + 1.0/4096)
+	sure = true
+	for s := 0; s < n; s++ {
+		// A NaN makes the result unsure, and so does a zero minimum.
+		if s != best && !(l1[s] > limit) {
+			sure = false
+		}
+	}
+	return best, sure
 }
 
 // l1Sums sets sums[s] to the float32 sum of |lv[s][j]| for j < N, added in

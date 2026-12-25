@@ -53,3 +53,15 @@ func DownmixClamp(dst []float32, src []float64, stereo bool) {
 		dst[i] = v
 	}
 }
+
+// AbsSumEstimates returns about the sums of the magnitudes of the first n
+// values of each row. ok is false if this CPU or n, which must be a multiple
+// of 8, has no fast version. The bound on the error and the caveats are
+// EnergyEstimate64's.
+func AbsSumEstimates(rows *[5][176]float32, n int) (sums [5]float32, ok bool) {
+	if n <= 0 || n > len(rows[0]) || n%8 != 0 {
+		return sums, false
+	}
+	ok = absSumRowsArch(rows, n/8, &sums)
+	return sums, ok
+}

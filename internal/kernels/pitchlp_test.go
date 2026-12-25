@@ -90,3 +90,28 @@ func TestEnergyEstimate64IsClose(t *testing.T) {
 		}
 	})
 }
+
+func TestAbsSumEstimate32IsClose(t *testing.T) { runTrials(t, 55, 300, checkAbsSumEstimate32) }
+
+func checkAbsSumEstimate32(t *testing.T, r *rand.Rand, trial int) {
+	// Guard samples around x show reads outside of it.
+	buf := make([]float32, r.Intn(1000)+2)
+	for i := range buf {
+		buf[i] = float32(math.NaN())
+	}
+	x := buf[1 : len(buf)-1]
+	var want float32
+	for i := range x {
+		x[i] = float32(r.Intn(2001)-1000) / 7
+		want += fabs32(x[i])
+	}
+	if got := AbsSumEstimate32(x); got > want*1.0002 || got < want*0.9998 || got != got {
+		t.Fatalf("trial %d n %d: got %v want about %v", trial, len(x), got, want)
+	}
+	if len(x) > 0 {
+		x[r.Intn(len(x))] = float32(math.NaN())
+		if got := AbsSumEstimate32(x); got == got {
+			t.Fatalf("NaN lost: got %v", got)
+		}
+	}
+}

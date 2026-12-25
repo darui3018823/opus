@@ -130,6 +130,30 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 	short := func(name string, fn func()) { t.Helper(); mustPanic(t, name, fn) }
 
 	short("Scale", func() { Scale(f(7), f(8), 1) })
+	d := func(n int) []float64 { return make([]float64, n) }
+	short("MDCTFold f", func() { MDCTFold(f(31), f(48), f(16), 32) })
+	short("MDCTFold in", func() { MDCTFold(f(32), f(47), f(16), 32) })
+	short("MDCTFold n", func() { MDCTFold(f(12), f(28), f(16), 12) })
+	short("PreEmphasis", func() { PreEmphasis(f(8), d(7), 0.5, 0) })
+	short("PreEmphasisStereo right", func() { PreEmphasisStereo(f(8), f(7), d(16), 0.5, [2]float32{}) })
+	short("PreEmphasisStereo src", func() { PreEmphasisStereo(f(8), f(8), d(15), 0.5, [2]float32{}) })
+	short("BiquadStereo", func() { BiquadStereo(d(7), d(8), [3]float32{}, [2]float32{}, 0, new([4]float32)) })
+	short("DCRejectStereo", func() { DCRejectStereo(d(7), d(8), 0.5, 0, [2]float32{}) })
+	short("Mul32 a", func() { Mul32(f(8), f(7), f(8)) })
+	short("Mul32 b", func() { Mul32(f(8), f(8), f(7)) })
+	short("DotEstimate32", func() { DotEstimate32(f(8), f(7)) })
+	short("StereoAbsEstimate", func() { StereoAbsEstimate(f(8), f(7)) })
+	short("Sum32 a", func() { Sum32(f(8), f(7), f(8)) })
+	short("Sum32 b", func() { Sum32(f(8), f(8), f(7)) })
+	transient := func(a, b, tmpA, tmpB, x, lagEnd int) func() {
+		return func() { new(TransientForward).Run(f(a), f(b), f(tmpA), f(tmpB), 0.5, f(x), lagEnd) }
+	}
+	transient(64, 64, 32, 32, 128, 64)()
+	short("TransientForward a", transient(63, 64, 32, 32, 128, 64))
+	short("TransientForward b", transient(64, 63, 32, 32, 128, 64))
+	short("TransientForward tmpB", transient(64, 64, 32, 31, 128, 64))
+	short("TransientForward x", transient(64, 64, 32, 32, 127, 64))
+	short("TransientForward lagEnd", transient(64, 64, 32, 32, 128, -1))
 	short("ScaleInt32", func() { ScaleInt32(f(7), make([]int32, 8), 1) })
 	short("Int16ToFloat32", func() { Int16ToFloat32(f(7), make([]int16, 8)) })
 	short("InterleaveInt16 dst", func() { InterleaveInt16(f(15), make([]int16, 8), make([]int16, 8)) })

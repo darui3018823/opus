@@ -199,3 +199,49 @@ func mdctPostGeneric(out, fout, trig []float32, n4, from int) {
 		out[2*n4-1-2*i] = float32(fr*t1) + float32(fi*t0)
 	}
 }
+
+// MDCTFold is clt_mdct_forward's "window, shuffle, fold" step: it folds the
+// n+len(w) samples in in, windowed by w at both ends, into the n values f.
+// n and len(w) must be multiples of 4 with len(w) <= n. f must not overlap in.
+func MDCTFold(f, in, w []float32, n int) {
+	ov := len(w)
+	if n < 0 || n%4 != 0 || ov%4 != 0 || ov > n {
+		panic("kernels: MDCT fold size")
+	}
+	f, in = f[:n], in[:n+ov]
+	if !mdctFoldArch(f, in, w, n) {
+		MDCTFoldGeneric(f, in, w, n)
+	}
+}
+
+// MDCTFoldGeneric is the pure Go reference for MDCTFold.
+func MDCTFoldGeneric(f, in, w []float32, n int) {
+	ov := len(w)
+	// up and down are the positions xp1 and xp2 of iteration 0; they move by
+	// two per iteration, in opposite directions.
+	up, down := ov/2, n-1+ov/2
+	nfold := ov / 4
+	for i := 0; i < nfold; i++ {
+		xp1, xp2 := up+2*i, down-2*i
+		wp1, wp2 := ov/2+2*i, ov/2-1-2*i
+		f[2*i] = float32(in[xp1+n]*w[wp2]) + float32(in[xp2]*w[wp1])
+		f[2*i+1] = float32(in[xp1]*w[wp1]) - float32(in[xp2-n]*w[wp2])
+	}
+	// Flat middle (no window).
+	if m := n/2 - 2*nfold; m > 0 {
+		mid := f[2*nfold:][:2*m]
+		a := in[up+2*nfold:][:2*m]         // forwards from xp1
+		b := in[down-2*nfold-2*m+1:][:2*m] // backwards from xp2
+		for k := 0; k+1 < len(mid); k += 2 {
+			mid[k] = b[len(b)-1-k]
+			mid[k+1] = a[k]
+		}
+	}
+	for i := n/2 - nfold; i < n/2; i++ {
+		xp1, xp2 := up+2*i, down-2*i
+		wp1 := 2 * (i - (n/2 - nfold))
+		wp2 := ov - 1 - wp1
+		f[2*i] = float32(-in[xp1-n]*w[wp1]) + float32(in[xp2]*w[wp2])
+		f[2*i+1] = float32(in[xp1]*w[wp2]) + float32(in[xp2+n]*w[wp1])
+	}
+}

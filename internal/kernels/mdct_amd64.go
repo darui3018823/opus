@@ -60,3 +60,40 @@ func mdctPostArch(out, fout, trig []float32, n4 int) int {
 	mdctPostSSE(&out[0], &fout[0], &trig[0], n4, blocks)
 	return blocks * 4
 }
+
+//go:noescape
+func mdctFoldHeadAVX(f, a, b, c, d, w1, w2 *float32)
+
+//go:noescape
+func mdctFoldTailAVX(f, a, b, c, d, w1, w2 *float32)
+
+//go:noescape
+func mdctFoldMidAVX(f, a, b *float32, blocks int)
+
+// mdctFoldArch folds four pairs at a time. A windowed part whose length is
+// not a multiple of four ends with a block that repeats some pairs.
+func mdctFoldArch(f, in, w []float32, n int) bool {
+	ov := len(w)
+	nfold := ov / 4
+	if !useAVX || nfold < 4 {
+		return false
+	}
+	up, down := ov/2, n-1+ov/2
+	for i := 0; i < nfold; i += 4 {
+		i := min(i, nfold-4)
+		mdctFoldHeadAVX(&f[2*i], &in[up+n+2*i], &in[down-2*i-7], &in[up+2*i], &in[down-n-2*i-7],
+			&w[ov/2+2*i], &w[ov/2-1-2*i-7])
+		j := n/2 - nfold + i
+		mdctFoldTailAVX(&f[2*j], &in[up-n+2*j], &in[down-2*j-7], &in[up+2*j], &in[down+n-2*j-7],
+			&w[2*i], &w[ov-1-2*i-7])
+	}
+	m := n/2 - 2*nfold
+	blocks := m / 4
+	if blocks > 0 {
+		mdctFoldMidAVX(&f[2*nfold], &in[up+2*nfold], &in[down-2*nfold-7], blocks)
+	}
+	for i := nfold + 4*blocks; i < nfold+m; i++ {
+		f[2*i], f[2*i+1] = in[down-2*i], in[up+2*i]
+	}
+	return true
+}

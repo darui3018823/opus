@@ -25,3 +25,27 @@ func scaleInt32Arch(dst []float32, src []int32, g float32) int {
 	scaleInt32SSE(&dst[0], &src[0], g, blocks)
 	return blocks * 4
 }
+
+//go:noescape
+func sum32SSE(dst, a, b *float32, blocks int)
+
+func sum32Arch(dst, a, b []float32) int {
+	blocks := len(dst) / 8
+	if !useSSE || blocks == 0 {
+		return 0
+	}
+	sum32SSE(&dst[0], &a[0], &b[0], blocks)
+	return blocks * 8
+}
+
+//go:noescape
+func mul32SSE(dst, a, b *float32, blocks int)
+
+func mul32Arch(dst, a, b []float32) int {
+	blocks := len(dst) / 8
+	if !useSSE || blocks == 0 {
+		return 0
+	}
+	mul32SSE(&dst[0], &a[0], &b[0], blocks)
+	return blocks * 8
+}

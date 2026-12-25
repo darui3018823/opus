@@ -145,3 +145,39 @@ energy:
 	VMOVSS       X0, ret+16(FP)
 	VZEROUPPER
 	RET
+
+// func absSum32AVX(x *float32, blocks int) float32
+TEXT ·absSum32AVX(SB), NOSPLIT, $0-20
+	MOVQ         x+0(FP), SI
+	MOVQ         blocks+8(FP), CX
+	VXORPS       Y0, Y0, Y0
+	VXORPS       Y1, Y1, Y1
+	VXORPS       Y2, Y2, Y2
+	VXORPS       Y3, Y3, Y3
+	VBROADCASTSS lpAbs<>(SB), Y7
+
+abssum:
+	VANDPS 0(SI), Y7, Y4
+	VANDPS 32(SI), Y7, Y5
+	VADDPS Y4, Y0, Y0
+	VADDPS Y5, Y1, Y1
+	VANDPS 64(SI), Y7, Y4
+	VANDPS 96(SI), Y7, Y5
+	VADDPS Y4, Y2, Y2
+	VADDPS Y5, Y3, Y3
+	ADDQ   $128, SI
+	DECQ   CX
+	JNZ    abssum
+
+	VADDPS       Y1, Y0, Y0
+	VADDPS       Y3, Y2, Y2
+	VADDPS       Y2, Y0, Y0
+	VEXTRACTF128 $1, Y0, X1
+	VADDPS       X1, X0, X0
+	VPERMILPS    $0x4E, X0, X1
+	VADDPS       X1, X0, X0
+	VPERMILPS    $0xB1, X0, X1
+	VADDPS       X1, X0, X0
+	VMOVSS       X0, ret+16(FP)
+	VZEROUPPER
+	RET

@@ -64,7 +64,11 @@ func (e *Encoder) silkNSQPlain(
 
 	e.nsq.sLTPShpBufIdx = ltpMemLen
 	e.nsq.sLTPBufIdx = ltpMemLen
-	for sf := 0; sf < e.nSubframes; sf++ {
+	from, first := e.resumeNSQ(&gainsQ16, lambdaQ10, offsetQ10, pulses, sLTPQ15)
+	if from != nil {
+		q.Restore(&from.plain)
+	}
+	for sf := first; sf < e.nSubframes; sf++ {
 		aQ12 := lpcForSubframe(sf)
 		if len(aQ12) < e.lpcOrder {
 			tmp := make([]int16, e.lpcOrder)
@@ -126,6 +130,9 @@ func (e *Encoder) silkNSQPlain(
 		q.Next(subframeLen)
 		e.nsq.sLTPShpBufIdx += subframeLen
 		e.nsq.sLTPBufIdx += subframeLen
+		if to := e.saveNSQ(sf+1, &gainsQ16, lambdaQ10, offsetQ10, pulses, sLTPQ15, signalType == SignalTypeVoiced); to != nil {
+			q.Save(&to.plain)
+		}
 	}
 
 	// Update lagPrev for next frame; save quantized speech and noise shaping

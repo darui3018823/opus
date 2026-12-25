@@ -245,3 +245,22 @@ func (s *NSQPlain) Scale(gain int32) {
 	ScaleQ16(s.SLPC[:nsqPlainPast], gain)
 	ScaleQ16(s.Diff[:nsqPlainPast], gain)
 }
+
+// NSQPlainSaved is the state of an NSQPlain between two subframes.
+type NSQPlainSaved struct {
+	slpc, diff [nsqPlainPast]int32
+	lfAR, seed int32
+}
+
+// Save stores the state in d, for Restore. Neither is valid before Next.
+func (s *NSQPlain) Save(d *NSQPlainSaved) {
+	d.slpc, d.diff = [nsqPlainPast]int32(s.SLPC[:]), [nsqPlainPast]int32(s.Diff[:])
+	d.lfAR, d.seed = s.LFAR, s.Seed
+}
+
+// Restore brings back the state of Save.
+func (s *NSQPlain) Restore(d *NSQPlainSaved) {
+	copy(s.SLPC[:], d.slpc[:])
+	copy(s.Diff[:], d.diff[:])
+	s.LFAR, s.Seed = d.lfAR, d.seed
+}

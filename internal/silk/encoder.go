@@ -104,6 +104,7 @@ type Encoder struct {
 	nsq                 silkNSQState
 	nsqDelDec           kernels.NSQDelDec
 	nsqPlain            *kernels.NSQPlain // for complexities 0 and 1
+	nsqReuse            *nsqReuse         // for the rate loop
 	nsqSeed             int32             // winning del-dec seed (silk_NSQ_del_dec writes this back to the bitstream)
 	lastFinalRange      uint32
 	// useTrellisNSQ enables the FLP noise-shape analysis + delayed-decision

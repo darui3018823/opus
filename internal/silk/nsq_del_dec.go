@@ -207,7 +207,12 @@ func (e *Encoder) silkNSQDelDec(
 	e.nsq.sLTPBufIdx = ltpMemLen
 	smplBufIdx := 0
 	subfrCount := 0
-	for sf := 0; sf < e.nSubframes; sf++ {
+	from, first := e.resumeNSQ(&gainsQ16, lambdaQ10, offsetQ10, pulses, sLTPQ15)
+	if from != nil {
+		d.Restore(&from.delDec)
+		smplBufIdx, subfrCount = from.smplBufIdx, from.subfrCount
+	}
+	for sf := first; sf < e.nSubframes; sf++ {
 		aQ12 := lpcForSubframe(sf)
 		if len(aQ12) < e.lpcOrder {
 			tmp := make([]int16, e.lpcOrder)
@@ -291,6 +296,10 @@ func (e *Encoder) silkNSQDelDec(
 			subfrCount, shape.ShapingLPCOrder, e.lpcOrder, int(shape.Warping_Q16),
 			nStates, &smplBufIdx, decisionDelay)
 		subfrCount++
+		if to := e.saveNSQ(sf+1, &gainsQ16, lambdaQ10, offsetQ10, pulses, sLTPQ15, signalType == SignalTypeVoiced); to != nil {
+			d.Save(&to.delDec)
+			to.smplBufIdx, to.subfrCount = smplBufIdx, subfrCount
+		}
 	}
 
 	winner := nsqWinner(d, nStates)

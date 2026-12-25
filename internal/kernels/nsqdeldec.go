@@ -10,6 +10,14 @@ const NSQDelay = 40
 // state and sample the lane that holds the value (see Lane). The newest
 // sample is always in the state's own lane.
 type NSQDelDec struct {
+	NSQStates
+	SLPCQ14 [LPCRows][4]int32 // the newest sample is row 15 between subframes
+
+	work [nsqWorkSize]byte
+}
+
+// NSQStates are the states apart from the synthesized speech.
+type NSQStates struct {
 	RandState [NSQDelay][4]int32
 	Pulse     [NSQDelay][4]int32 // Q_Q10 rounded to an integer
 	XQQ14     [NSQDelay][4]int32
@@ -23,9 +31,25 @@ type NSQDelDec struct {
 	SeedInit [4]int32
 	RDQ10    [4]int32
 	SAR2Q14  [MaxShapeOrder][4]int32
-	SLPCQ14  [LPCRows][4]int32 // the newest sample is row 15 between subframes
+}
 
-	work [nsqWorkSize]byte
+// NSQDelDecSaved is the state of an NSQDelDec between two subframes.
+type NSQDelDecSaved struct {
+	states NSQStates
+	slpc   [16][4]int32
+}
+
+// Save stores the states in s, for Restore. Neither is valid within a
+// subframe.
+func (d *NSQDelDec) Save(s *NSQDelDecSaved) {
+	s.states = d.NSQStates
+	copy(s.slpc[:], d.SLPCQ14[:])
+}
+
+// Restore brings back the states of Save.
+func (d *NSQDelDec) Restore(s *NSQDelDecSaved) {
+	d.NSQStates = s.states
+	copy(d.SLPCQ14[:], s.slpc[:])
 }
 
 // nsqWorkSize is the size of the kernel's working copies, whose layout is in

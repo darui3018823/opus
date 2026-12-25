@@ -208,7 +208,7 @@ clear:
 
 	MOVQ         nsqCall_order(R11), CX
 	MOVQ         nsqCall_ar(R11), DX
-	LEAQ         NSQDelDec_SAR2Q14(R12), DI
+	LEAQ         NSQStates_SAR2Q14(R12), DI
 	MOVQ         R13, SI
 	MOVQ         $0x4000000, AX
 	VMOVQ        AX, X4
@@ -235,11 +235,11 @@ fillshape:
 	VPSRLQ  $27, Y3, Y3
 	VPTEST  Y3, Y3
 	JNZ     none
-	VMOVDQU NSQDelDec_DiffQ14(R12), X5
+	VMOVDQU NSQStates_DiffQ14(R12), X5
 	VPADDD  nsqdBias<>(SB), X5, X6
 	VPTEST  nsqdOut<>(SB), X6
 	JNZ     none
-	VMOVDQU NSQDelDec_RDQ10(R12), X6
+	VMOVDQU NSQStates_RDQ10(R12), X6
 	VPSRLD  $2, X6, X6
 	VPTEST  nsqdOut<>(SB), X6
 	JNZ     none
@@ -358,29 +358,29 @@ firstlpc:
 	CMOVQGE AX, R9
 	SHLQ    $4, R8
 	SHLQ    $4, R9
-	VMOVDQU NSQDelDec_ShapeQ14(R12)(R8*1), X11
-	VMOVDQU NSQDelDec_LFARQ14(R12), X2
-	VMOVDQU NSQDelDec_Seed(R12), X9
-	VMOVDQU NSQDelDec_RDQ10(R12), X4
+	VMOVDQU NSQStates_ShapeQ14(R12)(R8*1), X11
+	VMOVDQU NSQStates_LFARQ14(R12), X2
+	VMOVDQU NSQStates_Seed(R12), X9
+	VMOVDQU NSQStates_RDQ10(R12), X4
 	VPERMILPS X7, X11, X11
 	VPERMILPS X7, X2, X2
 	VPERMILPS X7, X9, X9
 	VPERMILPS X7, X4, X4
 	VPSLLD  $2, X4, X4
 	VPXOR   nsqdTop<>(SB), X4, X4
-	VMOVDQU X4, NSQDelDec_RDQ10(R12)
+	VMOVDQU X4, NSQStates_RDQ10(R12)
 
 	// The bit of the delayed sample goes to bit 63 of the paths.
 	MOVL    $64, AX
 	SUBQ    nsqCall_delay(R11), AX
 	VMOVQ   AX, X4
 	LANES
-	VPERMD  (NSQDelDec_Path+0)(R12), Y15, Y5
-	VPERMD  (NSQDelDec_Path+32)(R12), Y15, Y6
+	VPERMD  (NSQStates_Path+0)(R12), Y15, Y5
+	VPERMD  (NSQStates_Path+32)(R12), Y15, Y6
 	VPSLLQ  X4, Y5, Y5
 	VPSLLQ  X4, Y6, Y6
-	VMOVDQU Y5, (NSQDelDec_Path+0)(R12)
-	VMOVDQU Y6, (NSQDelDec_Path+32)(R12)
+	VMOVDQU Y5, (NSQStates_Path+0)(R12)
+	VMOVDQU Y6, (NSQStates_Path+32)(R12)
 	DELAYED
 	MOVQ    nsqCall_x(R11), R10
 	JZ      start
@@ -646,7 +646,7 @@ level:
 	// Order the two: X4, X3 the better one and its cost, X5, X0 the other.
 	// The low bits of the costs make the first of equal ones win.
 	VMOVDQU   nsqdThree<>(SB), X8
-	VPANDN    NSQDelDec_RDQ10(R12), X8, X8
+	VPANDN    NSQStates_RDQ10(R12), X8, X8
 	VPCMPGTD  X3, X0, X1
 	VBLENDVPS X1, X6, X7, X4
 	VBLENDVPS X1, X7, X6, X5
@@ -693,9 +693,9 @@ select:
 	VBLENDVPS X1, X6, X7, X7
 	VPERMILPS X6, X5, X5
 	VBLENDVPS X1, X5, X4, X8
-	VMOVDQU   X3, NSQDelDec_RDQ10(R12)
+	VMOVDQU   X3, NSQStates_RDQ10(R12)
 	VMOVDQA   wZ(R13), X4
-	VMOVDQU   NSQDelDec_SeedInit(R12), X5
+	VMOVDQU   NSQStates_SeedInit(R12), X5
 	VPERMILPS X7, X12, X6
 	VPERMILPS X7, X11, X11
 	VPERMILPS X7, X9, X9
@@ -703,7 +703,7 @@ select:
 	VPERMILPS X7, X4, X4
 	VPERMILPS X7, X5, X5
 	VPERMILPS X7, X13, X12
-	VMOVDQU   X5, NSQDelDec_SeedInit(R12)
+	VMOVDQU   X5, NSQStates_SeedInit(R12)
 
 	// X4 = Diff_Q14, X0 = xq_Q14, X2 = LF_AR_Q14, X11 = sLTP_shp_Q14
 	VPBROADCASTD (R10)(CX*4), X0
@@ -734,16 +734,16 @@ select:
 
 gained:
 	ADDQ    R9, BX
-	MOVL    NSQDelDec_Pulse(R12)(BX*1), DX
+	MOVL    NSQStates_Pulse(R12)(BX*1), DX
 	MOVQ    wPulses(R13), AX
 	MOVW    DX, (AX)(CX*2)
-	MOVL    NSQDelDec_ShapeQ14(R12)(BX*1), DX
+	MOVL    NSQStates_ShapeQ14(R12)(BX*1), DX
 	MOVQ    wShp(R13), AX
 	MOVL    DX, (AX)(CX*4)
-	MOVL    NSQDelDec_PredQ15(R12)(BX*1), DX
+	MOVL    NSQStates_PredQ15(R12)(BX*1), DX
 	MOVQ    wPred(R13), AX
 	MOVL    DX, (AX)(CX*4)
-	MOVLQSX NSQDelDec_XQQ14(R12)(BX*1), DX
+	MOVLQSX NSQStates_XQQ14(R12)(BX*1), DX
 	IMULQ   wGain(R13), DX
 	SARQ    $16, DX
 	SARL    $7, DX
@@ -759,20 +759,20 @@ xq:
 
 nothing:
 	// The rings, whose newest entry replaces the delayed one if delay is 40
-	VMOVDQU X0, NSQDelDec_XQQ14(R12)(R8*1)
-	VMOVDQU X11, NSQDelDec_ShapeQ14(R12)(R8*1)
-	VMOVDQU X5, NSQDelDec_PredQ15(R12)(R8*1)
-	VMOVDQU X6, NSQDelDec_Pulse(R12)(R8*1)
-	VMOVDQU X9, NSQDelDec_RandState(R12)(R8*1)
+	VMOVDQU X0, NSQStates_XQQ14(R12)(R8*1)
+	VMOVDQU X11, NSQStates_ShapeQ14(R12)(R8*1)
+	VMOVDQU X5, NSQStates_PredQ15(R12)(R8*1)
+	VMOVDQU X6, NSQStates_Pulse(R12)(R8*1)
+	VMOVDQU X9, NSQStates_RandState(R12)(R8*1)
 	LANES
-	VPERMD  (NSQDelDec_Path+0)(R12), Y15, Y5
-	VPERMD  (NSQDelDec_Path+32)(R12), Y15, Y6
+	VPERMD  (NSQStates_Path+0)(R12), Y15, Y5
+	VPERMD  (NSQStates_Path+32)(R12), Y15, Y6
 	VPADDQ  Y5, Y5, Y5
 	VPADDQ  Y6, Y6, Y6
 	VPOR    nsqCall_ownLow(R11), Y5, Y5
 	VPOR    nsqCall_ownHigh(R11), Y6, Y6
-	VMOVDQU Y5, (NSQDelDec_Path+0)(R12)
-	VMOVDQU Y6, (NSQDelDec_Path+32)(R12)
+	VMOVDQU Y5, (NSQStates_Path+0)(R12)
+	VMOVDQU Y6, (NSQStates_Path+32)(R12)
 	DELAYED
 	MOVQ    nsqCall_x(R11), R10
 	JNZ     diverge
@@ -795,28 +795,28 @@ finish:
 	VPSRAD       $31, X2, X7
 	VPXOR        nsqdMax<>(SB), X7, X7
 	VBLENDVPS    X6, X7, X11, X11
-	VMOVDQU      X11, NSQDelDec_ShapeQ14(R12)(R8*1)
-	VMOVDQU      X2, NSQDelDec_LFARQ14(R12)
-	VMOVDQU      X9, NSQDelDec_Seed(R12)
+	VMOVDQU      X11, NSQStates_ShapeQ14(R12)(R8*1)
+	VMOVDQU      X2, NSQStates_LFARQ14(R12)
+	VMOVDQU      X9, NSQStates_Seed(R12)
 	VPBROADCASTD -4(R10)(CX*4), X5
 	VPSLLD       $4, X5, X5
 	VPSUBD       X5, X0, X5
-	VMOVDQU      X5, NSQDelDec_DiffQ14(R12)
+	VMOVDQU      X5, NSQStates_DiffQ14(R12)
 	VPXOR        nsqdTop<>(SB), X3, X4
 	VPSRLD       $2, X4, X4
-	VMOVDQU      X4, NSQDelDec_RDQ10(R12)
+	VMOVDQU      X4, NSQStates_RDQ10(R12)
 	MOVL         $64, AX
 	SUBQ         nsqCall_delay(R11), AX
 	VMOVQ        AX, X4
-	VMOVDQU      (NSQDelDec_Path+0)(R12), Y5
-	VMOVDQU      (NSQDelDec_Path+32)(R12), Y6
+	VMOVDQU      (NSQStates_Path+0)(R12), Y5
+	VMOVDQU      (NSQStates_Path+32)(R12), Y6
 	VPSRLQ       X4, Y5, Y5
 	VPSRLQ       X4, Y6, Y6
-	VMOVDQU      Y5, (NSQDelDec_Path+0)(R12)
-	VMOVDQU      Y6, (NSQDelDec_Path+32)(R12)
+	VMOVDQU      Y5, (NSQStates_Path+0)(R12)
+	VMOVDQU      Y6, (NSQStates_Path+32)(R12)
 
 	// SAR2Q14: run the filter once more
-	LEAQ    NSQDelDec_SAR2Q14(R12), DX
+	LEAQ    NSQStates_SAR2Q14(R12), DX
 	MOVQ    nsqCall_order(R11), AX
 	VMOVDQU nsqCall_negWarp(R11), Y14
 	VMOVDQA wPerm(R13), Y4
@@ -955,8 +955,8 @@ diverged:
 	VPMINSD X7, X6, X6
 	VPSHUFD $0xB1, X6, X7
 	VPMINSD X7, X6, X6
-	VMOVDQU (NSQDelDec_Path+0)(R12), Y7
-	VMOVDQU (NSQDelDec_Path+32)(R12), Y8
+	VMOVDQU (NSQStates_Path+0)(R12), Y7
+	VMOVDQU (NSQStates_Path+32)(R12), Y8
 	VPSRLQ  $63, Y7, Y7
 	VPSRLQ  $63, Y8, Y8
 	VPADDQ  Y8, Y8, Y8
@@ -967,7 +967,7 @@ diverged:
 	SHLL    $2, BX
 
 	// Penalise the states whose delayed random state differs
-	VMOVDQU   NSQDelDec_RandState(R12)(R9*1), X7
+	VMOVDQU   NSQStates_RandState(R12)(R9*1), X7
 	VPERMILPS X8, X7, X7
 	VPERMILPS X6, X7, X6
 	VPCMPEQD  X6, X7, X6

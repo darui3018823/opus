@@ -118,3 +118,74 @@ abssumloop:
 	VFADDP V14.S4, V14.S4, V14.S4
 	FMOVS  F14, 16(R2)
 	RET
+
+// func downmixClampMonoNEON(dst *float32, src *float64, blocks int)
+// 4 samples per block: v = float32(src)*32768, clamped to [-65536, 65536], NaN -> 0.
+TEXT ·downmixClampMonoNEON(SB), NOSPLIT, $0-24
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD blocks+16(FP), R2
+
+	MOVW $0x47000000, R3 // 32768
+	VDUP R3, V20.S4
+	MOVW $0xc7800000, R3 // -65536
+	VDUP R3, V21.S4
+	MOVW $0x47800000, R3 // +65536
+	VDUP R3, V22.S4
+
+dmmono:
+	VLD1.P  32(R1), [V0.D2, V1.D2]
+	VFCVTN  V0.D2, V2.S2
+	VFCVTN2 V1.D2, V2.S4
+	VFMUL   V20.S4, V2.S4, V2.S4
+	// NaN -> 0 via VFCMEQ(v, v) & v.
+	VFCMEQ  V2.S4, V2.S4, V3.S4
+	VAND    V3.B16, V2.B16, V2.B16
+	// Clamp to [-65536, +65536].
+	VFCMGT  V21.S4, V2.S4, V3.S4 // v > -65536
+	VBSL    V21.B16, V2.B16, V3.B16
+	VFCMGT  V3.S4, V22.S4, V4.S4 // 65536 > v
+	VBSL    V22.B16, V3.B16, V4.B16
+	VST1.P  [V4.S4], 16(R0)
+	SUBS    $1, R2
+	BNE     dmmono
+	RET
+
+// func downmixClampStereoNEON(dst *float32, src *float64, blocks int)
+// 4 stereo pairs (8 float64s) per block: v = (L*32768 + R*32768), clamped to [-65536, 65536] (NaN -> 0), * 0.5.
+TEXT ·downmixClampStereoNEON(SB), NOSPLIT, $0-24
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD blocks+16(FP), R2
+
+	MOVW $0x47000000, R3 // 32768
+	VDUP R3, V20.S4
+	MOVW $0xc7800000, R3 // -65536
+	VDUP R3, V21.S4
+	MOVW $0x47800000, R3 // +65536
+	VDUP R3, V22.S4
+	MOVW $0x3f000000, R3 // 0.5
+	VDUP R3, V23.S4
+
+dmstereo:
+	VLD1.P  64(R1), [V0.D2, V1.D2, V2.D2, V3.D2]
+	VFCVTN  V0.D2, V4.S2
+	VFCVTN2 V1.D2, V4.S4
+	VFCVTN  V2.D2, V5.S2
+	VFCVTN2 V3.D2, V5.S4
+	VUZP1   V5.S4, V4.S4, V6.S4 // L
+	VUZP2   V5.S4, V4.S4, V7.S4 // R
+	VFMUL   V20.S4, V6.S4, V6.S4
+	VFMUL   V20.S4, V7.S4, V7.S4
+	VFADD   V7.S4, V6.S4, V2.S4
+	VFCMEQ  V2.S4, V2.S4, V3.S4
+	VAND    V3.B16, V2.B16, V2.B16
+	VFCMGT  V21.S4, V2.S4, V3.S4
+	VBSL    V21.B16, V2.B16, V3.B16
+	VFCMGT  V3.S4, V22.S4, V4.S4
+	VBSL    V22.B16, V3.B16, V4.B16
+	VFMUL   V23.S4, V4.S4, V4.S4
+	VST1.P  [V4.S4], 16(R0)
+	SUBS    $1, R2
+	BNE     dmstereo
+	RET

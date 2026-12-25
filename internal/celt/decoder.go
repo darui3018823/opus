@@ -922,9 +922,9 @@ func (d *Decoder) decodeBandCoeffs(dec *entcode.Decoder, lenBytes, allocTrim int
 	collapse := d.collapse[:numBands*ch]
 	clear(collapse)
 	totalBitsQ3 := lenBytes*8<<3 - antiCollapseRsv
-	seed := quantAllBandsImpl(false, nil, dec, nil, start, end, X[:frameLen], Y,
+	seed := decodeAllBands(dec, start, end, X[:frameLen], Y,
 		collapse, pulses, isTransient, spread, dualStereo, intensity, tfRes,
-		totalBitsQ3, balance, lm, codedBands, d.lastFinalRange, d.disableInv, 0, nil, &d.qab)
+		totalBitsQ3, balance, lm, codedBands, d.lastFinalRange, d.disableInv, &d.qab)
 
 	// Anti-collapse bit — RAW bit (ec_dec_bits), read AFTER PVQ. Does not affect rng.
 	antiCollapseOn := false

@@ -22,7 +22,7 @@ func TestDecodeIcdf2MatchesDecodeIcdf(t *testing.T) {
 			}
 			got := a.DecodeIcdf2(p0, ftb)
 			want := b.DecodeIcdf([]uint8{p0, 0}, ftb)
-			if got != want || a.rng != b.rng || a.dif != b.dif || a.rem != b.rem || a.pos != b.pos || a.nbitsTotal != b.nbitsTotal {
+			if got != want || a.rng != b.rng || a.win != b.win || a.ahead != b.ahead || a.pos != b.pos {
 				t.Fatalf("trial %d symbol %d (p0 %d ftb %d): got %d want %d", trial, n, p0, ftb, got, want)
 			}
 		}

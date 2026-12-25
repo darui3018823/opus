@@ -180,7 +180,7 @@ func (enc *Encoder) ECTell() int { return enc.Tell() + 1 }
 func (enc *Encoder) TellFrac() int {
 	nbits := enc.ecNbitsTotal() << 3
 	l := ILog(enc.rng)
-	r := enc.rng >> uint(l-16)
+	r := enc.rng >> (uint(l-16) & 31)
 	b := (r >> 12) - 8
 	if r > tellFracCorrection[b&7] {
 		b++
@@ -303,7 +303,7 @@ func (enc *Encoder) Encode(fl, fh, ft uint32) {
 	if ft == 0 {
 		return
 	}
-	r := enc.rng / ft
+	r := divSmall(enc.rng, ft)
 	if r == 0 {
 		// ft exceeds current range; skip to avoid rng → 0 and infinite normalize.
 		enc.normalize()

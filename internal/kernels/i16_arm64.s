@@ -88,3 +88,18 @@ unitloop:
 unitfail:
 	MOVB ZR, ret+16(FP)
 	RET
+
+// func interleavePCM16NEON(dst, l, r *int16, blocks int)
+TEXT ·interleavePCM16NEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD l+8(FP), R1
+	MOVD r+16(FP), R2
+	MOVD blocks+24(FP), R4
+
+pcmloop:
+	VLD1.P 16(R1), [V0.H8]
+	VLD1.P 16(R2), [V1.H8]
+	VST2.P [V0.H8, V1.H8], 32(R0)
+	SUBS   $1, R4
+	BNE    pcmloop
+	RET

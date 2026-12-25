@@ -134,6 +134,9 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 	short("Int16ToFloat32", func() { Int16ToFloat32(f(7), make([]int16, 8)) })
 	short("InterleaveInt16 dst", func() { InterleaveInt16(f(15), make([]int16, 8), make([]int16, 8)) })
 	short("InterleaveInt16 r", func() { InterleaveInt16(f(16), make([]int16, 8), make([]int16, 7)) })
+	short("InterleavePCM16 dst", func() { InterleavePCM16(make([]int16, 15), make([]int16, 8), make([]int16, 8)) })
+	short("InterleavePCM16 r", func() { InterleavePCM16(make([]int16, 16), make([]int16, 8), make([]int16, 7)) })
+	short("AddFloat32", func() { AddFloat32(f(7), f(8)) })
 	short("Haar dst", func() { Haar(f(15), f(16), 1) })
 	for _, stride := range []int{0, -4} {
 		short("Haar stride", func() { Haar(f(16), f(16), stride) })

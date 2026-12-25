@@ -29,8 +29,32 @@ func checkInt16Conversions(t *testing.T, r *rand.Rand, trial int) {
 			t.Fatalf("n %d: sample %d (%d, %d) = %v, (%v, %v)", n, i, l[i], rt[i], mono[i], stereo[2*i], stereo[2*i+1])
 		}
 	}
-	if mono[n] != 0 || stereo[2*n] != 0 {
+	pcm := make([]int16, 2*n+1)
+	InterleavePCM16(pcm, l, rt)
+	for i := range l {
+		if pcm[2*i] != l[i] || pcm[2*i+1] != rt[i] {
+			t.Fatalf("n %d: pair %d is (%d, %d), want (%d, %d)", n, i, pcm[2*i], pcm[2*i+1], l[i], rt[i])
+		}
+	}
+	if mono[n] != 0 || stereo[2*n] != 0 || pcm[2*n] != 0 {
 		t.Fatalf("n %d: wrote past the end", n)
+	}
+}
+
+func TestAddFloat32(t *testing.T) { runTrials(t, 133, 300, checkAddFloat32) }
+
+func checkAddFloat32(t *testing.T, r *rand.Rand, trial int) {
+	n := r.Intn(70)
+	dst, src := make([]float32, n+1), make([]float32, n)
+	fillFloat32(r, dst, trial%3 == 0)
+	fillFloat32(r, src, trial%3 == 0)
+	want := append([]float32(nil), dst...)
+	for i, v := range src {
+		want[i] += v
+	}
+	AddFloat32(dst, src)
+	if i := sameSlices(dst, want); i >= 0 {
+		t.Fatalf("n %d: value %d is %v, want %v", n, i, dst[i], want[i])
 	}
 }
 

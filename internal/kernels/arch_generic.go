@@ -150,3 +150,7 @@ func deemphasis2Arch(out, x0, x1 []float32, warm int, accum bool, start, end *[4
 func deinterleaveArch(dst, src []float32, stride, n int) int { return 0 }
 
 func exp2Arch(dst, src []float32) int { return 0 }
+
+func interleavePCM16Arch(dst, l, r []int16) int { return 0 }
+
+func addF32Arch(dst, src []float32) int { return 0 }

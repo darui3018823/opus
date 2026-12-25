@@ -1,6 +1,6 @@
 # Current Implementation Snapshot
 
-Last reviewed: 2026-10-09
+Last reviewed: 2026-12-25 (`internal/kernels`; the rest 2026-10-09)
 
 This document describes what the code currently implements. It is intentionally
 more conservative than the roadmap and README marketing text: when this file
@@ -836,15 +836,24 @@ or the build. On amd64 (without the `purego` tag):
   `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis.
 - CELT decoder and output: `Haar`, `StereoMerge`, `Scale`, `ScaleInt32`,
   `TDACWindow`, `Int16ToFloat32`, `InterleaveInt16` and `WithinUnit`.
-- `MaxAbs64` and `EnergyEstimate64` serve the input checks.
-  `EnergyEstimate64` is the one function whose last bits depend on the build;
-  callers only use it to rule out cases that then need no exact sum.
-
-The CELT decoder runs the de-emphasis of both stereo channels in one loop
-(pure Go, every architecture); each channel keeps its operation order.
+- `MaxAbs64` and `EnergyEstimate64` serve the input checks, `DotEstimate32`
+  and `StereoAbsEstimate` the CELT encoder's decisions. The last bits of the
+  three estimates depend on the build; callers only use them to rule out
+  cases that then need no exact sum.
+- CELT encoder input (amd64 only): `PreEmphasis`, `PreEmphasisStereo`,
+  `DCRejectStereo`, `BiquadStereo`, `StereoEnergies`, `Gain64`, `MDCTFold`
+  and `TransientForward`.
+- SILK, amd64 only: `NSQPlain` (the quantizer of complexity 0 and 1),
+  `ScaleQ16`, `ScaleInt16Q16`, and in the decoder `LPCSynth`, `LTPSynth`,
+  `GainToInt16`, `SilkExcitation`, `StereoMSToLR` and `Up2HQ`.
+- CELT decoder, amd64 only: `Deemphasis2` filters four segments of a stereo
+  frame at once and repeats those whose guessed start state was not exact;
+  `Exp2s` serves the band energies, `FIR24` and `IIR24` the loss
+  concealment.
 
 On arm64 built with Go 1.27 or later (the module's toolchain), the
-kernels have NEON versions with the same contract, apart from `NSQDelDec`
+kernels have NEON versions with the same contract, apart from those marked
+amd64 only, `DotEstimate32`, `StereoAbsEstimate`, `NSQDelDec`
 (the quantizer uses `WarpedAR4`, `LPC4` and `NSQCand4` there), `Burg`,
 `DownmixClamp`, `MaxAbs64`, `EnergyEstimate64` and the load and store of
 `PVQSearch`; arm64 with Go 1.24 to
@@ -1782,6 +1791,10 @@ Behavior changes from the audit fixes that callers can observe:
   `PacketReader` rejects packets over `MaxPacketSize` with
   `ErrPacketTooLarge`; `Head.Validate` rejects family 2 and 3 channel counts
   that are not an Ambisonics layout.
+- Performance after v1.9.1, without any change of packets, final ranges or
+  PCM: on a Linux VM with AVX2, encoding takes 26% and decoding 35% less time
+  than at `7d34e5b` (geometric means). Records: phase 7 in
+  `.claude/specs/simd-kernels-v2.md` and `docs/PERF_BASELINE.md`.
 
 ## Practical Use Today
 

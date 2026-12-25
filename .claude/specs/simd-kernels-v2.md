@@ -3,7 +3,7 @@
 - **Objective:** speed up the hottest inner loops with vector instructions
   while every packet, final range and decoded sample stays bit-identical to
   the scalar build on every architecture.
-- **Status (last updated 2026-12-24, phase 6):** phase 1 is implemented on
+- **Status (last updated 2026-12-25, phase 7):** phase 1 is implemented on
   `perf/simd-pitch-xcorr` (PR #42): the `internal/kernels` package with
   three amd64 kernels, its tests, and the CI guards. The first part of
   phase 2 (warped AR noise shaping and short-term prediction across
@@ -15,7 +15,9 @@
   `perf/simd-combfilter`, stacked on 3a. Phase 4 (arm64 NEON versions of
   every kernel) is on `perf/simd-neon`, stacked on 3b. Phases 1 to 5 are
   merged. Phase 6 (the rest of the encoder, and float32 synthesis in the
-  decoder) is on `claude/happy-curie-vvk427`.
+  decoder) was developed on `claude/happy-curie-vvk427` and is on `dev`.
+  Phase 7 (CELT analysis and band coding, plain SILK quantizer, decoder
+  synthesis) is on `claude/lucid-turing-wyhqw8`.
 - **Inputs:** the four 2026-11-22 performance audits (ARCH-03 in
   [the Gemini high audit](../memory/audits/2026-11-22-perf-memory-optimization-audit.md)),
   CPU profiles of `BenchmarkPerfDefault` and `BenchmarkDecodeOfficialVectors`
@@ -503,6 +505,72 @@ decoder profiles.
 - No arm64 timings: qemu says nothing about speed.
 
 Measurements are in [the performance baseline](../../docs/PERF_BASELINE.md).
+
+## Phase 7 (implemented): what phase 6 left
+
+After phase 6 no single function dominated. The gains came from four ideas
+more than from wider vectors:
+
+- **Estimate, then decide.** Many float sums only feed a comparison. An
+  estimate from a vectorised sum with an error bound settles most of them,
+  and the exact serial sum runs only for the close calls (`DotEstimate32`
+  and `StereoAbsEstimate` in the alloc trim, the prefilter, the stereo and
+  the time-frequency decisions).
+- **Overlap serial chains.** Independent recursions, or one recursion split
+  at a point from which its state is known to converge, run side by side.
+  `Deemphasis2` starts four segments of a frame from guessed states and
+  repeats every segment whose guess was not bit for bit the real state.
+- **Do not repeat work.** The SILK rate loop reuses quantizer states when
+  its inputs are unchanged, theta decisions are remembered between the two
+  trials of the RDO, the limits of the bit allocation are tabulated, and mono
+  content in a stereo stream is synthesised once.
+- **Fewer steps per symbol.** The range decoder works on a 64-bit window, the
+  decoder has its own band loop, and PVQ indices are decoded row by row.
+
+| Kernel | Used by | amd64 |
+|---|---|---|
+| `TransientForward`, input passes in `input.go`, `MDCTFold*` | CELT encoder input | AVX, AVX2, SSE2 |
+| `NSQPlain` | `silk_NSQ` (complexity 0 and 1) | AVX2 |
+| `NSQDelDec`, `WarpedAutocorr4` (reworked) | delayed-decision quantizer, noise shaping | AVX2, AVX |
+| `ScaleQ16`, `ScaleInt16Q16` | quantizer gains, SILK synthesis | AVX2 |
+| `LPCSynth`, `LTPSynth`, `GainToInt16`, `SilkExcitation`, `StereoMSToLR` | SILK decoder | AVX2 |
+| `Up2HQ`, periodic `FIR8Interp` | SILK resampler | AVX, AVX2 |
+| `Deemphasis2`, `Exp2s`, wide `IMDCTPreRotate`/`IMDCTPostRotate` | CELT decoder | AVX, AVX2 |
+| `FIR24`, `IIR24` | CELT loss concealment | AVX |
+
+None of this has a new NEON version: arm64 runs the Go references of the new
+kernels, and its earlier NEON code for `IMDCTPreRotate`, `IMDCTPostRotate`
+and `FIR8Interp`.
+
+### Tried and dropped in phase 7
+
+- **FFT stages with eight butterflies per pass.** The stages themselves are
+  faster, but on a Cascade Lake Xeon decoding took 3 to 7% longer with them
+  (encoding: 0.8% less), and the time went up outside the FFT. Turning the
+  kernels off in an otherwise equal binary removed the loss, so it is not
+  code placement; a lower clock under dense 256-bit multiplications is the
+  likely cause. Turning off the other 256-bit kernels of the decoder only
+  makes it slower.
+- Tone rejection from estimates, a cache for the noise floor of
+  `dynalloc_analysis`, and AVX conversion between float64 and float32: no
+  gain beyond noise.
+
+### Verification of phase 7
+
+- Two sets of 1500 random codec cells, default and `purego`, and 300 cells
+  for arm64 under qemu: packets, final ranges and PCM equal the base commit's.
+- `go test -tags opusref` against plain-C libopus 1.6.1: all 8824 recorded
+  results equal the base commit's. That includes the failures of
+  `TestCGODecodeLossSemantics`, `TestCGOEncodeRefSILKAutoBandwidth` and
+  `TestCGOEncodeRefSILKByteExact`, which this setup ran against the older
+  libopus 1.4 of the distribution.
+- `go test ./...`, also with `purego` and `-race`; the package tests for arm64
+  under qemu; both kernel fuzz targets for 40 s; no fused multiply-add in the
+  compiled arm64 codec or in assembly; Go 1.24.11 builds for amd64 and arm64.
+- The oracle, race and arm64 runs were made on the merged branch; two small
+  commits followed them (int16 history in the SILK encoder, a rounding that
+  keeps the arm64 compiler from fusing), checked by the matrix, the unit
+  tests and the fused multiply-add scan.
 
 ## Not planned
 

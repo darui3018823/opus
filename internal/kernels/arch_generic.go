@@ -146,3 +146,5 @@ func stereoMSToLRArch(left, right, mid, side []int16, predQ13, deltaQ13 *[2]int3
 func deemphasis2Arch(out, x0, x1 []float32, warm int, accum bool, start, end *[4][2]float32) bool {
 	return false
 }
+
+func deinterleaveArch(dst, src []float32, stride, n int) int { return 0 }

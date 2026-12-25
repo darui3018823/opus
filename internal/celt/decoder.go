@@ -554,13 +554,10 @@ func (d *Decoder) synthesise(X, out []float32, isTransient bool) {
 		return
 	}
 	nBase := d.mode.NBase
-	d.subCoeffs = growFloat32(d.subCoeffs, nBase)
-	sub := d.subCoeffs
+	d.subCoeffs = growFloat32(d.subCoeffs, nBase<<lm)
+	kernels.Deinterleave(d.subCoeffs, X[:nBase<<lm], 1<<lm)
 	for k := 0; k < 1<<lm; k++ {
-		for i := range sub {
-			sub[i] = X[k+i<<lm]
-		}
-		d.shortCeltMode.CLTMDCTBackwardInPlace(sub, out[k*nBase:])
+		d.shortCeltMode.CLTMDCTBackwardInPlace(d.subCoeffs[k*nBase:(k+1)*nBase], out[k*nBase:])
 	}
 }
 

@@ -199,3 +199,10 @@ func TestDeemphasis2ChecksLengths(t *testing.T) {
 	mustPanic(t, "short x1", func() { Deemphasis2(make([]float32, 960), x, make([]float32, 479), &mem, false) })
 	mustPanic(t, "short out", func() { Deemphasis2(make([]float32, 959), x, x, &mem, false) })
 }
+
+func TestDeinterleaveChecksLengths(t *testing.T) {
+	x := make([]float32, 32)
+	mustPanic(t, "short dst", func() { Deinterleave(make([]float32, 31), x, 4) })
+	mustPanic(t, "partial row", func() { Deinterleave(x, x[:31], 4) })
+	mustPanic(t, "no stride", func() { Deinterleave(x, x, 0) })
+}

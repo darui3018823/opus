@@ -69,7 +69,7 @@ type Decoder struct {
 	// NumBands48000) whatever this decoder's band count: libopus keeps one
 	// background energy array across bandwidth changes, and the bands above
 	// a narrower packet's end keep rising towards zero.
-	backgroundLogE []float64
+	backgroundLogE []float32
 	// highBandE holds oldBandE (stride NumBands48000) for the bands at or
 	// above this decoder's band count, inherited from a wider decoder by
 	// CopyStateFrom: libopus only clears them after the next decoded frame
@@ -99,6 +99,9 @@ type Decoder struct {
 	// Post-filter and synthesis memory (one per channel)
 	postFilter []*PostFilter
 	preemphMem []float32
+	// twins is set while both post-filters are known to be equal. Whatever
+	// changes one of them outside a decoded mono frame must clear it.
+	twins bool
 
 	// lastFinalRange is the range coder rng after the last Decode call.
 	lastFinalRange uint32
@@ -171,7 +174,7 @@ func NewDecoderEx(frameSize, sampleRate, numBands, channels int) (*Decoder, erro
 		d.prevLogE[i] = -28.0
 		d.prevLogE2[i] = -28.0
 	}
-	d.backgroundLogE = make([]float64, 2*NumBands48000)
+	d.backgroundLogE = make([]float32, 2*NumBands48000)
 	d.downsample = 1
 	d.skipPLC = true
 	d.plcTail = make([][]float32, channels)
@@ -404,31 +407,33 @@ func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end i
 	// The explicit conversion keeps the product rounded (no FMA with the add).
 	maxBackgroundIncrease := float32(float32(min(160, d.lossDuration+(1<<lm))) * float32(0.001))
 	for c := 0; c < 2; c++ {
-		for i := 0; i < NumBands48000; i++ {
-			bi := c*NumBands48000 + i
-			e := float32(d.highBandE[bi])
-			if i < numBands {
-				e = float32(d.prevEnergies[c*numBands+i])
+		bg := d.backgroundLogE[c*NumBands48000 : (c+1)*NumBands48000]
+		if silence {
+			// A silence frame sets oldBandE of every band, not only
+			// start..end, to -28 before this update.
+			for i := range bg {
+				bg[i] = min(bg[i]+maxBackgroundIncrease, -28)
 			}
-			if silence {
-				// A silence frame sets oldBandE of every band, not only
-				// start..end, to -28 before this update.
-				e = -28
-			}
-			d.backgroundLogE[bi] = float64(min(float32(d.backgroundLogE[bi])+maxBackgroundIncrease, e))
+			continue
+		}
+		for i, e := range d.prevEnergies[c*numBands : (c+1)*numBands] {
+			bg[i] = min(bg[i]+maxBackgroundIncrease, float32(e))
+		}
+		for i := numBands; i < NumBands48000; i++ {
+			bg[i] = min(bg[i]+maxBackgroundIncrease, float32(d.highBandE[c*NumBands48000+i]))
 		}
 	}
 	// The bands past this decoder's band count are past end too.
-	d.highBandE = [2 * NumBands48000]float64{}
+	if numBands < NumBands48000 {
+		d.highBandE = [2 * NumBands48000]float64{}
+	}
 	// In case start or end were to change.
 	for c := 0; c < 2 && (c+1)*numBands <= len(d.prevEnergies); c++ {
-		for i := 0; i < numBands; i++ {
-			if i >= start && i < end {
-				continue
-			}
-			d.prevEnergies[c*numBands+i] = 0
-			d.prevLogE[c*numBands+i] = -28
-			d.prevLogE2[c*numBands+i] = -28
+		for i := 0; i < start; i++ {
+			d.clearBandEnergy(c*numBands + i)
+		}
+		for i := end; i < numBands; i++ {
+			d.clearBandEnergy(c*numBands + i)
 		}
 	}
 
@@ -474,7 +479,17 @@ func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end i
 		pfGain = 0
 		pfTapset = 0
 	}
+	// The two outputs of a mono stream differ only by what an earlier stereo
+	// frame or a loss has left in their synthesis memories. Once these are
+	// the same, so is everything computed from them.
+	twins := ch == 1 && cc == 2 && !d.prefilterAndFold && d.synthesisStageHook == nil &&
+		(d.twins || d.postFilter[0].equal(d.postFilter[1]))
+	d.twins = twins
 	for c := 0; c < cc; c++ {
+		if c == 1 && twins {
+			d.postFilter[1].follow(d.postFilter[0], frameSize)
+			break
+		}
 		if d.prefilterAndFold {
 			d.prefilterAndFoldCarry(c)
 		}
@@ -512,6 +527,13 @@ func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end i
 	return output, nil
 }
 
+// clearBandEnergy resets the energy history of a band that is not coded.
+func (d *Decoder) clearBandEnergy(i int) {
+	d.prevEnergies[i] = 0
+	d.prevLogE[i] = -28
+	d.prevLogE2[i] = -28
+}
+
 // denormaliseBands is denormalise_bands (float build) for bands
 // [start, end), in place on bandX: every coefficient is scaled by
 // g = celt_exp2_db(MIN32(32.f, lg)). The other coefficients are zero.
@@ -520,10 +542,14 @@ func (d *Decoder) denormaliseBands(quantLogE []float64, start, end int) {
 	lm := d.mode.LM
 	for c := 0; c < d.codedChannels(); c++ {
 		X := d.spectrum(c)
+		var gains [NumBands48000]float32
 		for i := start; i < end; i++ {
-			g := celtExp2RoundedFloat32(min(32, float32(quantLogE[c*numBands+i]+EMean(i))))
+			gains[i] = min(32, float32(quantLogE[c*numBands+i]+EMean(i)))
+		}
+		celtExp2s(gains[start:end])
+		for i := start; i < end; i++ {
 			// Floor of the band energy g*g at 1e-20.
-			g = max(g, 1e-10)
+			g := max(gains[i], 1e-10)
 			band := X[int(EBands48000[i])<<lm : int(EBands48000[i+1])<<lm]
 			kernels.Scale(band, band, g)
 		}
@@ -541,13 +567,10 @@ func (d *Decoder) synthesise(X, out []float32, isTransient bool) {
 		return
 	}
 	nBase := d.mode.NBase
-	d.subCoeffs = growFloat32(d.subCoeffs, nBase)
-	sub := d.subCoeffs
+	d.subCoeffs = growFloat32(d.subCoeffs, nBase<<lm)
+	kernels.Deinterleave(d.subCoeffs, X[:nBase<<lm], 1<<lm)
 	for k := 0; k < 1<<lm; k++ {
-		for i := range sub {
-			sub[i] = X[k+i<<lm]
-		}
-		d.shortCeltMode.CLTMDCTBackwardInPlace(sub, out[k*nBase:])
+		d.shortCeltMode.CLTMDCTBackwardInPlace(d.subCoeffs[k*nBase:(k+1)*nBase], out[k*nBase:])
 	}
 }
 
@@ -648,6 +671,7 @@ func (d *Decoder) CopyStateFrom(src *Decoder) {
 	}
 	copy(d.backgroundLogE, src.backgroundLogE)
 
+	d.twins = false
 	for c := range d.postFilter {
 		sc := c
 		if sc >= len(src.postFilter) {
@@ -712,7 +736,7 @@ func (d *Decoder) CopyAllStateFrom(src *Decoder) {
 	d.prevEnergies = append([]float64(nil), src.prevEnergies...)
 	d.prevLogE = append([]float64(nil), src.prevLogE...)
 	d.prevLogE2 = append([]float64(nil), src.prevLogE2...)
-	d.backgroundLogE = append([]float64(nil), src.backgroundLogE...)
+	d.backgroundLogE = append([]float32(nil), src.backgroundLogE...)
 	d.plcTail = make([][]float32, len(src.plcTail))
 	for c := range src.plcTail {
 		d.plcTail[c] = append([]float32(nil), src.plcTail[c]...)
@@ -742,7 +766,8 @@ func (d *Decoder) emitFrame(frameSize int) []float32 {
 	}
 	x0 := d.postFilter[0].history()[decodeBufferSize-frameSize:]
 	if cc == 2 {
-		d.deemphasis2(x0, d.postFilter[1].history()[decodeBufferSize-frameSize:], out)
+		x1 := d.postFilter[1].history()[decodeBufferSize-frameSize:]
+		kernels.Deemphasis2(out, x0, x1, (*[2]float32)(d.preemphMem), d.accum)
 	} else {
 		d.deemphasis1(x0, out)
 	}
@@ -807,41 +832,6 @@ func (d *Decoder) deemphasis1(x, out []float32) {
 		}
 	}
 	d.preemphMem[0] = mem
-}
-
-// deemphasis2 is the full-rate stereo output. Each channel's recursion is a
-// serial chain of an add and a multiply; running the two side by side lets
-// the CPU overlap them.
-func (d *Decoder) deemphasis2(x0, x1, out []float32) {
-	m0, m1 := d.preemphMem[0], d.preemphMem[1]
-	x1 = x1[:len(x0)]
-	out = out[:2*len(x0)]
-	if d.accum {
-		for i, v0 := range x0 {
-			y0 := v0 + m0
-			y1 := x1[i] + m1
-			y0 += deemphVerySmall
-			y1 += deemphVerySmall
-			m0 = float32(deemphCoef * y0)
-			m1 = float32(deemphCoef * y1)
-			o := out[2*i : 2*i+2 : 2*i+2]
-			o[0] = y0 * celtFloatScale
-			o[1] = y1 * celtFloatScale
-		}
-	} else {
-		for i, v0 := range x0 {
-			y0 := v0 + deemphVerySmall
-			y1 := x1[i] + deemphVerySmall
-			y0 += m0
-			y1 += m1
-			m0 = float32(deemphCoef * y0)
-			m1 = float32(deemphCoef * y1)
-			o := out[2*i : 2*i+2 : 2*i+2]
-			o[0] = y0 * celtFloatScale
-			o[1] = y1 * celtFloatScale
-		}
-	}
-	d.preemphMem[0], d.preemphMem[1] = m0, m1
 }
 
 // SetAccumulate selects the deemphasis variant libopus uses when the frame
@@ -1119,6 +1109,7 @@ func (d *Decoder) Reset() {
 	}
 
 	// Reset the post-filters and the synthesis memory
+	d.twins = false
 	for _, pf := range d.postFilter {
 		pf.Reset()
 	}

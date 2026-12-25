@@ -109,3 +109,61 @@ unitloop:
 unitfail:
 	MOVB $0, ret+16(FP)
 	RET
+
+// func interleavePCM16SSE2(dst, l, r *int16, blocks int)
+TEXT ·interleavePCM16SSE2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ l+8(FP), SI
+	MOVQ r+16(FP), DX
+	MOVQ blocks+24(FP), CX
+
+pcmloop:
+	MOVOU     (SI), X0
+	MOVOU     16(SI), X1
+	MOVOU     (DX), X2
+	MOVOU     16(DX), X3
+	MOVOA     X0, X4
+	MOVOA     X1, X5
+	PUNPCKLWL X2, X0
+	PUNPCKHWL X2, X4
+	PUNPCKLWL X3, X1
+	PUNPCKHWL X3, X5
+	MOVOU     X0, (DI)
+	MOVOU     X4, 16(DI)
+	MOVOU     X1, 32(DI)
+	MOVOU     X5, 48(DI)
+	ADDQ      $32, SI
+	ADDQ      $32, DX
+	ADDQ      $64, DI
+	DECQ      CX
+	JNZ       pcmloop
+	RET
+
+// func addF32SSE(dst, src *float32, blocks int)
+TEXT ·addF32SSE(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ blocks+16(FP), CX
+
+addloop:
+	MOVUPS (DI), X0
+	MOVUPS 16(DI), X1
+	MOVUPS 32(DI), X2
+	MOVUPS 48(DI), X3
+	MOVUPS (SI), X4
+	MOVUPS 16(SI), X5
+	MOVUPS 32(SI), X6
+	MOVUPS 48(SI), X7
+	ADDPS  X4, X0
+	ADDPS  X5, X1
+	ADDPS  X6, X2
+	ADDPS  X7, X3
+	MOVUPS X0, (DI)
+	MOVUPS X1, 16(DI)
+	MOVUPS X2, 32(DI)
+	MOVUPS X3, 48(DI)
+	ADDQ   $64, SI
+	ADDQ   $64, DI
+	DECQ   CX
+	JNZ    addloop
+	RET

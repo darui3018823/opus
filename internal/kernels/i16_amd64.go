@@ -36,3 +36,27 @@ func withinUnitArch(x []float32) (int, bool) {
 	}
 	return blocks * 16, withinUnitSSE2(&x[0], blocks)
 }
+
+//go:noescape
+func interleavePCM16SSE2(dst, l, r *int16, blocks int)
+
+func interleavePCM16Arch(dst, l, r []int16) int {
+	blocks := len(l) / 16
+	if !useSSE || blocks == 0 {
+		return 0
+	}
+	interleavePCM16SSE2(&dst[0], &l[0], &r[0], blocks)
+	return blocks * 16
+}
+
+//go:noescape
+func addF32SSE(dst, src *float32, blocks int)
+
+func addF32Arch(dst, src []float32) int {
+	blocks := len(src) / 16
+	if !useSSE || blocks == 0 {
+		return 0
+	}
+	addF32SSE(&dst[0], &src[0], blocks)
+	return blocks * 16
+}

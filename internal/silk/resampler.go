@@ -48,10 +48,6 @@ var delayMatrixDec = [3][5]int{
 	{0, 3, 12, 7, 7}, // 16
 }
 
-// 2x upsampler allpass coefficients (high quality).
-var silkResamplerUp2HQ0 = [3]int16{1746, 14986, 39083 - 65536}
-var silkResamplerUp2HQ1 = [3]int16{6854, 25769, 55542 - 65536}
-
 // Interpolation fractions 1/24, 3/24, ... 23/24.
 var silkResamplerFracFIR12 = [12][4]int16{
 	{189, -600, 617, 30567},
@@ -319,45 +315,7 @@ func (s *Resampler) up2HQ(out []int16, in []int16) []int16 {
 
 // up2HQInternal mirrors silk_resampler_private_up2_HQ writing into out[0:2*len(in)].
 func (s *Resampler) up2HQInternal(out []int16, in []int16) {
-	for k := 0; k < len(in); k++ {
-		in32 := int32(in[k]) << 10
-
-		// Even output sample.
-		y := in32 - s.sIIR[0]
-		x := silkSMULWB(y, silkResamplerUp2HQ0[0])
-		out321 := s.sIIR[0] + x
-		s.sIIR[0] = in32 + x
-
-		y = out321 - s.sIIR[1]
-		x = silkSMULWB(y, silkResamplerUp2HQ0[1])
-		out322 := s.sIIR[1] + x
-		s.sIIR[1] = out321 + x
-
-		y = out322 - s.sIIR[2]
-		x = silkSMLAWB(y, y, silkResamplerUp2HQ0[2])
-		out321 = s.sIIR[2] + x
-		s.sIIR[2] = out322 + x
-
-		out[2*k] = silkSAT16(rshiftRound(int64(out321), 10))
-
-		// Odd output sample.
-		y = in32 - s.sIIR[3]
-		x = silkSMULWB(y, silkResamplerUp2HQ1[0])
-		out321 = s.sIIR[3] + x
-		s.sIIR[3] = in32 + x
-
-		y = out321 - s.sIIR[4]
-		x = silkSMULWB(y, silkResamplerUp2HQ1[1])
-		out322 = s.sIIR[4] + x
-		s.sIIR[4] = out321 + x
-
-		y = out322 - s.sIIR[5]
-		x = silkSMLAWB(y, y, silkResamplerUp2HQ1[2])
-		out321 = s.sIIR[5] + x
-		s.sIIR[5] = out322 + x
-
-		out[2*k+1] = silkSAT16(rshiftRound(int64(out321), 10))
-	}
+	kernels.Up2HQ(out[:2*len(in)], in, &s.sIIR)
 }
 
 // iirFIR mirrors silk_resampler_private_IIR_FIR (2x upsample + FIR interpolation).
@@ -367,7 +325,6 @@ func (s *Resampler) iirFIR(out []int16, in []int16) []int16 {
 		s.iirBuf = make([]int16, 2*s.batchSize+resamplerOrderFIR12)
 	}
 	buf := s.iirBuf
-	clear(buf)
 	copy(buf[:resamplerOrderFIR12], s.sFIR16[:resamplerOrderFIR12])
 
 	idxInc := s.invRatioQ16

@@ -35,14 +35,18 @@ type PostFilter struct {
 	carryLen int
 }
 
-// synthSlackFrames is how many frames mem holds past the history.
-const synthSlackFrames = 3
+// synthSlackFrames is how many frames mem holds past the history, at least
+// synthSlackMin samples.
+const (
+	synthSlackFrames = 3
+	synthSlackMin    = 1920
+)
 
 // newPostFilter allocates a PostFilter with an empty history for frames of
 // frameSize samples and an IMDCT carry of carryLen samples.
 func newPostFilter(frameSize, carryLen int) *PostFilter {
 	return &PostFilter{
-		mem:      make([]float32, decodeBufferSize+synthSlackFrames*frameSize+carryLen),
+		mem:      make([]float32, decodeBufferSize+max(synthSlackFrames*frameSize, synthSlackMin)+carryLen),
 		pos:      decodeBufferSize,
 		carryLen: carryLen,
 	}
@@ -78,6 +82,24 @@ func (pf *PostFilter) frame(n int) []float32 {
 
 // advance makes the first n samples of frame part of the history.
 func (pf *PostFilter) advance(n int) { pf.pos += n }
+
+// equal reports whether pf and o would go on to compute the same samples: all
+// that a frame reads is the same, bit for bit.
+func (pf *PostFilter) equal(o *PostFilter) bool {
+	return pf.period == o.period && pf.gain == o.gain && pf.tapset == o.tapset &&
+		pf.prevPeriod == o.prevPeriod && pf.prevGain == o.prevGain && pf.prevTapset == o.prevTapset &&
+		pf.carryLen == o.carryLen &&
+		kernels.EqualBits(pf.mem[pf.pos-decodeBufferSize:pf.pos+pf.carryLen], o.mem[o.pos-decodeBufferSize:o.pos+o.carryLen])
+}
+
+// follow takes over the n-sample frame that src, which was equal to pf before
+// it, has just decoded and advanced over.
+func (pf *PostFilter) follow(src *PostFilter, n int) {
+	copy(pf.frame(n), src.mem[src.pos-n:src.pos+src.carryLen])
+	pf.period, pf.gain, pf.tapset = src.period, src.gain, src.tapset
+	pf.prevPeriod, pf.prevGain, pf.prevTapset = src.prevPeriod, src.prevGain, src.prevTapset
+	pf.advance(n)
+}
 
 // Reset clears filter state.
 func (pf *PostFilter) Reset() {

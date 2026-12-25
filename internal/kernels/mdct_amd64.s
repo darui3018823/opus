@@ -63,18 +63,28 @@ preloop:
 	JNZ  preloop
 	RET
 
-// func imdctPostSSE(buf *float32, fout, trig *float32, n4, blocks int)
-TEXT ·imdctPostSSE(SB), NOSPLIT, $0-40
+// func imdctPostSSE(buf *float32, fout, trig *float32, n4, from, blocks int)
+TEXT ·imdctPostSSE(SB), NOSPLIT, $0-48
 	MOVQ buf+0(FP), DI
 	MOVQ fout+8(FP), SI
 	MOVQ trig+16(FP), R8
 	MOVQ n4+24(FP), DX
-	MOVQ blocks+32(FP), CX
+	MOVQ from+32(FP), AX
+	MOVQ blocks+40(FP), CX
 	LEAQ -32(SI)(DX*8), R9   // fout[n4-4-i]
 	LEAQ (R8)(DX*4), R10     // trig[n4+i]
 	LEAQ -16(R8)(DX*4), R11  // trig[n4-4-i]
 	LEAQ -16(R8)(DX*8), R12  // trig[2n4-4-i]
 	LEAQ -32(DI)(DX*8), R13 // buf[2n4-8-2i]
+	LEAQ (SI)(AX*8), SI
+	LEAQ (R8)(AX*4), R8
+	LEAQ (R10)(AX*4), R10
+	LEAQ (DI)(AX*8), DI
+	NEGQ AX
+	LEAQ (R9)(AX*8), R9
+	LEAQ (R11)(AX*4), R11
+	LEAQ (R12)(AX*4), R12
+	LEAQ (R13)(AX*8), R13
 
 postloop:
 	// Forward: fout[i..i+3], re = .i, im = .r

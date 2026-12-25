@@ -224,6 +224,9 @@ type Decoder struct {
 	// Decoders that parse past the LBRR frames of a packet; re-initialised
 	// for every packet (see consumeLBRRFrames).
 	lbrrMid, lbrrSide *Decoder
+	// parseOnly makes decodeFrame read a frame's symbols without
+	// synthesising it.
+	parseOnly bool
 
 	sampleRate int // 8000, 12000, 16000, 24000
 	frameSize  int // samples per 20ms frame
@@ -875,17 +878,51 @@ func (d *Decoder) consumeLBRRFrames(dec *entcode.Decoder, nFrames, mask int) err
 	return nil
 }
 
+// parseRest is the end of decodeFrame for a parseOnly decoder: it reads the
+// symbols behind the NLSFs and keeps what the entropy coding of the next frame
+// depends on.
+func (d *Decoder) parseRest(dec *entcode.Decoder, signalType, quantOffset int, conditionalGain bool) error {
+	if signalType == SignalTypeVoiced {
+		d.decodeLagIndex(dec, conditionalGain)
+		d.decodePitchContourIndex(dec)
+		ltpGainICDF := silkLTPGainICDF2[:]
+		switch dec.DecodeIcdf(silkLTPPerIndexICDF[:], 8) {
+		case 0:
+			ltpGainICDF = silkLTPGainICDF0[:]
+		case 1:
+			ltpGainICDF = silkLTPGainICDF1[:]
+		}
+		for sf := 0; sf < d.nSubframes; sf++ {
+			dec.DecodeIcdf(ltpGainICDF, 8)
+		}
+		if !conditionalGain && !d.noLTPScaling {
+			dec.DecodeIcdf(silkLTPScaleICDF[:], 8)
+		}
+	}
+	dec.DecodeIcdf(silkUniform4ICDF[:], 8) // seed
+	d.decodePulses(dec, signalType, quantOffset, d.frameSize)
+	d.prevSignalType = signalType
+	return nil
+}
+
 // freshLBRRDecoder returns *slot re-initialised as a new mono decoder at
-// d's rate, creating it on first use.
+// d's rate, creating it on first use. It only parses frames.
 func (d *Decoder) freshLBRRDecoder(slot **Decoder, frameMs int) (*Decoder, error) {
 	if *slot == nil {
 		*slot = &Decoder{}
 	}
-	if err := (*slot).init(d.sampleRate, 1, frameMs); err != nil {
+	s := *slot
+	if s.parseOnly && s.sampleRate == d.sampleRate && s.frameSize == d.sampleRate*frameMs/1000 {
+		// Parsing has changed nothing else since init.
+		s.prevGainIndex, s.prevSignalType, s.prevLagIndex = 10, SignalTypeUnvoiced, 0
+		return s, nil
+	}
+	if err := s.init(d.sampleRate, 1, frameMs); err != nil {
 		*slot = nil
 		return nil, err
 	}
-	return *slot, nil
+	s.parseOnly = true
+	return s, nil
 }
 
 func (d *Decoder) decodeMultiStereo(packet []byte, nFrames int) ([]int16, error) {
@@ -1295,6 +1332,9 @@ func (d *Decoder) decodeFrame(dec *entcode.Decoder, vadFlag uint32, conditionalG
 	if d.nSubframes == 4 {
 		interpFactor = dec.DecodeIcdf(silkNLSFInterpFactorICDF[:], 8)
 	}
+	if d.parseOnly {
+		return nil, d.parseRest(dec, signalType, quantOffset, conditionalGain)
+	}
 	if d.firstFrame {
 		interpFactor = 4
 	}
@@ -1354,36 +1394,8 @@ func (d *Decoder) decodeFrame(dec *entcode.Decoder, vadFlag uint32, conditionalG
 	ltpScaleQ14 := int16(0)
 
 	if signalType == SignalTypeVoiced {
-		decodeAbsoluteLagIndex := true
-		lag := 0
-		if conditionalGain && d.prevSignalType == SignalTypeVoiced {
-			deltaLagIndex := dec.DecodeIcdf(silkPitchDeltaICDF[:], 8)
-			if deltaLagIndex > 0 {
-				deltaLagIndex -= 9
-				lag = d.prevLagIndex + deltaLagIndex
-				decodeAbsoluteLagIndex = false
-			}
-		}
-		if decodeAbsoluteLagIndex {
-			lagIndex := dec.DecodeIcdf(silkPitchLagICDF[:], 8)
-			lagLowBits := decodePitchLagLowBits(dec, d.fsKHz)
-			step := d.fsKHz >> 1
-			lag = lagIndex*step + lagLowBits
-		}
-		d.prevLagIndex = lag
-
-		// Pitch contour
-		var pitchContourIdx int
-		switch {
-		case d.fsKHz == 8 && d.nSubframes == 4:
-			pitchContourIdx = dec.DecodeIcdf(silkPitchContourNBICDF[:], 8)
-		case d.fsKHz == 8:
-			pitchContourIdx = dec.DecodeIcdf(silkPitchContour10msNBICDF[:], 8)
-		case d.nSubframes == 4:
-			pitchContourIdx = dec.DecodeIcdf(silkPitchContourICDF[:], 8)
-		default:
-			pitchContourIdx = dec.DecodeIcdf(silkPitchContour10msICDF[:], 8)
-		}
+		lag := d.decodeLagIndex(dec, conditionalGain)
+		pitchContourIdx := d.decodePitchContourIndex(dec)
 		minLag := PitchEstMinLagMs * d.fsKHz
 		maxLag := PitchEstMaxLagMs * d.fsKHz
 		baseLag := minLag + lag
@@ -1480,6 +1492,33 @@ func (d *Decoder) decodeFrame(dec *entcode.Decoder, vadFlag uint32, conditionalG
 	d.plcGlueFrames(outputI16)
 	d.lagPrev = pitchLags[d.nSubframes-1]
 	return outputI16, nil
+}
+
+// decodeLagIndex reads the pitch lag of a voiced frame, less the minimum lag.
+func (d *Decoder) decodeLagIndex(dec *entcode.Decoder, conditionalGain bool) int {
+	if conditionalGain && d.prevSignalType == SignalTypeVoiced {
+		if delta := dec.DecodeIcdf(silkPitchDeltaICDF[:], 8); delta > 0 {
+			d.prevLagIndex += delta - 9
+			return d.prevLagIndex
+		}
+	}
+	lagIndex := dec.DecodeIcdf(silkPitchLagICDF[:], 8)
+	d.prevLagIndex = lagIndex*(d.fsKHz>>1) + decodePitchLagLowBits(dec, d.fsKHz)
+	return d.prevLagIndex
+}
+
+// decodePitchContourIndex reads the pitch contour of a voiced frame.
+func (d *Decoder) decodePitchContourIndex(dec *entcode.Decoder) int {
+	switch {
+	case d.fsKHz == 8 && d.nSubframes == 4:
+		return dec.DecodeIcdf(silkPitchContourNBICDF[:], 8)
+	case d.fsKHz == 8:
+		return dec.DecodeIcdf(silkPitchContour10msNBICDF[:], 8)
+	case d.nSubframes == 4:
+		return dec.DecodeIcdf(silkPitchContourICDF[:], 8)
+	default:
+		return dec.DecodeIcdf(silkPitchContour10msICDF[:], 8)
+	}
 }
 
 // decodePitchLagLowBits decodes the pitch lag low bits, matching libopus

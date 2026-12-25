@@ -15,3 +15,14 @@ func countBelowArch(x []float32, scale float32, n *[3]int) int {
 }
 
 func downmixClampArch(dst []float32, src []float64, stereo bool) int { return 0 }
+
+//go:noescape
+func absSumRowsNEON(rows *[5][176]float32, blocks int, sums *[5]float32)
+
+func absSumRowsArch(rows *[5][176]float32, blocks int, sums *[5]float32) bool {
+	if !useNEON {
+		return false
+	}
+	absSumRowsNEON(rows, blocks, sums)
+	return true
+}

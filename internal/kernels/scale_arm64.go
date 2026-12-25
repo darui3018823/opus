@@ -37,3 +37,15 @@ func sum32Arch(dst, a, b []float32) int {
 	sum32NEON(&dst[0], &a[0], &b[0], blocks)
 	return blocks * 8
 }
+
+//go:noescape
+func mul32NEON(dst, a, b *float32, blocks int)
+
+func mul32Arch(dst, a, b []float32) int {
+	blocks := len(dst) / 8
+	if !useNEON || blocks == 0 {
+		return 0
+	}
+	mul32NEON(&dst[0], &a[0], &b[0], blocks)
+	return blocks * 8
+}

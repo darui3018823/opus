@@ -247,3 +247,90 @@ fpostloop:
 	SUBS $1, R5
 	BNE  fpostloop
 	RET
+
+// func mdctFoldHeadNEON(f, a, b, c, d, w1, w2 *float32)
+// Computes 4 pairs:
+//   f[2k]   = a[2k]*w2[7-2k] + b[7-2k]*w1[2k]
+//   f[2k+1] = c[2k]*w1[2k]   - d[7-2k]*w2[7-2k]
+TEXT ·mdctFoldHeadNEON(SB), NOSPLIT, $0-56
+	MOVD f+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD c+24(FP), R3
+	MOVD d+32(FP), R4
+	MOVD w1+40(FP), R5
+	MOVD w2+48(FP), R6
+
+	VLD2 (R1), [V0.S4, V1.S4]   // V0 = a[0,2,4,6]
+	VLD2 (R2), [V2.S4, V3.S4]   // V3 = b[1,3,5,7]
+	REV4(V3)                    // V3 = b[7,5,3,1]
+	VLD2 (R3), [V4.S4, V5.S4]   // V4 = c[0,2,4,6]
+	VLD2 (R4), [V6.S4, V7.S4]   // V7 = d[1,3,5,7]
+	REV4(V7)                    // V7 = d[7,5,3,1]
+	VLD2 (R5), [V16.S4, V17.S4] // V16 = w1[0,2,4,6]
+	VLD2 (R6), [V18.S4, V19.S4] // V19 = w2[1,3,5,7]
+	REV4(V19)                   // V19 = w2[7,5,3,1]
+
+	VFMUL V19.S4, V0.S4, V20.S4
+	VFMUL V16.S4, V3.S4, V21.S4
+	VFADD V21.S4, V20.S4, V20.S4 // even
+
+	VFMUL V16.S4, V4.S4, V21.S4
+	VFMUL V19.S4, V7.S4, V22.S4
+	VFSUB V22.S4, V21.S4, V21.S4 // odd
+
+	VST2 [V20.S4, V21.S4], (R0)
+	RET
+
+// func mdctFoldTailNEON(f, a, b, c, d, w1, w2 *float32)
+// Computes 4 pairs:
+//   f[2k]   = (-a[2k])*w1[2k] + b[7-2k]*w2[7-2k]
+//   f[2k+1] = c[2k]*w2[7-2k]  + d[7-2k]*w1[2k]
+TEXT ·mdctFoldTailNEON(SB), NOSPLIT, $0-56
+	MOVD f+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD c+24(FP), R3
+	MOVD d+32(FP), R4
+	MOVD w1+40(FP), R5
+	MOVD w2+48(FP), R6
+
+	VLD2 (R1), [V0.S4, V1.S4]
+	VLD2 (R2), [V2.S4, V3.S4]
+	REV4(V3)
+	VLD2 (R3), [V4.S4, V5.S4]
+	VLD2 (R4), [V6.S4, V7.S4]
+	REV4(V7)
+	VLD2 (R5), [V16.S4, V17.S4]
+	VLD2 (R6), [V18.S4, V19.S4]
+	REV4(V19)
+
+	VFNEG V0.S4, V0.S4
+	VFMUL V16.S4, V0.S4, V20.S4
+	VFMUL V19.S4, V3.S4, V21.S4
+	VFADD V21.S4, V20.S4, V20.S4 // even
+
+	VFMUL V19.S4, V4.S4, V21.S4
+	VFMUL V16.S4, V7.S4, V22.S4
+	VFADD V22.S4, V21.S4, V21.S4 // odd
+
+	VST2 [V20.S4, V21.S4], (R0)
+	RET
+
+// func mdctFoldMidNEON(f, a, b *float32, blocks int)
+// Each block writes 4 pairs: f[2k]=b[7-2k], f[2k+1]=a[2k]; a advances +8 floats, b retreats -8 floats.
+TEXT ·mdctFoldMidNEON(SB), NOSPLIT, $0-32
+	MOVD f+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD blocks+24(FP), R3
+
+midloop:
+	VLD2.P 32(R1), [V2.S4, V3.S4] // V2 = a[0,2,4,6]
+	VLD2   (R2), [V0.S4, V1.S4]   // V1 = b[1,3,5,7]
+	REV4(V1)                      // V1 = b[7,5,3,1]
+	VST2.P [V1.S4, V2.S4], 32(R0)
+	SUB    $32, R2
+	SUBS   $1, R3
+	BNE    midloop
+	RET

@@ -20,30 +20,6 @@ func warpedAutocorr4Arch(c, s *[MaxShapeOrder + 1][4]float64, x [][4]float64, or
 	return false
 }
 
-func preEmphasisArch(dst []float32, src []float64, coef float32, mem *float32) int { return 0 }
-
-func preEmphasisStereoArch(left, right []float32, src []float64, coef float32, mem *[2]float32) int {
-	return 0
-}
-
-func dcRejectStereoArch(dst, src []float64, coef, rest, tiny float32, m *[2]float32) int { return 0 }
-
-func stereoEnergiesArch(src []float64, sums *[4]float32) int { return 0 }
-
-func mdctFoldArch(f, in, w []float32, n int) bool { return false }
-
-func absSumRowsArch(rows *[5][176]float32, blocks int, sums *[5]float32) bool { return false }
-
-func gain64Arch(x []float64, g float32) int { return 0 }
-
-func biquadStereoArch(dst, src []float64, coef *[6]float32, s *[4]float32) int { return 0 }
-
-func dotEstimateArch(x, y []float32, sums *[2]float32) int { return 0 }
-
-func stereoAbsEstimateArch(l, r []float32, sums *[2]float32) int { return 0 }
-
-func mul32Arch(dst, a, b []float32) int { return 0 }
-
 // The remaining Phase 7 kernels still fall back to the pure Go references.
 func lpcSynthArch(s, res []int32, a []int16) int { return 0 }
 

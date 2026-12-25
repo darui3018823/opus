@@ -131,6 +131,9 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 
 	short("Scale", func() { Scale(f(7), f(8), 1) })
 	d := func(n int) []float64 { return make([]float64, n) }
+	short("MDCTFold f", func() { MDCTFold(f(31), f(48), f(16), 32) })
+	short("MDCTFold in", func() { MDCTFold(f(32), f(47), f(16), 32) })
+	short("MDCTFold n", func() { MDCTFold(f(12), f(28), f(16), 12) })
 	short("PreEmphasis", func() { PreEmphasis(f(8), d(7), 0.5, 0) })
 	short("PreEmphasisStereo right", func() { PreEmphasisStereo(f(8), f(7), d(16), 0.5, [2]float32{}) })
 	short("PreEmphasisStereo src", func() { PreEmphasisStereo(f(8), f(8), d(15), 0.5, [2]float32{}) })

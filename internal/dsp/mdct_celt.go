@@ -294,10 +294,8 @@ func (m *CELTMode) CLTMDCTForwardInto(in, dst []float32) []float32 {
 // the Complex FFT interface, whose float64 round trips are exact, so both
 // give identical coefficients.
 func (m *CELTMode) cltMDCTForward(in, dst []float32, static bool) []float32 {
-	N := m.N        // libopus N2 (e.g. 960)
-	N4 := N / 2     // 480
-	ov := m.Overlap // 120
-	w := m.Window32
+	N := m.N    // libopus N2 (e.g. 960)
+	N4 := N / 2 // 480
 	// st->scale of the N/4-point KISS FFT: 1.f/nfft.
 	scale := float32(1) / float32(N4)
 
@@ -307,34 +305,8 @@ func (m *CELTMode) cltMDCTForward(in, dst []float32, static bool) []float32 {
 	}
 	f := m.fwdF
 
-	// Window, shuffle, fold (libopus clt_mdct_forward "Window, shuffle,
-	// fold"). up and down are the positions xp1 and xp2 of iteration 0; they
-	// move by two per iteration, in opposite directions.
-	up, down := ov>>1, N-1+(ov>>1)
-	nfold := (ov + 3) >> 2
-	for i := 0; i < nfold; i++ {
-		xp1, xp2 := up+2*i, down-2*i
-		wp1, wp2 := ov>>1+2*i, ov>>1-1-2*i
-		f[2*i] = float32(in[xp1+N]*w[wp2]) + float32(in[xp2]*w[wp1])
-		f[2*i+1] = float32(in[xp1]*w[wp1]) - float32(in[xp2-N]*w[wp2])
-	}
-	// Flat middle (no window).
-	if n := N4 - 2*nfold; n > 0 {
-		mid := f[2*nfold:][:2*n]
-		a := in[up+2*nfold:][:2*n]         // forwards from xp1
-		b := in[down-2*nfold-2*n+1:][:2*n] // backwards from xp2
-		for k := 0; k+1 < len(mid); k += 2 {
-			mid[k] = b[len(b)-1-k]
-			mid[k+1] = a[k]
-		}
-	}
-	for i := N4 - nfold; i < N4; i++ {
-		xp1, xp2 := up+2*i, down-2*i
-		wp1 := 2 * (i - (N4 - nfold))
-		wp2 := ov - 1 - wp1
-		f[2*i] = float32(-in[xp1-N]*w[wp1]) + float32(in[xp2]*w[wp2])
-		f[2*i+1] = float32(in[xp1]*w[wp2]) + float32(in[xp2+N]*w[wp1])
-	}
+	// Window, shuffle, fold (libopus clt_mdct_forward).
+	kernels.MDCTFold(f, in, m.Window32, N)
 
 	// Pre-rotation (float build: scaled before the FFT), the N/4-point
 	// complex FFT and the post-rotation for stride 1.

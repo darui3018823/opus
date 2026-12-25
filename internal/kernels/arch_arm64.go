@@ -29,3 +29,5 @@ func preEmphasisStereoArch(left, right []float32, src []float64, coef float32, m
 func dcRejectStereoArch(dst, src []float64, coef, rest, tiny float32, m *[2]float32) int { return 0 }
 
 func stereoEnergiesArch(src []float64, sums *[4]float32) int { return 0 }
+
+func mdctFoldArch(f, in, w []float32, n int) bool { return false }

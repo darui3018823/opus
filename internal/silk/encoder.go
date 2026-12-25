@@ -103,7 +103,8 @@ type Encoder struct {
 	ltpState            []int32   // Encoder-side LTP output history, Q0
 	nsq                 silkNSQState
 	nsqDelDec           kernels.NSQDelDec
-	nsqSeed             int32 // winning del-dec seed (silk_NSQ_del_dec writes this back to the bitstream)
+	nsqPlain            *kernels.NSQPlain // for complexities 0 and 1
+	nsqSeed             int32             // winning del-dec seed (silk_NSQ_del_dec writes this back to the bitstream)
 	lastFinalRange      uint32
 	// useTrellisNSQ enables the FLP noise-shape analysis + delayed-decision
 	// trellis NSQ (Q3+Q4) for active frames. Voiced frames use the perceptual

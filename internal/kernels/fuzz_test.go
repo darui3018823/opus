@@ -129,6 +129,7 @@ var fixedChecks = []kernelCheck{
 	checkDecimateFold, checkPolyQ16,
 	func(t *testing.T, r *rand.Rand, _ int) { checkNLSFSearch(t, r.Intn) },
 	func(t *testing.T, r *rand.Rand, _ int) { checkNSQDelDec(t, r) },
+	func(t *testing.T, r *rand.Rand, _ int) { checkNSQPlain(t, r) },
 }
 
 func FuzzKernelsFloat(f *testing.F) {

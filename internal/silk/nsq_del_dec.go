@@ -309,8 +309,8 @@ func (e *Encoder) silkNSQDelDec(
 						xPos := ltpMemLen + base - decisionDelay + i
 						shpPos := e.nsq.sLTPShpBufIdx - decisionDelay + i
 						if outPos >= 0 && outPos < len(pulses) && xPos >= 0 && xPos < len(e.nsq.xq) {
-							lane := d.Lane[bIdx][bWinner] & 3
-							pulses[outPos] = int16(silkRShiftRound(int64(d.QQ10[bIdx][lane]), 10))
+							lane := d.Lane(decisionDelay-1-i, bWinner) & 3
+							pulses[outPos] = int16(d.Pulse[bIdx][lane])
 							e.nsq.xq[xPos] = nsqScaleBoundaryXQ(d.XQQ14[bIdx][lane], gainsQ16[1])
 							if shpPos >= 0 && shpPos < len(e.nsq.sLTPShpQ14) {
 								e.nsq.sLTPShpQ14[shpPos] = d.ShapeQ14[bIdx][lane]
@@ -340,7 +340,7 @@ func (e *Encoder) silkNSQDelDec(
 		e.silkNoiseShapeQuantizerDelDec(signalType, xScQ10, pulses, frameOffset,
 			e.nsq.xq, ltpMemLen+frameOffset, sLTPQ15, aQ12, bQ14[:],
 			shape.AR_Q13[sf][:], lag, harmShapeFIRPackedQ14, shape.Tilt_Q14[sf],
-			shape.LF_shp_Q14[sf], gainsQ16[sf], lambdaQ10, offsetQ10, subframeLen,
+			shape.LF_shp_Q14[sf], gainsQ16[sf], gainsQ16[max(sf-1, 0)], lambdaQ10, offsetQ10, subframeLen,
 			subfrCount, shape.ShapingLPCOrder, e.lpcOrder, int(shape.Warping_Q16),
 			nStates, &smplBufIdx, decisionDelay)
 		subfrCount++
@@ -364,8 +364,8 @@ func (e *Encoder) silkNSQDelDec(
 		}
 		outPos := e.frameSize - decisionDelay + i
 		if outPos >= 0 && outPos < len(pulses) {
-			lane := d.Lane[lastIdx][winner] & 3
-			pulses[outPos] = int16(silkRShiftRound(int64(d.QQ10[lastIdx][lane]), 10))
+			lane := d.Lane(decisionDelay-1-i, winner) & 3
+			pulses[outPos] = int16(d.Pulse[lastIdx][lane])
 			e.nsq.xq[pxqOffset-decisionDelay+i] = clamp16(silkRShiftRound(int64(silkSMULWW(d.XQQ14[lastIdx][lane], gainQ10)), 8))
 			e.nsq.sLTPShpQ14[pxqOffset-decisionDelay+i] = d.ShapeQ14[lastIdx][lane]
 		}
@@ -412,7 +412,7 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 	harmShapeFIRPackedQ14 int32,
 	tiltQ14 int32,
 	lfShpQ14 int32,
-	gainQ16 int32,
+	gainQ16, prevGainQ16 int32,
 	lambdaQ10 int32,
 	offsetQ10 int32,
 	length int,
@@ -429,37 +429,38 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 	}
 	shpLagBase := e.nsq.sLTPShpBufIdx - lag + silkHarmShapeFIRTaps/2
 	predLagBase := e.nsq.sLTPBufIdx - lag + 5/2
-	gainQ10 := silkRSHIFT32(gainQ16, 6)
+	gainQ10, prevGainQ10 := silkRSHIFT32(gainQ16, 6), silkRSHIFT32(prevGainQ16, 6)
 	warp := int16(warpingQ16)
 	d := &e.nsqDelDec
 
 	sub := kernels.NSQSubframe{
-		X:          xQ10[:length],
-		States:     nStatesDelayedDecision,
-		Index:      *smplBufIdx,
-		Delay:      decisionDelay,
-		Pulses:     pulses,
-		PulsesBase: pulsesBase - decisionDelay,
-		XQ:         xq,
-		XQBase:     xqBase - decisionDelay,
-		ShpQ14:     e.nsq.sLTPShpQ14,
-		ShpBase:    e.nsq.sLTPShpBufIdx - decisionDelay,
-		PredQ15:    sLTPQ15,
-		PredBase:   e.nsq.sLTPBufIdx - decisionDelay,
-		Voiced:     signalType == SignalTypeVoiced,
-		Lag:        lag,
-		ShpLag:     shpLagBase,
-		PredLag:    predLagBase,
-		BQ14:       bQ14,
-		AQ12:       aQ12[:predictLPCOrder],
-		ARQ13:      arShpQ13[:shapingLPCOrder],
-		WarpQ16:    warp,
-		HarmQ14:    harmShapeFIRPackedQ14,
-		TiltQ14:    tiltQ14,
-		LFQ14:      lfShpQ14,
-		GainQ10:    gainQ10,
-		OffsetQ10:  offsetQ10,
-		LambdaQ10:  lambdaQ10,
+		X:           xQ10[:length],
+		States:      nStatesDelayedDecision,
+		Index:       *smplBufIdx,
+		Delay:       decisionDelay,
+		Pulses:      pulses,
+		PulsesBase:  pulsesBase - decisionDelay,
+		XQ:          xq,
+		XQBase:      xqBase - decisionDelay,
+		ShpQ14:      e.nsq.sLTPShpQ14,
+		ShpBase:     e.nsq.sLTPShpBufIdx - decisionDelay,
+		PredQ15:     sLTPQ15,
+		PredBase:    e.nsq.sLTPBufIdx - decisionDelay,
+		Voiced:      signalType == SignalTypeVoiced,
+		Lag:         lag,
+		ShpLag:      shpLagBase,
+		PredLag:     predLagBase,
+		BQ14:        bQ14,
+		AQ12:        aQ12[:predictLPCOrder],
+		ARQ13:       arShpQ13[:shapingLPCOrder],
+		WarpQ16:     warp,
+		HarmQ14:     harmShapeFIRPackedQ14,
+		TiltQ14:     tiltQ14,
+		LFQ14:       lfShpQ14,
+		GainQ10:     gainQ10,
+		PrevGainQ10: prevGainQ10,
+		OffsetQ10:   offsetQ10,
+		LambdaQ10:   lambdaQ10,
 	}
 	if subfr == 0 {
 		sub.OutFrom = decisionDelay
@@ -658,10 +659,10 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			rdMin ^= (rdMin ^ v) & m
 			winner ^= (winner ^ k) & int(m)
 		}
-		lanes, randState := &d.Lane[lastIdx], &d.RandState[lastIdx]
-		winnerRand := randState[lanes[winner&3]&3]
+		randState := &d.RandState[lastIdx]
+		winnerRand := randState[d.Lane(decisionDelay-1, winner)&3]
 		for k := 0; k < nStatesDelayedDecision; k++ {
-			if randState[lanes[k]&3] != winnerRand {
+			if randState[d.Lane(decisionDelay-1, k)&3] != winnerRand {
 				cand.RDc[0][k] = silkADD32(cand.RDc[0][k], math.MaxInt32>>4)
 				cand.RDc[1][k] = silkADD32(cand.RDc[1][k], math.MaxInt32>>4)
 			}
@@ -700,9 +701,13 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			pIdx := pulsesBase + i - decisionDelay
 			xIdx := xqBase + i - decisionDelay
 			if pIdx >= 0 && pIdx < len(pulses) && xIdx >= 0 && xIdx < len(xq) {
-				lane := lanes[winner&3] & 3
-				pulses[pIdx] = int16(silkRShiftRound(int64(d.QQ10[lastIdx][lane]), 10))
-				xq[xIdx] = clamp16(silkRShiftRound(int64(silkSMULWW(d.XQQ14[lastIdx][lane], d.GainQ10[lastIdx])), 8))
+				lane := d.Lane(decisionDelay-1, winner) & 3
+				gain := gainQ10
+				if i < decisionDelay {
+					gain = prevGainQ10
+				}
+				pulses[pIdx] = int16(d.Pulse[lastIdx][lane])
+				xq[xIdx] = clamp16(silkRShiftRound(int64(silkSMULWW(d.XQQ14[lastIdx][lane], gain)), 8))
 				idx := e.nsq.sLTPShpBufIdx - decisionDelay
 				if idx >= 0 && idx < len(e.nsq.sLTPShpQ14) {
 					e.nsq.sLTPShpQ14[idx] = d.ShapeQ14[lastIdx][lane]
@@ -724,15 +729,15 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			}
 		}
 		d.LFARQ14, d.DiffQ14, d.RDQ10 = cand.LFOut[0], cand.Diff[0], cand.RDc[0]
-		d.XQQ14[sIdx], d.QQ10[sIdx], d.ShapeQ14[sIdx] = cand.XQ[0], cand.Q[0], cand.LTPShp[0]
-		pred := &d.PredQ15[sIdx]
+		d.XQQ14[sIdx], d.ShapeQ14[sIdx] = cand.XQ[0], cand.LTPShp[0]
+		pred, pulse := &d.PredQ15[sIdx], &d.Pulse[sIdx]
 		for k := range pred {
 			pred[k] = silkLSHIFT32(cand.LPCExc[0][k], 1)
-			d.Seed[k] = silkADD32Ovflw(d.Seed[k], silkRShiftRound(int64(cand.Q[0][k]), 10))
+			pulse[k] = silkRShiftRound(int64(cand.Q[0][k]), 10)
+			d.Seed[k] = silkADD32Ovflw(d.Seed[k], pulse[k])
 		}
 		d.RandState[sIdx] = d.Seed
-		d.Lane[sIdx] = [4]uint8{0, 1, 2, 3}
-		d.GainQ10[sIdx] = gainQ10
+		d.PushLane()
 	}
 	*smplBufIdx = sIdx
 	if useLanes {

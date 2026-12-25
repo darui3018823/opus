@@ -207,6 +207,14 @@ func isDigitalSilence32(pcm []float32, lsbDepth int) bool {
 	return true
 }
 
+// analysisFullWindow is analysisWindow followed by its mirror image.
+var analysisFullWindow = func() (w [480]float32) {
+	for i, v := range analysisWindow {
+		w[i], w[len(w)-1-i] = v, v
+	}
+	return w
+}()
+
 // tonalityAnalysis is tonality_analysis for one 20 ms (at the input rate)
 // chunk of x starting at offset.
 func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbDepth int) {
@@ -257,13 +265,8 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 	isSilence := isDigitalSilence32(t.inmem[:], lsbDepth)
 
 	re, im := &t.fftRe, &t.fftIm
-	for i := 0; i < N2; i++ {
-		w := analysisWindow[i]
-		re[i] = float32(w * t.inmem[i])
-		im[i] = float32(w * t.inmem[N2+i])
-		re[N-i-1] = float32(w * t.inmem[N-i-1])
-		im[N-i-1] = float32(w * t.inmem[N+N2-i-1])
-	}
+	kernels.Mul32(re[:], t.inmem[:N], analysisFullWindow[:])
+	kernels.Mul32(im[:], t.inmem[N2:][:N], analysisFullWindow[:])
 	copy(t.inmem[:240], t.inmem[analysisBufSize-240:])
 	remaining := length - (analysisBufSize - t.memFill)
 	t.hpEnerAccum = downmixAndResample(x, t.inmem[240:], &t.downmixState,
@@ -518,19 +521,18 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 		t.lowECount += alphaE
 	}
 
-	for i := 0; i < 8; i++ {
-		var sum float32
-		for b := 0; b < 16; b++ {
-			sum += float32(analysisDCTTable[i*16+b] * logE[b])
-		}
-		BFCC[i] = sum
+	var edges [16]float32
+	for b := range edges {
+		edges[b] = t.highE[b] + t.lowE[b]
 	}
 	for i := 0; i < 8; i++ {
-		var sum float32
-		for b := 0; b < 16; b++ {
-			sum += float32(float32(analysisDCTTable[i*16+b]*float32(0.5)) * (t.highE[b] + t.lowE[b]))
+		row := analysisDCTTable[i*16:][:16]
+		var sum, mid float32
+		for b, d := range row {
+			sum += float32(d * logE[b])
+			mid += float32(float32(d*float32(0.5)) * edges[b])
 		}
-		midE[i] = sum
+		BFCC[i], midE[i] = sum, mid
 	}
 
 	frameStationarity /= analysisNBTBands

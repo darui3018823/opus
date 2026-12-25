@@ -158,3 +158,5 @@ func biquadStereoArch(dst, src []float64, coef *[6]float32, s *[4]float32) int {
 func dotEstimateArch(x, y []float32, sums *[2]float32) int { return 0 }
 
 func stereoAbsEstimateArch(l, r []float32, sums *[2]float32) int { return 0 }
+
+func mul32Arch(dst, a, b []float32) int { return 0 }

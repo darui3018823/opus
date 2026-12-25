@@ -27,3 +27,12 @@ func Sum32(dst, a, b []float32) {
 		dst[i] = a[i] + b[i]
 	}
 }
+
+// Mul32 sets dst[i] = a[i]*b[i] for i < len(dst). dst may be a or b; a
+// partial overlap is not allowed.
+func Mul32(dst, a, b []float32) {
+	a, b = a[:len(dst)], b[:len(dst)]
+	for i := mul32Arch(dst, a, b); i < len(dst); i++ {
+		dst[i] = a[i] * b[i]
+	}
+}

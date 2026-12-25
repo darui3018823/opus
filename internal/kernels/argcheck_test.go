@@ -139,6 +139,8 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 	short("PreEmphasisStereo src", func() { PreEmphasisStereo(f(8), f(8), d(15), 0.5, [2]float32{}) })
 	short("BiquadStereo", func() { BiquadStereo(d(7), d(8), [3]float32{}, [2]float32{}, 0, new([4]float32)) })
 	short("DCRejectStereo", func() { DCRejectStereo(d(7), d(8), 0.5, 0, [2]float32{}) })
+	short("Mul32 a", func() { Mul32(f(8), f(7), f(8)) })
+	short("Mul32 b", func() { Mul32(f(8), f(8), f(7)) })
 	short("DotEstimate32", func() { DotEstimate32(f(8), f(7)) })
 	short("StereoAbsEstimate", func() { StereoAbsEstimate(f(8), f(7)) })
 	short("Sum32 a", func() { Sum32(f(8), f(7), f(8)) })

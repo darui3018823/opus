@@ -70,11 +70,7 @@ func TestDecodeAllBandsIgnoresOldScratch(t *testing.T) {
 		tfRes := make([]int, NumBands48000)
 		pulses := make([]int, NumBands48000)
 		for i := range tfRes {
-			tfRes[i] = r.Intn(4) - 3
-			if short {
-				tfRes[i] += r.Intn(lm + 1)
-			}
-			tfRes[i] = max(tfRes[i], -lm)
+			tfRes[i] = tfSelectTable[lm][4*boolToInt(short)+r.Intn(4)]
 			n := ch * int(EBands48000[i+1]-EBands48000[i]) << lm
 			pulses[i] = r.Intn(1 + n*r.Intn(40))
 		}

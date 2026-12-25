@@ -56,11 +56,14 @@ func decodeBand(ctx *bandDecoder, X []float32, b, B int, lowband []float32, lm i
 	nB := int(uint32(n) / uint32(B))
 	tfChange := ctx.tfChange
 	recombine := max(tfChange, 0)
+	// tmp has the lowband while it is transformed, and then, if there are
+	// blocks to interleave, X's.
+	tmp := ctx.qs.reorder[:n]
 	if lowband != nil {
 		lowband = lowband[:n]
-		if scratch != nil && (recombine != 0 || (nB&1 == 0 && tfChange < 0) || B > 1) {
-			copy(scratch[:n], lowband)
-			lowband = scratch[:n]
+		if recombine != 0 || (nB&1 == 0 && tfChange < 0) {
+			copy(tmp, lowband)
+			lowband = tmp
 		}
 	}
 
@@ -83,13 +86,18 @@ func decodeBand(ctx *bandDecoder, X []float32, b, B int, lowband []float32, lm i
 		timeDivide++
 	}
 
-	if B > 1 && lowband != nil {
-		deinterleaveHadamard(lowband, nB>>recombine, B<<recombine, longBlocks)
-	}
-	cm := decodePartition(ctx, X, b, B, lowband, lm, gain, fill)
-	ctx.rot.flush()
+	var cm uint
 	if B > 1 {
-		interleaveHadamard(X, nB>>recombine, B<<recombine, longBlocks)
+		if lowband != nil {
+			deinterleaveHadamard(scratch[:n], lowband, nB>>recombine, B<<recombine, longBlocks)
+			lowband = scratch[:n]
+		}
+		cm = decodePartition(ctx, tmp, b, B, lowband, lm, gain, fill)
+		ctx.rot.flush()
+		interleaveHadamard(X, tmp, nB>>recombine, B<<recombine, longBlocks)
+	} else {
+		cm = decodePartition(ctx, X, b, B, lowband, lm, gain, fill)
+		ctx.rot.flush()
 	}
 
 	for ; timeDivide > 0; timeDivide-- {
@@ -485,11 +493,6 @@ func decodeAllBands(dec *entcode.Decoder, start, end int, X, Y []float32,
 		}
 		ctx.tfChange = tfRes[i]
 
-		lowbandScratch := scratch
-		if last {
-			lowbandScratch = nil
-		}
-
 		effectiveLowband := -1
 		xcm := uint(1)<<B - 1
 		ycm := xcm
@@ -533,13 +536,13 @@ func decodeAllBands(dec *entcode.Decoder, start, end int, X, Y []float32,
 			if !last {
 				outY = norm[normLen+bandStart-normOffset:]
 			}
-			xcm = decodeBand(ctx, Xband, b/2, B, lowband, lm, out, 1, lowbandScratch, xcm)
-			ycm = decodeBand(ctx, Y[bandStart:bandEnd], b/2, B, lowbandY, lm, outY, 1, lowbandScratch, ycm)
+			xcm = decodeBand(ctx, Xband, b/2, B, lowband, lm, out, 1, scratch, xcm)
+			ycm = decodeBand(ctx, Y[bandStart:bandEnd], b/2, B, lowbandY, lm, outY, 1, scratch, ycm)
 		case Y != nil:
-			xcm = decodeBandStereo(ctx, Xband, Y[bandStart:bandEnd], b, B, lowband, lm, out, lowbandScratch, xcm|ycm)
+			xcm = decodeBandStereo(ctx, Xband, Y[bandStart:bandEnd], b, B, lowband, lm, out, scratch, xcm|ycm)
 			ycm = xcm
 		default:
-			xcm = decodeBand(ctx, Xband, b, B, lowband, lm, out, 1, lowbandScratch, xcm|ycm)
+			xcm = decodeBand(ctx, Xband, b, B, lowband, lm, out, 1, scratch, xcm|ycm)
 			ycm = xcm
 		}
 		collapseMasks[i*C] = byte(xcm)

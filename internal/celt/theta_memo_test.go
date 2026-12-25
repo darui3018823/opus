@@ -48,7 +48,7 @@ func TestThetaMemoMatchesFullSecondPass(t *testing.T) {
 				}
 				bandE[c*NumBands48000+i] = math.Exp(4 * r.NormFloat64())
 			}
-			tfRes[i] = max(r.Intn(4)-3+boolToInt(short)*r.Intn(lm+1), -lm)
+			tfRes[i] = tfSelectTable[lm][4*boolToInt(short)+r.Intn(4)]
 			pulses[i] = size * 64 * (hi - lo) / frame
 		}
 

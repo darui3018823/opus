@@ -3,6 +3,7 @@ package celt
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"os"
 
 	"github.com/darui3018823/opus/internal/entcode"
@@ -374,56 +375,69 @@ var orderyTable = []int{
 	15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5,
 }
 
-func deinterleaveHadamard(X []float32, n0, stride, hadamard int) {
-	n := n0 * stride
-	var tmpBuf [maxPVQN]float32
-	var tmp []float32
-	if n <= maxPVQN {
-		tmp = tmpBuf[:n]
-	} else {
-		tmp = make([]float32, n)
-	}
-	if hadamard != 0 {
-		ordery := orderyTable[stride-2:]
-		for i := 0; i < stride; i++ {
-			for j := 0; j < n0; j++ {
-				tmp[ordery[i]*n0+j] = X[j*stride+i]
-			}
-		}
-	} else {
-		for i := 0; i < stride; i++ {
-			for j := 0; j < n0; j++ {
-				tmp[i*n0+j] = X[j*stride+i]
-			}
-		}
-	}
-	copy(X[:n], tmp)
+// blockOrder holds, for a band of n0 coefficients in each of stride blocks,
+// where deinterleave_hadamard and interleave_hadamard take each element from.
+type blockOrder struct {
+	split, merge []uint8
 }
 
-func interleaveHadamard(X []float32, n0, stride, hadamard int) {
-	n := n0 * stride
-	var tmpBuf [maxPVQN]float32
-	var tmp []float32
-	if n <= maxPVQN {
-		tmp = tmpBuf[:n]
-	} else {
-		tmp = make([]float32, n)
-	}
-	if hadamard != 0 {
-		ordery := orderyTable[stride-2:]
-		for i := 0; i < stride; i++ {
-			for j := 0; j < n0; j++ {
-				tmp[j*stride+i] = X[ordery[i]*n0+j]
-			}
-		}
-	} else {
-		for i := 0; i < stride; i++ {
-			for j := 0; j < n0; j++ {
-				tmp[j*stride+i] = X[i*n0+j]
+// blockOrders has the orders of all bands of the 48 kHz mode, by log2 of the
+// stride minus 1, whether the blocks are in Hadamard order, and n0.
+var blockOrders = func() (t [4][2][maxPVQN/2 + 1]blockOrder) {
+	for lm := range 4 {
+		for band := range NumBands48000 {
+			n := int(EBands48000[band+1]-EBands48000[band]) << lm
+			for l := range t {
+				stride := 2 << l
+				if n%stride != 0 {
+					continue
+				}
+				for hadamard := range 2 {
+					t[l][hadamard][n/stride] = newBlockOrder(n/stride, stride, hadamard)
+				}
 			}
 		}
 	}
-	copy(X[:n], tmp)
+	return
+}()
+
+func newBlockOrder(n0, stride, hadamard int) blockOrder {
+	o := blockOrder{split: make([]uint8, n0*stride), merge: make([]uint8, n0*stride)}
+	for i := range stride {
+		block := i
+		if hadamard != 0 {
+			block = orderyTable[stride-2+i]
+		}
+		for j := range n0 {
+			o.split[block*n0+j] = uint8(j*stride + i)
+			o.merge[j*stride+i] = uint8(block*n0 + j)
+		}
+	}
+	return o
+}
+
+func getBlockOrder(n0, stride, hadamard int) *blockOrder {
+	return &blockOrders[bits.Len(uint(stride))-2][hadamard][n0]
+}
+
+// deinterleaveHadamard is libopus deinterleave_hadamard from src to dst,
+// which must not overlap: it sorts the coefficients by block.
+func deinterleaveHadamard(dst, src []float32, n0, stride, hadamard int) {
+	reorder(dst, src, getBlockOrder(n0, stride, hadamard).split)
+}
+
+// interleaveHadamard is libopus interleave_hadamard, the inverse of
+// deinterleaveHadamard.
+func interleaveHadamard(dst, src []float32, n0, stride, hadamard int) {
+	reorder(dst, src, getBlockOrder(n0, stride, hadamard).merge)
+}
+
+func reorder(dst, src []float32, order []uint8) {
+	dst = dst[:len(order)]
+	src = src[:len(order)]
+	for i, from := range order {
+		dst[i] = src[from]
+	}
 }
 
 // ---- band context ----
@@ -1000,9 +1014,12 @@ func quantBand(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int
 	nB0 := nB
 
 	if B0 > 1 {
-		deinterleaveHadamard(X, nB>>uint(recombine), B0<<uint(recombine), longBlocks)
+		tmp := ctx.qs.reorder[:n]
+		copy(tmp, X)
+		deinterleaveHadamard(X, tmp, nB>>uint(recombine), B0<<uint(recombine), longBlocks)
 		if lowband != nil {
-			deinterleaveHadamard(lowband, nB>>uint(recombine), B0<<uint(recombine), longBlocks)
+			copy(tmp, lowband)
+			deinterleaveHadamard(lowband, tmp, nB>>uint(recombine), B0<<uint(recombine), longBlocks)
 		}
 	}
 
@@ -1013,7 +1030,9 @@ func quantBand(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int
 	}
 	ctx.rot.flush()
 	if B0 > 1 {
-		interleaveHadamard(X, nB>>uint(recombine), B0<<uint(recombine), longBlocks)
+		tmp := ctx.qs.reorder[:n]
+		copy(tmp, X)
+		interleaveHadamard(X, tmp, nB>>uint(recombine), B0<<uint(recombine), longBlocks)
 	}
 	nB = nB0
 	B = B0
@@ -1242,6 +1261,8 @@ type quantAllBandsScratch struct {
 	// pvq is op_pvq_search's working storage.
 	pvq kernels.PVQSearch
 	rot rotationCache
+	// reorder has a band while its blocks are interleaved or separated.
+	reorder [maxPVQN]float32
 	// The theta RDO's first pass, range coder snapshots and band copies.
 	memo                                 thetaMemo
 	noMemo                               bool // for tests: derive everything twice

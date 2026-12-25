@@ -3,6 +3,7 @@ package opus
 import (
 	framing "github.com/darui3018823/opus/internal"
 	"github.com/darui3018823/opus/internal/celt"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // celtOnlyStereoWidthQ14 mirrors the silk_mode.stereoWidth_Q14 that
@@ -60,10 +61,8 @@ func applyGainFade(pcm []float64, g1, g2 float32, channels, sampleRate int) {
 			pcm[i*channels+c] = float64(g * float32(pcm[i*channels+c]))
 		}
 	}
-	for i := overlap; i < frameSize; i++ {
-		for c := 0; c < channels; c++ {
-			pcm[i*channels+c] = float64(g2 * float32(pcm[i*channels+c]))
-		}
+	if overlap < frameSize {
+		kernels.Gain64(pcm[overlap*channels:frameSize*channels], g2)
 	}
 }
 

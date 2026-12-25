@@ -108,24 +108,11 @@ func hpCutoff(in []float64, cutoffHz int32, out []float64, hpMem *[4]float32, fr
 // channel waits for the step before, and the other channel fills the gaps.
 func biquadResStereo(in []float64, bQ28 [3]int32, aQ28 [2]int32, s *[4]float32, out []float64, n int) {
 	const scale = float32(1.0 / (1 << 28))
-	a0 := float32(aQ28[0]) * scale
-	a1 := float32(aQ28[1]) * scale
-	b0 := float32(bQ28[0]) * scale
-	b1 := float32(bQ28[1]) * scale
-	b2 := float32(bQ28[2]) * scale
-	l0, l1, r0, r1 := s[0], s[1], s[2], s[3]
-	in, out = in[:2*n], out[:2*n]
-	for k := 0; k+1 < len(in) && k+1 < len(out); k += 2 {
-		x, y := float32(in[k]), float32(in[k+1])
-		u := float32(l0 + float32(b0*x))
-		v := float32(r0 + float32(b0*y))
-		l0 = float32(float32(l1-float32(u*a0)) + float32(b1*x))
-		r0 = float32(float32(r1-float32(v*a0)) + float32(b1*y))
-		l1 = float32(float32(float32(-u*a1)+float32(b2*x)) + hpVerySmall)
-		r1 = float32(float32(float32(-v*a1)+float32(b2*y)) + hpVerySmall)
-		out[k], out[k+1] = float64(u), float64(v)
-	}
-	s[0], s[1], s[2], s[3] = l0, l1, r0, r1
+	b := [3]float32{float32(bQ28[0]) * scale, float32(bQ28[1]) * scale, float32(bQ28[2]) * scale}
+	a := [2]float32{float32(aQ28[0]) * scale, float32(aQ28[1]) * scale}
+	state := [4]float32{s[0], s[2], s[1], s[3]}
+	kernels.BiquadStereo(out, in[:2*n], b, a, hpVerySmall, &state)
+	*s = [4]float32{state[0], state[2], state[1], state[3]}
 }
 
 // dcReject ports the float dc_reject: a first-order DC blocker at cutoffHz.

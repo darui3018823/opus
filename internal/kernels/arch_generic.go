@@ -150,3 +150,7 @@ func stereoEnergiesArch(src []float64, sums *[4]float32) int { return 0 }
 func mdctFoldArch(f, in, w []float32, n int) bool { return false }
 
 func absSumRowsArch(rows *[5][176]float32, blocks int, sums *[5]float32) bool { return false }
+
+func gain64Arch(x []float64, g float32) int { return 0 }
+
+func biquadStereoArch(dst, src []float64, coef *[6]float32, s *[4]float32) int { return 0 }

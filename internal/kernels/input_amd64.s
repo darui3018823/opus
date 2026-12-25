@@ -152,3 +152,76 @@ seloop:
 	VMOVUPS X15, (DI)
 	VZEROUPPER
 	RET
+
+// func gain64SSE2(x *float64, blocks int, gain float32)
+TEXT ·gain64SSE2(SB), NOSPLIT, $0-20
+	MOVQ   x+0(FP), DI
+	MOVQ   blocks+8(FP), CX
+	MOVSS  gain+16(FP), X4
+	SHUFPS $0, X4, X4
+
+gainloop:
+	MOVUPD   0(DI), X0
+	MOVUPD   16(DI), X1
+	CVTPD2PS X0, X0
+	CVTPD2PS X1, X1
+	MULPS    X4, X0
+	MULPS    X4, X1
+	CVTPS2PD X0, X0
+	CVTPS2PD X1, X1
+	MOVUPD   X0, 0(DI)
+	MOVUPD   X1, 16(DI)
+	ADDQ     $32, DI
+	DECQ     CX
+	JNZ      gainloop
+	RET
+
+// PAIR loads the float32 at off(AX) into the two low lanes of x.
+#define PAIR(off, x) \
+	MOVSS    off(AX), x \
+	UNPCKLPS x, x
+
+// func biquadStereoSSE2(dst, src *float64, pairs int, coef *[6]float32, s *[4]float32)
+TEXT ·biquadStereoSSE2(SB), NOSPLIT, $0-40
+	MOVQ  dst+0(FP), DI
+	MOVQ  src+8(FP), SI
+	MOVQ  pairs+16(FP), CX
+	MOVQ  coef+24(FP), AX
+	MOVQ  s+32(FP), DX
+	PAIR(0, X8)   // b0
+	PAIR(4, X9)   // b1
+	PAIR(8, X10)  // b2
+	PAIR(12, X11) // a0
+	PAIR(16, X12) // a1
+	PAIR(20, X13) // tiny
+	MOVSD 0(DX), X6   // s0
+	MOVSD 8(DX), X7   // s1
+
+bqloop:
+	MOVUPD   (SI), X0
+	CVTPD2PS X0, X0
+	MOVAPS   X0, X1
+	MULPS    X8, X1
+	ADDPS    X6, X1      // y
+	CVTPS2PD X1, X2
+	MOVUPD   X2, (DI)
+	MOVAPS   X1, X2
+	MULPS    X11, X2
+	MOVAPS   X7, X6
+	SUBPS    X2, X6      // s1 - y*a0
+	MOVAPS   X0, X2
+	MULPS    X9, X2
+	ADDPS    X2, X6
+	MULPS    X12, X1
+	MULPS    X10, X0
+	SUBPS    X1, X0      // -y*a1 + b2*x
+	ADDPS    X13, X0
+	MOVAPS   X0, X7
+	ADDQ     $16, SI
+	ADDQ     $16, DI
+	DECQ     CX
+	JNZ      bqloop
+
+	MOVSD X6, 0(DX)
+	MOVSD X7, 8(DX)
+	RET

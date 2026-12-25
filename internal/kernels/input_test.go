@@ -105,3 +105,52 @@ func checkInput(t *testing.T, r *rand.Rand, trial int) {
 		}
 	}
 }
+
+func TestInputFiltersMatchScalar(t *testing.T) { runTrials(t, 98, 600, checkInputFilters) }
+
+func checkInputFilters(t *testing.T, r *rand.Rand, trial int) {
+	src := make([]float64, 2*r.Intn(60)+r.Intn(2))
+	for i := range src {
+		src[i] = r.NormFloat64()
+	}
+	g := float32(r.NormFloat64())
+	got := append([]float64{}, src...)
+	Gain64(got, g)
+	for i, v := range src {
+		if want := float64(g * float32(v)); got[i] != want {
+			t.Fatalf("gain n %d: [%d] = %v, want %v", len(src), i, got[i], want)
+		}
+	}
+
+	src = src[:len(src)&^1]
+	b := [3]float32{r.Float32(), -2 * r.Float32(), r.Float32()}
+	a := [2]float32{-1.9 * r.Float32(), 0.9 * r.Float32()}
+	const tiny = float32(1e-30)
+	var s, wantS [4]float32
+	for i := range s {
+		s[i] = float32(r.NormFloat64())
+	}
+	wantS = s
+	want := make([]float64, len(src))
+	for i := range src {
+		s0, s1 := &wantS[i&1], &wantS[2+i&1]
+		x := float32(src[i])
+		y := *s0 + float32(b[0]*x)
+		*s0 = float32(*s1-float32(y*a[0])) + float32(b[1]*x)
+		*s1 = float32(float32(-y*a[1])+float32(b[2]*x)) + tiny
+		want[i] = float64(y)
+	}
+	dst := make([]float64, len(src))
+	if trial%2 == 0 {
+		dst = src // in place
+	}
+	BiquadStereo(dst, src, b, a, tiny, &s)
+	for i := range want {
+		if dst[i] != want[i] {
+			t.Fatalf("biquad n %d: [%d] = %v, want %v", len(src), i, dst[i], want[i])
+		}
+	}
+	if i := sameSlices(s[:], wantS[:]); i >= 0 {
+		t.Fatalf("biquad n %d: state %v, want %v", len(src), s, wantS)
+	}
+}

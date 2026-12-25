@@ -291,6 +291,7 @@ type Encoder struct {
 	// silkInScratch and silkResScratch hold silkInput's per-channel int16
 	// resampler input and output; both are consumed before it returns.
 	silkInScratch, silkResScratch [2][]int16
+	silkInPairs                   []int16 // stereo input before deinterleaving
 	// celtPrefillTail is the last 2.5 ms of the previous packet's CELT input
 	// (libopus tmp_prefill from the delay buffer), the prefill of the CELT
 	// encoder after a mode transition.
@@ -2375,39 +2376,27 @@ func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 	}
 	ch := e.channels
 	n := len(pcm) / ch
-	out := growFloat64s(e.silkInOut, want)[:0]
-	var perChannelBuf [2][]int16
-	perChannel := perChannelBuf[:0]
-	if ch > len(perChannelBuf) {
-		perChannel = make([][]int16, 0, ch)
+	if ch == 2 {
+		e.silkInPairs = slices.Grow(e.silkInPairs[:0], 2*n)[:2*n]
+		silk.Float2Int16s(e.silkInPairs, pcm[:2*n])
 	}
+	out := growFloat64s(e.silkInOut, want)
+	clear(out)
 	for c := 0; c < ch; c++ {
-		var in, res []int16
-		if c < len(e.silkInScratch) {
-			in, res = e.silkInScratch[c][:0], e.silkResScratch[c][:0]
-		}
+		in := slices.Grow(e.silkInScratch[c][:0], n)[:n]
 		if ch == 1 {
-			in = slices.Grow(in, n)[:n]
 			silk.Float2Int16s(in, pcm[:n])
 		} else {
-			for i := 0; i < n; i++ {
-				in = append(in, silk.Float2Int16Sample(pcm[i*ch+c]))
+			pairs := e.silkInPairs[:2*len(in)]
+			for i := range in {
+				in[i] = pairs[2*i+c]
 			}
 		}
-		res = e.silkInputResamplers[c].ProcessAppend(res, in)
-		if c < len(e.silkInScratch) {
-			e.silkInScratch[c], e.silkResScratch[c] = in, res
-		}
-		perChannel = append(perChannel, res)
-	}
-	m := want / ch
-	for i := 0; i < m; i++ {
-		for c := 0; c < ch; c++ {
-			v := 0.0
-			if i < len(perChannel[c]) {
-				v = float64(perChannel[c][i]) / 32768
-			}
-			out = append(out, v)
+		res := e.silkInputResamplers[c].ProcessAppend(e.silkResScratch[c][:0], in)
+		e.silkInScratch[c], e.silkResScratch[c] = in, res
+		dst := out[c:]
+		for i, v := range res[:min(len(res), want/ch)] {
+			dst[i*ch] = float64(v) / 32768
 		}
 	}
 	e.silkInOut = out

@@ -65,3 +65,35 @@ func StereoEnergies(src []float64) (xx, yy, xy float32) {
 	}
 	return xx, yy, xy
 }
+
+// Gain64 sets x[i] = float32(x[i])*g, a float32 product.
+func Gain64(x []float64, g float32) {
+	for i := gain64Arch(x, g); i < len(x); i++ {
+		x[i] = float64(g * float32(x[i]))
+	}
+}
+
+// BiquadStereo runs silk_biquad_res (direct form II transposed) over the
+// interleaved pairs in src, both channels with the coefficients b and a: for
+// each channel, with the state s0, s1,
+//
+//	y = s0 + b0*x;  s0 = (s1 - y*a0) + b1*x;  s1 = (-y*a1 + b2*x) + tiny
+//
+// s holds s0 of both channels and then s1. dst may be src.
+func BiquadStereo(dst, src []float64, b [3]float32, a [2]float32, tiny float32, s *[4]float32) {
+	dst = dst[:len(src)]
+	coef := [6]float32{b[0], b[1], b[2], a[0], a[1], tiny}
+	pairs := biquadStereoArch(dst, src, &coef, s)
+	l0, r0, l1, r1 := s[0], s[1], s[2], s[3]
+	for i := 2 * pairs; i+1 < len(src); i += 2 {
+		x, y := float32(src[i]), float32(src[i+1])
+		u := l0 + float32(b[0]*x)
+		v := r0 + float32(b[0]*y)
+		l0 = float32(l1-float32(u*a[0])) + float32(b[1]*x)
+		r0 = float32(r1-float32(v*a[0])) + float32(b[1]*y)
+		l1 = float32(float32(-u*a[1])+float32(b[2]*x)) + tiny
+		r1 = float32(float32(-v*a[1])+float32(b[2]*y)) + tiny
+		dst[i], dst[i+1] = float64(u), float64(v)
+	}
+	*s = [4]float32{l0, r0, l1, r1}
+}

@@ -833,9 +833,7 @@ func (e *Encoder) syncLegacyNSQState() {
 	if ltpMemLen > 0 && len(e.nsq.xq) >= ltpMemLen {
 		// After silkNSQDelDec shifts e.nsq.xq left by frameSize, the first
 		// ltpMemLen int16 samples hold the most recent reconstructed output.
-		for i := 0; i < ltpMemLen; i++ {
-			e.ltpState[i] = int32(e.nsq.xq[i])
-		}
+		copy(e.ltpState, e.nsq.xq)
 	}
 	if len(e.lpcState) == silkMaxLPCOrder {
 		copy(e.lpcState, e.nsq.sLPCQ14[:silkMaxLPCOrder])
@@ -853,9 +851,7 @@ func (e *Encoder) syncTrellisNSQState() {
 	if len(e.nsq.xq) != ltpMemLen+e.frameSize {
 		e.nsq = newSilkNSQState(e.frameSize, ltpMemLen)
 	}
-	for i := 0; i < ltpMemLen; i++ {
-		e.nsq.xq[i] = clamp16(e.ltpState[i])
-	}
+	copy(e.nsq.xq, e.ltpState)
 	for i := ltpMemLen; i < len(e.nsq.xq); i++ {
 		e.nsq.xq[i] = 0
 	}

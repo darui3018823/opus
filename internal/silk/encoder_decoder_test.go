@@ -1289,7 +1289,7 @@ func TestStereoOnlyMiddleStatePersistsAcrossPackets(t *testing.T) {
 		enc.side.lpcState[i] = int32(1000 + i)
 	}
 	for i := range enc.side.ltpState {
-		enc.side.ltpState[i] = int32(2000 - i)
+		enc.side.ltpState[i] = int16(2000 - i)
 	}
 	for i := range enc.side.nsq.xq {
 		enc.side.nsq.xq[i] = int16(300 - i%600)
@@ -1426,7 +1426,7 @@ func TestHomebrewToTrellisNSQStateHandoff(t *testing.T) {
 					historyStart := len(enc.ltpState) - frameSize
 					maxDiff := int32(0)
 					for i, sample := range decoded {
-						got := enc.ltpState[historyStart+i]
+						got := int32(enc.ltpState[historyStart+i])
 						want := int32(math.Round(sample * 32768.0))
 						diff := got - want
 						if diff < 0 {

@@ -98,7 +98,7 @@ type Encoder struct {
 	prevGainIdx         int       // Previous absolute gain index, matching decoder state
 	prevGainQ16         int32     // Previous synthesis gain, matching decoder state
 	lpcState            []int32   // Encoder-side LPC synthesis state, Q14
-	ltpState            []int32   // Encoder-side LTP output history, Q0
+	ltpState            []int16   // Encoder-side LTP output history, Q0
 	nsq                 silkNSQState
 	nsqDelDec           kernels.NSQDelDec
 	nsqPlain            *kernels.NSQPlain // for complexities 0 and 1
@@ -319,7 +319,7 @@ type encoderFrameState struct {
 	prevLagIndex    int
 	prevGainQ16     int32
 	lpcState        []int32
-	ltpState        []int32
+	ltpState        []int16
 	nsq             silkNSQState
 	shapeHarmSmooth float64
 	shapeTiltSmooth float64
@@ -388,7 +388,7 @@ func NewEncoderWithFrameMs(sampleRate, channels, frameMs int) (*Encoder, error) 
 		prevGainIdx:      10,
 		prevGainQ16:      65536,
 		lpcState:         make([]int32, silkMaxLPCOrder),
-		ltpState:         make([]int32, silkLTPMemLengthMs*(sampleRate/1000)),
+		ltpState:         make([]int16, silkLTPMemLengthMs*(sampleRate/1000)),
 		nsq:              newSilkNSQState(frameSize, silkLTPMemLengthMs*(sampleRate/1000)),
 
 		xBuf:                 make([]float64, (peLtpMemLengthMs+silkLAShapeMs)*(sampleRate/1000)+frameSize),
@@ -1154,7 +1154,7 @@ func (e *Encoder) snapshotFrameState() encoderFrameState {
 		prevLagIndex:    e.prevLagIndex,
 		prevGainQ16:     e.prevGainQ16,
 		lpcState:        append([]int32(nil), e.lpcState...),
-		ltpState:        append([]int32(nil), e.ltpState...),
+		ltpState:        append([]int16(nil), e.ltpState...),
 		nsq:             e.nsq.clone(),
 		shapeHarmSmooth: e.shapeHarmSmooth,
 		shapeTiltSmooth: e.shapeTiltSmooth,
@@ -2616,7 +2616,9 @@ func (e *Encoder) closedLoopNSQHomebrew(
 	ltpMemLen := len(e.ltpState)
 	sLTPQ15 := make([]int32, ltpMemLen+e.frameSize)
 	outBufQ0 := make([]int32, ltpMemLen+e.frameSize)
-	copy(outBufQ0, e.ltpState)
+	for i, v := range e.ltpState {
+		outBufQ0[i] = int32(v)
+	}
 	sLTPBufIdx := ltpMemLen
 
 	sLPCQ14 := make([]int32, silkMaxLPCOrder+subframeLen)
@@ -2756,9 +2758,7 @@ func (e *Encoder) closedLoopNSQHomebrew(
 	if e.frameSize <= ltpMemLen {
 		mvLen := ltpMemLen - e.frameSize
 		copy(e.ltpState[:mvLen], e.ltpState[e.frameSize:])
-		for i := 0; i < e.frameSize; i++ {
-			e.ltpState[mvLen+i] = int32(output[i])
-		}
+		copy(e.ltpState[mvLen:], output)
 	}
 	e.syncTrellisNSQState()
 	return pulses

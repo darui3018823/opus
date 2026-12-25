@@ -215,24 +215,100 @@ func (dec *Decoder) DecodeIcdf(icdf []uint8, ftb int) int {
 }
 
 // DecodeIcdf2 is DecodeIcdf for the two-entry table {p0, 0}: it returns 0
-// or 1 and leaves the decoder in the same state. The symbol is selected with
-// masks instead of a branch, as such symbols (signs) are close to random.
+// or 1 and leaves the decoder in the same state. The symbol is selected
+// without data-dependent branches, as such symbols (signs) are close to random.
 func (dec *Decoder) DecodeIcdf2(p0 uint8, ftb int) int {
 	r := dec.rng >> (uint(ftb) & 31)
 	s1 := r * uint32(p0)
-	var one uint32
+	win0 := dec.win - uint64(s1)<<32
+	rng0 := dec.rng - s1
+	ret := 0
 	if uint32(dec.win>>32) < s1 {
-		one = 1
+		win0 = dec.win
+		rng0 = s1
+		ret = 1
 	}
-	m := -one
-	// ret 0: t = rng, s = s1. ret 1: t = s1, s = 0.
-	t := dec.rng ^ ((dec.rng ^ s1) & m)
-	sv := s1 &^ m
-	dec.normalize(dec.win-uint64(sv)<<32, t-sv)
-	if dec.ahead < 0 {
-		dec.refill()
+	if rng0 <= CodeBot {
+		dec.normalize(win0, rng0)
+		if dec.ahead < 0 {
+			dec.refill()
+		}
+		return ret
 	}
-	return int(one)
+	dec.win = win0
+	dec.rng = rng0
+	return ret
+}
+
+// DecodeSigns16 decodes SILK pulse signs for every position in p whose bit is
+// set in mask, using the two-entry ICDF {p0, 0} with ftb = 8. Symbol 0 negates
+// the pulse; symbol 1 leaves it positive. Keeping the decoder window in locals
+// avoids reloading Decoder fields on every pulse.
+func (dec *Decoder) DecodeSigns16(p *[16]int16, mask uint16, p0 uint8) {
+	win, rng, ahead := dec.win, dec.rng, dec.ahead
+	p0u := uint32(p0)
+	for mask != 0 {
+		k := bits.TrailingZeros16(mask)
+		mask &= mask - 1
+		s1 := (rng >> 8) * p0u
+		win0 := win - uint64(s1)<<32
+		rng0 := rng - s1
+		neg := int16(-1)
+		if uint32(win>>32) < s1 {
+			win0 = win
+			rng0 = s1
+			neg = 0
+		}
+		win, rng = win0, rng0
+		if rng <= CodeBot {
+			sh := uint(31-bits.Len32(rng-1)) & 24
+			rng <<= sh
+			win <<= sh
+			ahead -= int(sh)
+			if ahead < 0 {
+				dec.win, dec.rng, dec.ahead = win, rng, ahead
+				dec.refill()
+				win, rng, ahead = dec.win, dec.rng, dec.ahead
+			}
+		}
+		v := p[k&15]
+		p[k&15] = (v ^ neg) - neg
+	}
+	dec.win, dec.rng, dec.ahead = win, rng, ahead
+}
+
+// DecodeIcdf2Seq decodes len(probs) binary symbols with two-entry ICDFs
+// {probs[j], 0} at ftb = 8 and packs them big-endian with symbol 0 -> bit 1
+// and symbol 1 -> bit 0 (matching SILK shellDecodeOne).
+func (dec *Decoder) DecodeIcdf2Seq(probs []uint8) int {
+	win, rng, ahead := dec.win, dec.rng, dec.ahead
+	pos := 0
+	for _, p0 := range probs {
+		s1 := (rng >> 8) * uint32(p0)
+		win0 := win - uint64(s1)<<32
+		rng0 := rng - s1
+		bit := 1
+		if uint32(win>>32) < s1 {
+			win0 = win
+			rng0 = s1
+			bit = 0
+		}
+		win, rng = win0, rng0
+		pos = pos<<1 | bit
+		if rng <= CodeBot {
+			sh := uint(31-bits.Len32(rng-1)) & 24
+			rng <<= sh
+			win <<= sh
+			ahead -= int(sh)
+			if ahead < 0 {
+				dec.win, dec.rng, dec.ahead = win, rng, ahead
+				dec.refill()
+				win, rng, ahead = dec.win, dec.rng, dec.ahead
+			}
+		}
+	}
+	dec.win, dec.rng, dec.ahead = win, rng, ahead
+	return pos
 }
 
 // DecodeBitLogp decodes a single bit with probability 1/(1<<logp) of being 1.
@@ -253,10 +329,15 @@ func (dec *Decoder) DecodeBitLogp(logp uint) bool {
 		win -= uint64(r) << 32
 		rng = dec.rng - r
 	}
-	dec.normalize(win, rng)
-	if dec.ahead < 0 {
-		dec.refill()
+	if rng <= CodeBot {
+		dec.normalize(win, rng)
+		if dec.ahead < 0 {
+			dec.refill()
+		}
+		return val
 	}
+	dec.win = win
+	dec.rng = rng
 	return val
 }
 

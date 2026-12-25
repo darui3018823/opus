@@ -2111,12 +2111,14 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 	clear(pulses)
 
 	var sumPulsesBuf, nLShiftsBuf [maxPulseBlocks]int
+	var maskBuf [maxPulseBlocks]uint16
 	sumPulses := sumPulsesBuf[:0]
 	nLShifts := nLShiftsBuf[:0]
+	masks := maskBuf[:0]
 	if iter <= maxPulseBlocks {
-		sumPulses, nLShifts = sumPulsesBuf[:iter], nLShiftsBuf[:iter]
+		sumPulses, nLShifts, masks = sumPulsesBuf[:iter], nLShiftsBuf[:iter], maskBuf[:iter]
 	} else {
-		sumPulses, nLShifts = make([]int, iter), make([]int, iter)
+		sumPulses, nLShifts, masks = make([]int, iter), make([]int, iter), make([]uint16, iter)
 	}
 
 	for i := 0; i < iter; i++ {
@@ -2134,10 +2136,10 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 		}
 	}
 
-	// Shell-decode each full block.
+	// Shell-decode each full block and record which positions are non-zero.
 	for i := 0; i < iter; i++ {
 		if sumPulses[i] > 0 {
-			shellDecode(dec, (*[shellCodecFrameLength]int16)(pulses[i*shellCodecFrameLength:]), sumPulses[i])
+			masks[i] = shellDecode(dec, (*[shellCodecFrameLength]int16)(pulses[i*shellCodecFrameLength:]), sumPulses[i])
 		}
 	}
 
@@ -2145,14 +2147,19 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 	for i := 0; i < iter; i++ {
 		if nLShifts[i] > 0 {
 			blockStart := i * shellCodecFrameLength
-			for k := blockStart; k < blockStart+shellCodecFrameLength; k++ {
-				absQ := int(pulses[k])
+			var m uint16
+			for k := 0; k < shellCodecFrameLength; k++ {
+				absQ := int(pulses[blockStart+k])
 				for j := 0; j < nLShifts[i]; j++ {
 					absQ <<= 1
-					absQ += dec.DecodeIcdf(silkLSBICDFDec[:], 8)
+					absQ += dec.DecodeIcdf2(silkLSBICDFDec[0], 8)
 				}
-				pulses[k] = int16(absQ)
+				pulses[blockStart+k] = int16(absQ)
+				if absQ != 0 {
+					m |= 1 << uint(k)
+				}
 			}
+			masks[i] = m
 			sumPulses[i] |= nLShifts[i] << 5
 		}
 	}
@@ -2161,7 +2168,7 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 	if d.trace != nil {
 		d.lastTellBeforeSigns = dec.ECTell()
 	}
-	d.decodeSigns(dec, pulses, alignedLen, signalType, quantOffset, sumPulses)
+	d.decodeSigns(dec, pulses, alignedLen, signalType, quantOffset, sumPulses, masks)
 	if d.trace != nil && len(d.trace.Frames) > 0 {
 		tf := &d.trace.Frames[len(d.trace.Frames)-1]
 		tf.RateLevelIdx = rateLevelIdx
@@ -2171,53 +2178,64 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 }
 
 // shellDecode is silk_shell_decoder: it distributes total pulses (1..16) over
-// the zeroed block p. The counts are split top down, the left half of every
-// range before its right half; empty ranges have no symbols.
-func shellDecode(dec *entcode.Decoder, p *[shellCodecFrameLength]int16, total int) {
+// the zeroed block p and returns the bitmask of non-zero positions. The counts
+// are split top down, the left half of every range before its right half;
+// empty ranges have no symbols.
+func shellDecode(dec *entcode.Decoder, p *[shellCodecFrameLength]int16, total int) uint16 {
 	if total == 1 {
-		shellDecodeOne(dec, p[:], silkShellSingle[:])
-		return
+		return shellDecodeOne(dec, p[:], silkShellSingle[:])
 	}
 	n := shellSplit(dec, &silkShellCodeTable3, total)
-	shellDecode8(dec, (*[8]int16)(p[:8]), n)
-	shellDecode8(dec, (*[8]int16)(p[8:]), total-n)
+	lo := shellDecode8(dec, (*[8]int16)(p[:8]), n)
+	hi := shellDecode8(dec, (*[8]int16)(p[8:]), total-n)
+	return lo | hi<<8
 }
 
-func shellDecode8(dec *entcode.Decoder, p *[8]int16, total int) {
+func shellDecode8(dec *entcode.Decoder, p *[8]int16, total int) uint16 {
 	if total <= 1 {
 		if total == 1 {
-			shellDecodeOne(dec, p[:], silkShellSingle[1:])
+			return shellDecodeOne(dec, p[:], silkShellSingle[1:])
 		}
-		return
+		return 0
 	}
 	n := shellSplit(dec, &silkShellCodeTable2, total)
-	shellDecode4(dec, (*[4]int16)(p[:4]), n)
-	shellDecode4(dec, (*[4]int16)(p[4:]), total-n)
+	lo := shellDecode4(dec, (*[4]int16)(p[:4]), n)
+	hi := shellDecode4(dec, (*[4]int16)(p[4:]), total-n)
+	return lo | hi<<4
 }
 
-func shellDecode4(dec *entcode.Decoder, p *[4]int16, total int) {
+func shellDecode4(dec *entcode.Decoder, p *[4]int16, total int) uint16 {
 	if total <= 1 {
 		if total == 1 {
-			shellDecodeOne(dec, p[:], silkShellSingle[2:])
+			return shellDecodeOne(dec, p[:], silkShellSingle[2:])
 		}
-		return
+		return 0
 	}
 	n := shellSplit(dec, &silkShellCodeTable1, total)
-	shellDecode2(dec, (*[2]int16)(p[:2]), n)
-	shellDecode2(dec, (*[2]int16)(p[2:]), total-n)
+	lo := shellDecode2(dec, (*[2]int16)(p[:2]), n)
+	hi := shellDecode2(dec, (*[2]int16)(p[2:]), total-n)
+	return lo | hi<<2
 }
 
-func shellDecode2(dec *entcode.Decoder, p *[2]int16, total int) {
-	n := total
+func shellDecode2(dec *entcode.Decoder, p *[2]int16, total int) uint16 {
 	switch total {
 	case 0:
-		return
+		return 0
 	case 1:
-		n = dec.DecodeIcdf2(silkShellSingle[3], 8)
+		n := dec.DecodeIcdf2(silkShellSingle[3], 8)
+		p[0], p[1] = int16(n), int16(1-n)
+		return uint16(2 - n)
 	default:
-		n = shellSplit(dec, &silkShellCodeTable0, total)
+		n := shellSplit(dec, &silkShellCodeTable0, total)
+		p[0], p[1] = int16(n), int16(total-n)
+		m := uint16(3)
+		if n == 0 {
+			m = 2
+		} else if n == total {
+			m = 1
+		}
+		return m
 	}
-	p[0], p[1] = int16(n), int16(total-n)
 }
 
 // shellSplit decodes how many of total pulses are in the left half.
@@ -2233,18 +2251,16 @@ var silkShellSingle = [4]uint8{
 }
 
 // shellDecodeOne places a single pulse in the zeroed range p of 1<<len(prob)
-// samples. Every split has a symbol, of two values, so the position is found
-// without branches on it.
-func shellDecodeOne(dec *entcode.Decoder, p []int16, prob []uint8) {
-	pos := 0
-	for _, q := range prob {
-		pos = 2*pos + 1 - dec.DecodeIcdf2(q, 8)
-	}
+// samples and returns its bitmask. Every split has a symbol, of two values,
+// so the position is found without branches on it.
+func shellDecodeOne(dec *entcode.Decoder, p []int16, prob []uint8) uint16 {
+	pos := dec.DecodeIcdf2Seq(prob)
 	p[pos] = 1
+	return 1 << uint(pos)
 }
 
 // decodeSigns decodes signs for non-zero pulses.
-func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, signalType, quantOffset int, sumPulses []int) {
+func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, signalType, quantOffset int, sumPulses []int, masks []uint16) {
 	iter := frameLen >> log2ShellCodecFrameLen
 	if iter*shellCodecFrameLength < frameLen {
 		iter++
@@ -2259,9 +2275,8 @@ func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, si
 	}
 
 	for i := 0; i < iter; i++ {
-		// silk_decode_signs tests the whole sum (LSB shifts included), so a
-		// block whose shell sum is 0 but has LSB pulses still reads signs.
-		if sumPulses[i] == 0 {
+		m := masks[i]
+		if m == 0 {
 			continue
 		}
 		col := sumPulses[i] & 0x1F
@@ -2269,23 +2284,7 @@ func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, si
 			col = 6
 		}
 		icdfVal := silkSignICDF[signRow][col]
-
-		// Which pulses are zero is hard to predict, so their positions are
-		// collected without branches.
-		block := pulses[i*shellCodecFrameLength:]
-		block = block[:min(len(block), shellCodecFrameLength)]
-		var idx [shellCodecFrameLength]uint8
-		n := 0
-		for k, p := range block {
-			idx[n&(shellCodecFrameLength-1)] = uint8(k)
-			n += int(uint16(p|-p) >> 15)
-		}
-		for _, k := range idx[:n] {
-			// Symbol 0 makes the pulse negative.
-			m := int16(dec.DecodeIcdf2(icdfVal, 8)) - 1
-			p := &block[k&(shellCodecFrameLength-1)]
-			*p = (*p ^ m) - m
-		}
+		dec.DecodeSigns16((*[shellCodecFrameLength]int16)(pulses[i*shellCodecFrameLength:]), m, icdfVal)
 	}
 }
 

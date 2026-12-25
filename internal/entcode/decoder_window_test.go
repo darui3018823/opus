@@ -163,7 +163,7 @@ func TestDecoderMatchesBytewiseReference(t *testing.T) {
 		}
 		got, want := NewDecoder(data), newRefDecoder(data)
 		for n := 0; n < 250; n++ {
-			op := r.Intn(9)
+			op := r.Intn(11)
 			var g, w int
 			switch op {
 			case 0:
@@ -206,6 +206,38 @@ func TestDecoderMatchesBytewiseReference(t *testing.T) {
 					n := r.Intn(len(want.buf) + 1)
 					got.ShrinkStorage(n)
 					want.buf = want.buf[:len(want.buf)-n]
+				}
+			case 9:
+				var gp, wp [16]int16
+				var mask uint16
+				for k := range gp {
+					if r.Intn(3) == 0 {
+						v := int16(1 + r.Intn(20))
+						gp[k], wp[k] = v, v
+						mask |= 1 << uint(k)
+					}
+				}
+				p0 := uint8(1 + r.Intn(254))
+				got.DecodeSigns16(&gp, mask, p0)
+				icdf := []uint8{p0, 0}
+				for k := range wp {
+					if wp[k] != 0 && want.icdf(icdf, 8) == 0 {
+						wp[k] = -wp[k]
+					}
+				}
+				if gp != wp {
+					t.Fatalf("trial %d step %d DecodeSigns16: got %v want %v", trial, n, gp, wp)
+				}
+			case 10:
+				k := 1 + r.Intn(4)
+				var probs [4]uint8
+				for j := 0; j < k; j++ {
+					probs[j] = uint8(1 + r.Intn(254))
+				}
+				g = got.DecodeIcdf2Seq(probs[:k])
+				w = 0
+				for j := 0; j < k; j++ {
+					w = 2*w + 1 - want.icdf([]uint8{probs[j], 0}, 8)
 				}
 			}
 			if g != w || got.GetRng() != want.rng || got.GetDif() != want.dif ||

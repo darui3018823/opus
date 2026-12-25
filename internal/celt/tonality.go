@@ -111,33 +111,34 @@ func (t *TonalityAnalysis) SetIntegerInput(v bool) { t.integerInput = v }
 // decimating all-pass pair that also returns the high-pass energy.
 func silkResamplerDown2HP(S *[3]float32, out []float32, in []float32, inLen int) float32 {
 	len2 := inLen / 2
+	in, out = in[:2*len2], out[:len2]
 	var hpEner float32
-	for k := 0; k < len2; k++ {
-		in32 := in[2*k]
+	s0, s1, s2 := S[0], S[1], S[2]
+	for k := range out {
+		if 2*k+1 >= len(in) {
+			break
+		}
+		even, odd := in[2*k], in[2*k+1]
 		// All-pass section for even input sample.
-		Y := in32 - S[0]
-		X := float32(float32(0.6074371) * Y)
-		out32 := S[0] + X
-		S[0] = in32 + X
-		out32HP := out32
-		in32 = in[2*k+1]
+		X := float32(float32(0.6074371) * (even - s0))
+		sum := s0 + X
+		s0 = even + X
 		// All-pass section for odd input sample, and add to output of
 		// previous section.
-		Y = in32 - S[1]
-		X = float32(float32(0.15063) * Y)
-		out32 = out32 + S[1]
+		X = float32(float32(0.15063) * (odd - s1))
+		out32 := sum + s1
 		out32 = out32 + X
-		S[1] = in32 + X
-
-		Y = -in32 - S[2]
-		X = float32(float32(0.15063) * Y)
-		out32HP = out32HP + S[2]
+		s1 = odd + X
+		// The high-pass output subtracts the odd section.
+		X = float32(float32(0.15063) * (-odd - s2))
+		out32HP := sum + s2
 		out32HP = out32HP + X
-		S[2] = -in32 + X
+		s2 = -odd + X
 
 		hpEner += float32(out32HP * out32HP)
 		out[k] = float32(float32(0.5) * out32)
 	}
+	S[0], S[1], S[2] = s0, s1, s2
 	return hpEner
 }
 

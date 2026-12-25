@@ -42,3 +42,7 @@ func deemphasis2Arch(out, x0, x1 []float32, warm int, accum bool, start, end *[4
 func deinterleaveArch(dst, src []float32, stride, n int) int { return 0 }
 
 func exp2Arch(dst, src []float32) int { return 0 }
+
+func fir24Arch(y, x []float32, num *[PLCOrder]float32) int { return 0 }
+
+func iir24Arch(x, z []float32, den *[PLCOrder]float32) bool { return false }

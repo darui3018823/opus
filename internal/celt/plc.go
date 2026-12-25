@@ -33,7 +33,6 @@ type plcScratch struct {
 	pitchMemRows [2][]float32
 	lp           []float32
 	xx           []float32
-	rden, yy     []float32
 	etmp         []float32
 	freq         []float32
 	exc          []float32
@@ -95,70 +94,6 @@ func celtAutocorrWindowed32Into(xxBuf *[]float32, x []float32, ac []float32, win
 		xx[n-i-1] = float32(x[n-i-1] * w)
 	}
 	celtAutocorr32(xx, ac, lag, n)
-}
-
-// celtFIR32 is celt_fir_c: y[i] = x[i] + Σ num[k]*x[i-k-1], accumulated
-// from the oldest input. x holds ord samples of history before xOff.
-func celtFIR32(x []float32, xOff int, num []float32, y []float32, n, ord int) {
-	for i := 0; i < n; i++ {
-		sum := x[xOff+i]
-		for j := 0; j < ord; j++ {
-			sum += float32(num[ord-1-j] * x[xOff+i+j-ord])
-		}
-		y[i] = sum
-	}
-}
-
-// celtIIR32 is celt_iir (the unrolled float build; n must be a multiple of
-// 4): y = x filtered by 1/(1 + Σ den[k] z^-(k+1)), mem holding the last
-// outputs (newest first). It may run in place.
-func celtIIR32(x []float32, den []float32, y []float32, n, ord int, mem []float32) {
-	celtIIR32Into(nil, x, den, y, n, ord, mem)
-}
-
-// celtIIR32Into is celtIIR32 with its work buffers taken from sc when non-nil.
-func celtIIR32Into(sc *plcScratch, x []float32, den []float32, y []float32, n, ord int, mem []float32) {
-	var rden, yy []float32
-	if sc != nil {
-		rden = zeroedF32(&sc.rden, ord)
-		yy = zeroedF32(&sc.yy, n+ord)
-	} else {
-		rden = make([]float32, ord)
-		yy = make([]float32, n+ord)
-	}
-	for i := 0; i < ord; i++ {
-		rden[i] = den[ord-i-1]
-	}
-	for i := 0; i < ord; i++ {
-		yy[i] = -mem[ord-i-1]
-	}
-	for i := 0; i+3 < n; i += 4 {
-		var sum [4]float32
-		sum[0], sum[1], sum[2], sum[3] = x[i], x[i+1], x[i+2], x[i+3]
-		// xcorr_kernel: each sum accumulates rden[j]*yy[i+k+j] in j order.
-		for k := 0; k < 4; k++ {
-			for j := 0; j < ord; j++ {
-				sum[k] += float32(rden[j] * yy[i+k+j])
-			}
-		}
-		yy[i+ord] = -sum[0]
-		y[i] = sum[0]
-		sum[1] += float32(yy[i+ord] * den[0])
-		yy[i+ord+1] = -sum[1]
-		y[i+1] = sum[1]
-		sum[2] += float32(yy[i+ord+1] * den[0])
-		sum[2] += float32(yy[i+ord] * den[1])
-		yy[i+ord+2] = -sum[2]
-		y[i+2] = sum[2]
-		sum[3] += float32(yy[i+ord+2] * den[0])
-		sum[3] += float32(yy[i+ord+1] * den[1])
-		sum[3] += float32(yy[i+ord] * den[2])
-		yy[i+ord+3] = -sum[3]
-		y[i+3] = sum[3]
-	}
-	for i := 0; i < ord; i++ {
-		mem[i] = y[n-i-1]
-	}
 }
 
 // prefilterAndFoldCarry is prefilter_and_fold for channel c: the inverse
@@ -316,7 +251,7 @@ func (d *Decoder) decodeLoss() []float32 {
 			}
 			// The excitation for excLength samples before the loss.
 			firTmp := zeroedF32(&sc.firTmp, excLength)
-			celtFIR32(exc, celtLPCOrder+plcMaxPeriod-excLength, lpc, firTmp, excLength, celtLPCOrder)
+			kernels.FIR24(firTmp, exc[plcMaxPeriod-excLength:], &d.plcLPC[c])
 			copy(exc[celtLPCOrder+plcMaxPeriod-excLength:], firTmp)
 			// Check if the waveform is decaying, and if so how fast.
 			e1, e2 := float32(1), float32(1)
@@ -347,11 +282,7 @@ func (d *Decoder) decodeLoss() []float32 {
 				s1 += float32(tmp * tmp)
 			}
 			// Synthesis filter from the last decoded samples.
-			var lpcMem [celtLPCOrder]float32
-			for i := 0; i < celtLPCOrder; i++ {
-				lpcMem[i] = old[decodeBufferSize-1-i]
-			}
-			celtIIR32Into(sc, ext, lpc, ext, extrapolationLen, celtLPCOrder, lpcMem[:])
+			kernels.IIR24(ext, &d.plcLPC[c], (*[celtLPCOrder]float32)(old[decodeBufferSize-celtLPCOrder:]))
 			// Attenuate if the synthesis energy is higher than expected.
 			var s2 float32
 			for _, v := range ext {

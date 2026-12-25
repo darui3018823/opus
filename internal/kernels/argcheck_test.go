@@ -209,3 +209,9 @@ func TestDeinterleaveChecksLengths(t *testing.T) {
 	mustPanic(t, "partial row", func() { Deinterleave(x, x[:31], 4) })
 	mustPanic(t, "no stride", func() { Deinterleave(x, x, 0) })
 }
+
+func TestPLCFiltersCheckLengths(t *testing.T) {
+	var c, h [PLCOrder]float32
+	mustPanic(t, "FIR24 history", func() { FIR24(make([]float32, 16), make([]float32, 39), &c) })
+	mustPanic(t, "IIR24 partial block", func() { IIR24(make([]float32, 6), &c, &h) })
+}

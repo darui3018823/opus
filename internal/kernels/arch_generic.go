@@ -154,3 +154,7 @@ func exp2Arch(dst, src []float32) int { return 0 }
 func interleavePCM16Arch(dst, l, r []int16) int { return 0 }
 
 func addF32Arch(dst, src []float32) int { return 0 }
+
+func fir24Arch(y, x []float32, num *[PLCOrder]float32) int { return 0 }
+
+func iir24Arch(x, z []float32, den *[PLCOrder]float32) bool { return false }

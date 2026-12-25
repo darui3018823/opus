@@ -103,7 +103,7 @@ func runTrials(t *testing.T, seed int64, trials int, check kernelCheck) {
 }
 
 var floatChecks = []kernelCheck{
-	checkScale, checkHaar, checkStereoMerge, checkCountBelow, checkDownmixClamp,
+	checkScale, checkHaar, checkStereoMerge, checkCountBelow, checkDownmixClamp, checkDeemphasis2,
 	checkPVQLoadAndPulses, checkFFTSmallStages, checkInt16Conversions,
 	checkLagProducts, checkLagProducts64, checkLPCResidual32,
 	checkMDCTRotations, checkTDACWindow, checkHalfBand2, checkFIRInPlace32,

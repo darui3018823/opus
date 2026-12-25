@@ -142,3 +142,7 @@ func up2HQArch(dst, in []int16, s *[6]int32) int { return 0 }
 func silkExcitationArch(exc []int32, pulses []int16, offsetQ14 int32, seed *int32) int { return 0 }
 
 func stereoMSToLRArch(left, right, mid, side []int16, predQ13, deltaQ13 *[2]int32) int { return 0 }
+
+func deemphasis2Arch(out, x0, x1 []float32, warm int, accum bool, start, end *[4][2]float32) bool {
+	return false
+}

@@ -191,3 +191,11 @@ func TestSilkSynthChecksLengths(t *testing.T) {
 	mustPanic(t, "stereo short side", func() { StereoMSToLR(s[:80], s[:80], s, make([]int16, 81), [2]int32{}, [2]int32{}) })
 	mustPanic(t, "gain short dst", func() { GainToInt16(make([]int16, 79), x[:80], 1) })
 }
+
+func TestDeemphasis2ChecksLengths(t *testing.T) {
+	x := make([]float32, 480)
+	x[120] = 1 // not silent
+	var mem [2]float32
+	mustPanic(t, "short x1", func() { Deemphasis2(make([]float32, 960), x, make([]float32, 479), &mem, false) })
+	mustPanic(t, "short out", func() { Deemphasis2(make([]float32, 959), x, x, &mem, false) })
+}

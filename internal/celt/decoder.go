@@ -742,7 +742,8 @@ func (d *Decoder) emitFrame(frameSize int) []float32 {
 	}
 	x0 := d.postFilter[0].history()[decodeBufferSize-frameSize:]
 	if cc == 2 {
-		d.deemphasis2(x0, d.postFilter[1].history()[decodeBufferSize-frameSize:], out)
+		x1 := d.postFilter[1].history()[decodeBufferSize-frameSize:]
+		kernels.Deemphasis2(out, x0, x1, (*[2]float32)(d.preemphMem), d.accum)
 	} else {
 		d.deemphasis1(x0, out)
 	}
@@ -807,41 +808,6 @@ func (d *Decoder) deemphasis1(x, out []float32) {
 		}
 	}
 	d.preemphMem[0] = mem
-}
-
-// deemphasis2 is the full-rate stereo output. Each channel's recursion is a
-// serial chain of an add and a multiply; running the two side by side lets
-// the CPU overlap them.
-func (d *Decoder) deemphasis2(x0, x1, out []float32) {
-	m0, m1 := d.preemphMem[0], d.preemphMem[1]
-	x1 = x1[:len(x0)]
-	out = out[:2*len(x0)]
-	if d.accum {
-		for i, v0 := range x0 {
-			y0 := v0 + m0
-			y1 := x1[i] + m1
-			y0 += deemphVerySmall
-			y1 += deemphVerySmall
-			m0 = float32(deemphCoef * y0)
-			m1 = float32(deemphCoef * y1)
-			o := out[2*i : 2*i+2 : 2*i+2]
-			o[0] = y0 * celtFloatScale
-			o[1] = y1 * celtFloatScale
-		}
-	} else {
-		for i, v0 := range x0 {
-			y0 := v0 + deemphVerySmall
-			y1 := x1[i] + deemphVerySmall
-			y0 += m0
-			y1 += m1
-			m0 = float32(deemphCoef * y0)
-			m1 = float32(deemphCoef * y1)
-			o := out[2*i : 2*i+2 : 2*i+2]
-			o[0] = y0 * celtFloatScale
-			o[1] = y1 * celtFloatScale
-		}
-	}
-	d.preemphMem[0], d.preemphMem[1] = m0, m1
 }
 
 // SetAccumulate selects the deemphasis variant libopus uses when the frame

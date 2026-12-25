@@ -6,17 +6,24 @@ const NSQDelay = 40
 // NSQDelDec holds the states of silk_NSQ_del_dec, one per lane.
 //
 // The rings keep the last NSQDelay samples of every state. When a state is
-// replaced by a copy of another, only Lane is updated: the value of state k
-// at sample r is, for each ring, Ring[r][Lane[r][k]]. The newest sample is
-// always in the state's own lane.
+// replaced by a copy of another, only Path is updated, which tells for every
+// state and sample the lane that holds the value (see Lane). The newest
+// sample is always in the state's own lane.
 type NSQDelDec struct {
+	NSQStates
+	SLPCQ14 [LPCRows][4]int32 // the newest sample is row 15 between subframes
+
+	work [nsqWorkSize]byte
+}
+
+// NSQStates are the states apart from the synthesized speech.
+type NSQStates struct {
 	RandState [NSQDelay][4]int32
-	QQ10      [NSQDelay][4]int32
+	Pulse     [NSQDelay][4]int32 // Q_Q10 rounded to an integer
 	XQQ14     [NSQDelay][4]int32
 	PredQ15   [NSQDelay][4]int32
 	ShapeQ14  [NSQDelay][4]int32
-	Lane      [NSQDelay][4]uint8
-	GainQ10   [NSQDelay]int32 // the gain at each sample, common to all states
+	Path      [2][4]uint64 // the lanes' low and high bits, those of the newest sample in bit 0
 
 	LFARQ14  [4]int32
 	DiffQ14  [4]int32
@@ -24,49 +31,58 @@ type NSQDelDec struct {
 	SeedInit [4]int32
 	RDQ10    [4]int32
 	SAR2Q14  [MaxShapeOrder][4]int32
-	SLPCQ14  [LPCRows][4]int32 // the newest sample is row 15 between subframes
-
-	// Working copies of the kernel in int64: t is SAR2Q14, p the terms of
-	// the warped filter described at warpedWarpMax, h SLPCQ14, ar the
-	// shaping and a the reversed prediction coefficients. ar and a are
-	// shifted left by 16 bits, which puts bits 16 to 47 of a product with
-	// them in its high half.
-	t, p, ar [MaxShapeOrder][4]int64
-	h        [LPCRows][4]int64
-	a        [16][4]int64
 }
 
-// The kernel runs the chain of the warped filter, where every step waits for
-// the one before, in general registers, because IMULQ has a shorter latency
-// than the vector multiplications. With s the state before the sample and t
-// after it, int64 values leave one product per step:
-//
-//	t[j] = s[j-1] + ((s[j]-t[j-1])*warp >> 16)
-//	     = (s[j-1]<<16 + s[j]*warp - t[j-1]*warp) >> 16
-//
-// where the first two terms, p[j], come from the sample before.
-//
-// This equals the int32 arithmetic as long as neither the difference nor t
-// wraps. With |warp| at most warpedWarpMax, and all of s and Diff_Q14 below
-// some bound, a sample yields t below 2 times that bound:
-// (1+0.3)/(1-0.3) < 2 along the chain, and 1+0.3 for t[0]. So with Diff_Q14
-// checked at every sample to be below 2^26, a look at the state every four
-// samples, against the same limit, keeps it below 2^30.
-const warpedWarpMax = 19660
+// NSQDelDecSaved is the state of an NSQDelDec between two subframes.
+type NSQDelDecSaved struct {
+	states NSQStates
+	slpc   [16][4]int32
+}
+
+// Save stores the states in s, for Restore. Neither is valid within a
+// subframe.
+func (d *NSQDelDec) Save(s *NSQDelDecSaved) {
+	s.states = d.NSQStates
+	copy(s.slpc[:], d.SLPCQ14[:])
+}
+
+// Restore brings back the states of Save.
+func (d *NSQDelDec) Restore(s *NSQDelDecSaved) {
+	d.NSQStates = s.states
+	copy(d.SLPCQ14[:], s.slpc[:])
+}
+
+// nsqWorkSize is the size of the kernel's working copies, whose layout is in
+// nsqdeldec_amd64.s, and what it takes to align them.
+const nsqWorkSize = 2784 + 32
+
+// The paths of states that are not replaced: lane k at every sample.
+var nsqOwnPath = [2][4]uint64{{0, 1<<NSQDelay - 1, 0, 1<<NSQDelay - 1}, {0, 0, 1<<NSQDelay - 1, 1<<NSQDelay - 1}}
+
+// Lane returns the lane of the rings that holds the value of state k (0 to
+// 3) for the sample that is age samples older than the newest.
+func (d *NSQDelDec) Lane(age, k int) int {
+	return int(d.Path[0][k&3]>>uint(age)&1 | d.Path[1][k&3]>>uint(age)&1<<1)
+}
+
+// PushLane records a new sample, with every state in its own lane.
+func (d *NSQDelDec) PushLane() {
+	for k := range d.Path[0] {
+		d.Path[0][k] = d.Path[0][k]<<1 | uint64(k&1)
+		d.Path[1][k] = d.Path[1][k]<<1 | uint64(k>>1)
+	}
+}
 
 // Reset clears the states for a new frame.
 func (d *NSQDelDec) Reset() {
 	clear(d.RandState[:])
-	clear(d.QQ10[:])
+	clear(d.Pulse[:])
 	clear(d.XQQ14[:])
 	clear(d.PredQ15[:])
 	clear(d.ShapeQ14[:])
-	clear(d.GainQ10[:])
 	clear(d.SAR2Q14[:])
 	clear(d.SLPCQ14[:])
-	for r := range d.Lane {
-		d.Lane[r] = [4]uint8{0, 1, 2, 3}
-	}
+	d.Path = nsqOwnPath
 	d.LFARQ14, d.DiffQ14, d.Seed, d.SeedInit, d.RDQ10 = [4]int32{}, [4]int32{}, [4]int32{}, [4]int32{}, [4]int32{}
 }
 
@@ -75,9 +91,8 @@ func (d *NSQDelDec) Reset() {
 func (d *NSQDelDec) CopyState(dst, src int) {
 	dst &= 3
 	src &= 3
-	for r := range d.Lane {
-		d.Lane[r][dst] = d.Lane[r][src]
-	}
+	d.Path[0][dst] = d.Path[0][src]
+	d.Path[1][dst] = d.Path[1][src]
 	d.LFARQ14[dst] = d.LFARQ14[src]
 	d.DiffQ14[dst] = d.DiffQ14[src]
 	d.Seed[dst] = d.Seed[src]
@@ -115,7 +130,7 @@ type NSQSubframe struct {
 	HarmQ14              int32
 	TiltQ14              int32
 	LFQ14                int32
-	GainQ10              int32
+	GainQ10, PrevGainQ10 int32 // the latter for samples before this subframe
 	OffsetQ10, LambdaQ10 int32
 }
 
@@ -133,7 +148,8 @@ func (d *NSQDelDec) Run(s *NSQSubframe) int {
 		s.Index < 0 || s.Index >= NSQDelay || s.Delay < 1 || s.Delay > NSQDelay || from < 0 ||
 		len(s.ARQ13) < 4 || len(s.ARQ13) > MaxShapeOrder || len(s.ARQ13)&1 != 0 ||
 		len(s.AQ12) < 2 || len(s.AQ12) > 16 || len(s.AQ12)&1 != 0 ||
-		s.WarpQ16 < -warpedWarpMax || s.WarpQ16 > warpedWarpMax {
+		s.WarpQ16 < -warpedWarpMax || s.WarpQ16 > warpedWarpMax ||
+		s.OffsetQ10 < 0 || s.OffsetQ10 > 400 {
 		return 0
 	}
 	if from < n && !(inRange(s.PulsesBase+from, s.PulsesBase+n, len(s.Pulses)) &&
@@ -143,9 +159,9 @@ func (d *NSQDelDec) Run(s *NSQSubframe) int {
 		return 0
 	}
 	c := nsqCall{
-		x: &s.X[0], length: n, delay: s.Delay, index: s.Index, from: from,
+		x: &s.X[0], length: n, index: s.Index, from: from, delay: s.Delay,
 		order: len(s.ARQ13), ar: &s.ARQ13[0], lpcOrder: len(s.AQ12), aq12: &s.AQ12[0],
-		negWarp: -int64(s.WarpQ16), two: s.States == 2, gain: s.GainQ10,
+		tail: max(0, (len(s.ARQ13)+3)>>2-headRows/4), gain: s.GainQ10, prevGain: s.PrevGainQ10,
 	}
 	if from < n {
 		// The kernel adds the sample index to these.
@@ -171,24 +187,31 @@ func (d *NSQDelDec) Run(s *NSQSubframe) int {
 		c.shpLag = &s.ShpQ14[s.ShpLag-2]
 		c.harmLo, c.harmHi = int64(int16(s.HarmQ14)), int64(s.HarmQ14>>16)
 	}
-	rdo := int32(0)
 	if s.LambdaQ10 > 2048 {
-		rdo = s.LambdaQ10/2 - 512
+		c.rdoOn = true
 	}
+	rdo := s.LambdaQ10/2 - 512
 	for k := range c.offset {
-		c.warp[k] = int64(s.WarpQ16)
+		c.negWarp[k] = -int64(s.WarpQ16)
 		c.tilt[k] = int64(int16(s.TiltQ14)) << 16
 		c.lfLo[k] = int64(int16(s.LFQ14)) << 16
 		c.lfHi[k] = int64(s.LFQ14>>16) << 16
-		c.lpcHalf[k] = int64(len(s.AQ12)>>1) << 32
+		c.arHalf[k] = int64(len(s.ARQ13)>>1) << 32
 		c.offset[k] = s.OffsetQ10
 		c.lambda[k] = s.LambdaQ10
 		c.rdo[k], c.negRdo[k] = rdo, -rdo
-		c.liveMin[k], c.liveMax[k] = -1<<31, 1<<31-1
+		// Lanes without a state of their own are copies of the first ones,
+		// and stay so.
+		own := k
 		if k >= s.States {
-			c.liveMin[k], c.liveMax[k] = 1<<31-1, -1<<31
+			own -= s.States
 		}
+		c.own[k], c.ownUp[k] = int32(own), int32(3-own)
+		c.ownLow[k], c.ownHigh[k] = uint64(own&1)<<uint(64-s.Delay), uint64(own>>1)<<uint(64-s.Delay)
 	}
+	// The kernel adds the two halves of the sum.
+	c.lpcHalf[0] = int64(len(s.AQ12)>>1) << 32
+	c.lpcHalf[1] = c.lpcHalf[0]
 	done := nsqDelDecArch(d, &c)
 	s.Index = c.index
 	return done
@@ -196,23 +219,60 @@ func (d *NSQDelDec) Run(s *NSQSubframe) int {
 
 // nsqCall is an NSQSubframe as the kernel wants it.
 type nsqCall struct {
-	x                      *int32
-	pulses, xq             *int16
-	shp, pred              *int32
-	pulsesBase, xqBase     int
-	shpBase, predBase      int
-	predLag, shpLag        *int32 // nil without LTP and harmonic shaping
-	ar, aq12               *int16
-	length, delay, index   int
-	from, order, lpcOrder  int
-	negWarp                int64
-	harmLo, harmHi, b0     int64
-	b                      [4]int64
-	warp, tilt, lfLo, lfHi [4]int64
-	lpcHalf                [4]int64
-	offset, lambda         [4]int32
-	rdo, negRdo            [4]int32
-	liveMin, liveMax       [4]int32 // neutral for MAX and MIN, but mask dead lanes
-	gain                   int32
-	two                    bool
+	x                     *int32
+	pulses, xq            *int16
+	shp, pred             *int32
+	pulsesBase, xqBase    int
+	shpBase, predBase     int
+	predLag, shpLag       *int32 // nil without LTP and harmonic shaping
+	ar, aq12              *int16
+	length, delay, index  int
+	from, order, lpcOrder int
+	tail                  int // groups of four rows of the warped filter after the first headRows
+	harmLo, harmHi, b0    int64
+	b                     [4]int64
+	negWarp               [4]int64
+	tilt, lfLo, lfHi      [4]int64
+	arHalf, lpcHalf       [4]int64
+	ownLow, ownHigh       [4]uint64 // bits of own where a path has the newest sample
+	offset, lambda        [4]int32
+	rdo, negRdo           [4]int32
+	own, ownUp            [4]int32 // the state of each lane, and 3 minus it
+	gain, prevGain        int32
+	rdoOn                 bool
 }
+
+// headRows is the number of rows of the warped filter that the kernel runs
+// from the known input; the others start from a prediction.
+const headRows = 12
+
+// warpedWarpMax bounds the warping coefficients of the kernel, which runs the
+// filter in a form of its own. With w = warping_Q16 and s[j] the state, row j
+// is
+//
+//	t[0] = Diff + (s[0]*w)>>16
+//	t[j] = s[j-1] + ((s[j]-t[j-1])*w)>>16
+//
+// and t becomes the new state. Products with the difference of two rows and
+// a shift per row make that a chain of high latency. As s[j-1]<<16 can go
+// into the shift, the kernel keeps p[j] = s[j-1]<<16 + s[j]*w instead, with
+// s[-1] = 0, which the sample before can prepare, and
+//
+//	t[0] = Diff + p[0]>>16
+//	t[j] = (p[j] - t[j-1]*w)>>16
+//
+// is the same number, as long as the subtraction above does not wrap. For
+// that and to keep t in 32 bits, the kernel starts only if all s and Diff
+// are in the range of 27-bit integers, and stops after a sample whose Diff is
+// not. For |w| up to 0.3 and 24 rows, no t is then above 5.9*2^26 during a
+// subframe, whatever the inputs (see TestWarpedGrowth).
+//
+// The chain is still the longest of the sample, so its second part runs in
+// parallel with the first, from a prediction of t[headRows-1]: what it would
+// be if Diff were zero, which the sample before can compute with its own
+// rows. Row by row a difference in t shrinks by w, before the shift drops
+// what is left of it, so the prediction nearly always is the very number.
+// Everything after row headRows-1 depends on the rows before through that
+// number alone, so the results are exact when it is right; when it is not, in
+// any state, the kernel runs the second part again.
+const warpedWarpMax = 19660

@@ -88,9 +88,7 @@ type Encoder struct {
 	// variableHPSmth1Q15 is silk_encoder_state.variable_HP_smth1_Q15, the
 	// smoothed log2 cutoff the Opus-layer high-pass follows.
 	variableHPSmth1Q15  int32
-	prevEnergy          float64   // Previous frame energy for smoothing
 	prevLPC             []float64 // Previous LPC coefficients
-	prevNLSF            []float64 // Previous NLSF
 	prevNLSFQ15         []int16   // Previous quantized NLSF in Q15 (matches decoder prevNLSFQ15; used for interpolation search)
 	prevPitchLag        int       // Previous pitch lag
 	prevLagIndex        int       // Previous entropy-coded pitch lag index
@@ -103,7 +101,9 @@ type Encoder struct {
 	ltpState            []int32   // Encoder-side LTP output history, Q0
 	nsq                 silkNSQState
 	nsqDelDec           kernels.NSQDelDec
-	nsqSeed             int32 // winning del-dec seed (silk_NSQ_del_dec writes this back to the bitstream)
+	nsqPlain            *kernels.NSQPlain // for complexities 0 and 1
+	nsqReuse            *nsqReuse         // for the rate loop
+	nsqSeed             int32             // winning del-dec seed (silk_NSQ_del_dec writes this back to the bitstream)
 	lastFinalRange      uint32
 	// useTrellisNSQ enables the FLP noise-shape analysis + delayed-decision
 	// trellis NSQ (Q3+Q4) for active frames. Voiced frames use the perceptual
@@ -162,7 +162,7 @@ type Encoder struct {
 	// most recently coded frame.
 	apiSampleRate int
 	encInputDelay []float64
-	lastXBuf      []float32
+	lastXBuf      []float64
 	// Stage traces (frame_trace.go): pendingTrace is filled by the NSQ call,
 	// lastTrace is the final (non-LBRR) frame's trace.
 	pendingTrace FrameTrace
@@ -367,13 +367,6 @@ func NewEncoderWithFrameMs(sampleRate, channels, frameMs int) (*Encoder, error) 
 		nSubframes = 2
 	}
 
-	prevNLSF := make([]float64, lpcOrder)
-	prevNLSFQ15 := make([]int16, lpcOrder)
-	for i := range prevNLSF {
-		prevNLSF[i] = math.Pi * float64(i+1) / float64(lpcOrder+1)
-		prevNLSFQ15[i] = int16((float64(i+1) / float64(lpcOrder+1)) * 32768.0)
-	}
-
 	enc := &Encoder{
 		sampleRate:       sampleRate,
 		frameSize:        frameSize,
@@ -387,9 +380,7 @@ func NewEncoderWithFrameMs(sampleRate, channels, frameMs int) (*Encoder, error) 
 		speechActivity:   1.0,
 		speechActivityQ8: 0,
 		inputQuality:     1.0,
-		prevEnergy:       1.0,
 		prevLPC:          make([]float64, lpcOrder),
-		prevNLSF:         prevNLSF,
 		prevPitchLag:     100,
 		prevLagIndex:     0,
 		prevSignalType:   SignalTypeUnvoiced,
@@ -938,8 +929,14 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 	cb := getNLSFCB(e.lpcOrder)
 	var domainConfig []lpcInPreConfig
 	{
-		bootstrap := e.analyzeNLSF(signal, cb, signalType)
-		quantOffset = e.estimateQuantOffsetType(signal, bootstrap.lpcQ12, signalType, pitchLag, pitchGain)
+		// The two functions that take this short-term prediction read it only
+		// if the pitch analysis left no residual, which it does when its
+		// buffers are complete.
+		var bootstrapQ12 []int16
+		if len(e.pitchResidual) < len(e.pitchHist)+e.frameSize+ltpOrder {
+			bootstrapQ12 = e.analyzeNLSF(signal, cb, signalType).lpcQ12
+		}
+		quantOffset = e.estimateQuantOffsetType(signal, bootstrapQ12, signalType, pitchLag, pitchGain)
 		pitchLags := make([]int, e.nSubframes)
 		for sf := range pitchLags {
 			pitchLags[sf] = pitchLag
@@ -949,7 +946,7 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 		if signalType == SignalTypeVoiced {
 			pitchLags = e.reconstructCurrentPitchLags()
 			ltpSum := e.ltpSumLogGainQ7
-			_, _, ltpCoeffsQ14, ltpPredCodGain = e.selectLTPGainsVQWithGain(signal, bootstrap.lpcQ12, pitchLags)
+			_, _, ltpCoeffsQ14, ltpPredCodGain = e.selectLTPGainsVQWithGain(signal, bootstrapQ12, pitchLags)
 			e.ltpSumLogGainQ7 = ltpSum
 		} else {
 			// silk_find_pred_coefs_FLP: an unvoiced frame clears the
@@ -1064,7 +1061,6 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 		}
 	}
 
-	e.prevNLSF = nlsfQ15ToRadians(nlsf.nlsfQ15)
 	if len(e.prevNLSFQ15) == len(nlsf.nlsfQ15) {
 		copy(e.prevNLSFQ15, nlsf.nlsfQ15)
 	} else {
@@ -1073,7 +1069,6 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 	if len(gainIndices) > 0 {
 		e.prevGainIdx = gainIndices[len(gainIndices)-1]
 	}
-	e.prevEnergy = computeEnergy(signal)
 	e.prevSignalType = signalType
 	e.lastQuantOffsetType = quantOffset
 	if signalType == SignalTypeVoiced && len(pitchLags) > 0 {
@@ -1112,13 +1107,7 @@ func (e *Encoder) pushInputFrame(input []float64) []float64 {
 	e.pitchHist = e.xBuf[:ltpMem]
 	copy(e.xBuf[ltpMem+la:], input[:e.frameSize])
 	e.addAntiDenormalOffsets()
-	if cap(e.lastXBuf) < len(e.xBuf) {
-		e.lastXBuf = make([]float32, len(e.xBuf))
-	}
-	e.lastXBuf = e.lastXBuf[:len(e.xBuf)]
-	for i, v := range e.xBuf {
-		e.lastXBuf[i] = float32(v * 32768)
-	}
+	e.lastXBuf = append(e.lastXBuf[:0], e.xBuf...)
 	return e.xBuf[ltpMem : ltpMem+e.frameSize]
 }
 
@@ -2251,14 +2240,6 @@ func lpcResidualEnergy(signal []float64, lpcQ12 []int16) float64 {
 	return energy / float64(len(signal))
 }
 
-func nlsfQ15ToRadians(nlsfQ15 []int16) []float64 {
-	out := make([]float64, len(nlsfQ15))
-	for i, v := range nlsfQ15 {
-		out[i] = float64(v) / 32768.0 * math.Pi
-	}
-	return out
-}
-
 func (e *Encoder) encodeNLSF(enc *entcode.Encoder, cb *nlsfCBParams, signalType int, analysis nlsfAnalysis) {
 	cb1Idx := clampInt(analysis.cb1Idx, 0, cb.nEntries-1)
 	offset := (signalType >> 1) * cb.nEntries
@@ -2292,38 +2273,6 @@ func encodeNLSFResidualIndex(enc *entcode.Encoder, idx int, icdf []uint8) {
 	default:
 		enc.EncodeIcdf(idx+nlsfQuantMaxAmplitude, icdf, 8)
 	}
-}
-
-type pulseBlock struct {
-	pulses   [shellCodecFrameLength]int16
-	shellAbs [shellCodecFrameLength]int
-	sum      int
-	nLShifts int
-}
-
-func (e *Encoder) encodePulses(enc *entcode.Encoder, pulses []int16, signalType, quantOffset int) {
-	e.pulseBlocks = makePulseBlocksInto(e.pulseBlocks, pulses, e.frameSize)
-	blocks := e.pulseBlocks
-
-	row := signalType >> 1
-	if row > 1 {
-		row = 1
-	}
-	rateLevelIdx := selectPulseRateLevel(row, blocks)
-	enc.EncodeIcdf(rateLevelIdx, silkRateLevelsICDF[row][:], 8)
-
-	for i := range blocks {
-		encodePulseBlockSum(enc, rateLevelIdx, blocks[i])
-	}
-	for i := range blocks {
-		if blocks[i].sum > 0 {
-			encodeShellBlock(enc, blocks[i].shellAbs)
-		}
-	}
-	for i := range blocks {
-		encodePulseLSBs(enc, blocks[i])
-	}
-	encodePulseSigns(enc, blocks, signalType, quantOffset)
 }
 
 func (e *Encoder) simpleNSQ(excitation []float64, gainIndices []int, signalType, quantOffset int, seed int32) []int16 {
@@ -2524,9 +2473,14 @@ func (e *Encoder) closedLoopNSQWithRateScale(
 		rateScale = 1
 	}
 
-	x16 := scratchSlice(&e.frameScratch.nsqX16, e.frameSize)
-	for i := 0; i < e.frameSize && i < len(signal); i++ {
-		x16[i] = clamp16(int32(math.Round(signal[i] * 32768.0)))
+	// The rate loop comes back with the same signal and shaping.
+	again := e.nsqReuse != nil && e.nsqReuse.on && e.nsqReuse.haveInput
+	x16 := e.frameScratch.nsqX16
+	if !again {
+		x16 = scratchSlice(&e.frameScratch.nsqX16, e.frameSize)
+		for i := 0; i < e.frameSize && i < len(signal); i++ {
+			x16[i] = clamp16(int32(math.Round(signal[i] * 32768.0)))
+		}
 	}
 
 	var gainsQ16 [silkMaxNBSubframes]int32
@@ -2555,12 +2509,18 @@ func (e *Encoder) closedLoopNSQWithRateScale(
 
 	pitchGain := estimatePitchGainFromLTP(ltpCoeffsQ14)
 	var shape silkNoiseShapeAnalysis
-	if e.haveShape32 {
+	if again {
+		shape = e.nsqReuse.shape
+		shape.Lambda_Q10 = silkFloat2Int(f32(e.lambda32 * 1024))
+	} else if e.haveShape32 {
 		// wrappers_FLP.c conversions of the float32 noise_shape_analysis_FLP
 		// outputs: AR_Q13, LF_shp_Q14, Tilt_Q14, HarmShapeGain_Q14, Lambda_Q10
 		// and everything else the quantiser reads, so the float64 analysis
 		// is not needed.
 		e.applyShape32(&shape, signalType, quantOffset)
+		if e.nsqReuse != nil && e.nsqReuse.on {
+			e.nsqReuse.haveInput, e.nsqReuse.shape = true, shape
+		}
 	} else {
 		shape = e.analyzeNoiseShapeFLP(signal, lpcQ12, signalType, quantOffset, pitchLags, pitchGain, e.speechActivity)
 	}
@@ -2914,214 +2874,6 @@ func decodedExcitationQ14(pulse int, offsetQ14 int32, flipSign bool) int32 {
 	return exc
 }
 
-func makePulseBlocks(pulses []int16, frameSize int) []pulseBlock {
-	return makePulseBlocksInto(nil, pulses, frameSize)
-}
-
-// makePulseBlocksInto is makePulseBlocks reusing dst's capacity.
-func makePulseBlocksInto(dst []pulseBlock, pulses []int16, frameSize int) []pulseBlock {
-	iter := frameSize >> log2ShellCodecFrameLen
-	if iter*shellCodecFrameLength < frameSize {
-		iter++
-	}
-
-	var blocks []pulseBlock
-	if cap(dst) >= iter {
-		blocks = dst[:iter]
-		clear(blocks)
-	} else {
-		blocks = make([]pulseBlock, iter)
-	}
-	for blockIdx := range blocks {
-		blockStart := blockIdx * shellCodecFrameLength
-		for i := 0; i < shellCodecFrameLength; i++ {
-			pos := blockStart + i
-			if pos >= len(pulses) {
-				continue
-			}
-			p := pulses[pos]
-			blocks[blockIdx].pulses[i] = p
-			if p < 0 {
-				blocks[blockIdx].shellAbs[i] = int(-p)
-			} else {
-				blocks[blockIdx].shellAbs[i] = int(p)
-			}
-		}
-
-		// silk_encode_pulses: scale the block down until every level of the
-		// shell tree fits its table (pairs <= 8, quads <= 10, octets <= 12,
-		// total <= 16), not only the total.
-		for {
-			sum, scaleDown := shellSumsFit(blocks[blockIdx].shellAbs[:])
-			if !scaleDown {
-				blocks[blockIdx].sum = sum
-				break
-			}
-			blocks[blockIdx].nLShifts++
-			for i := range blocks[blockIdx].shellAbs {
-				blocks[blockIdx].shellAbs[i] >>= 1
-			}
-		}
-	}
-	return blocks
-}
-
-// shellSumsFit combines the 16 absolute pulses pairwise like combine_and_check
-// with silk_max_pulses_table {8, 10, 12, 16}; it returns the block sum and
-// whether any level exceeded its limit (scale_down).
-func shellSumsFit(abs []int) (int, bool) {
-	limits := [4]int{8, 10, 12, 16}
-	// Each level halves the vector in place: cur[i] is written only after
-	// cur[2i] and cur[2i+1] have been read.
-	var buf [shellCodecFrameLength]int
-	var cur []int
-	if len(abs) <= len(buf) {
-		cur = buf[:len(abs)]
-	} else {
-		cur = make([]int, len(abs))
-	}
-	copy(cur, abs)
-	scaleDown := false
-	n := len(cur)
-	for level := 0; level < 4; level++ {
-		n /= 2
-		for i := 0; i < n; i++ {
-			cur[i] = cur[2*i] + cur[2*i+1]
-			if cur[i] > limits[level] {
-				scaleDown = true
-			}
-		}
-	}
-	return cur[0], scaleDown
-}
-
-// selectPulseRateLevel mirrors silk_encode_pulses' rate-level search: the
-// integer Q5 bit costs of silk_rate_levels_BITS_Q5 and
-// silk_pulses_per_block_BITS_Q5 (scaled-down blocks cost the escape entry),
-// with the first minimum winning ties.
-func selectPulseRateLevel(row int, blocks []pulseBlock) int {
-	bestLevel := 0
-	minSumBitsQ5 := int32(math.MaxInt32)
-	for rateLevelIdx := 0; rateLevelIdx < nRateLevels-1; rateLevelIdx++ {
-		sumBitsQ5 := silkRateLevelsBitsQ5[row][rateLevelIdx]
-		for _, block := range blocks {
-			if block.nLShifts > 0 {
-				sumBitsQ5 += silkPulsesPerBlockBitsQ5[rateLevelIdx][silkMaxPulses+1]
-			} else {
-				sumBitsQ5 += silkPulsesPerBlockBitsQ5[rateLevelIdx][block.sum]
-			}
-		}
-		if sumBitsQ5 < minSumBitsQ5 {
-			minSumBitsQ5 = sumBitsQ5
-			bestLevel = rateLevelIdx
-		}
-	}
-	return bestLevel
-}
-
-func encodePulseBlockSum(enc *entcode.Encoder, rateLevelIdx int, block pulseBlock) {
-	if block.nLShifts == 0 {
-		enc.EncodeIcdf(block.sum, silkPulsesPerBlockICDF[rateLevelIdx][:], 8)
-		return
-	}
-
-	enc.EncodeIcdf(silkMaxPulses+1, silkPulsesPerBlockICDF[rateLevelIdx][:], 8)
-	for shift := 1; shift < block.nLShifts; shift++ {
-		enc.EncodeIcdf(silkMaxPulses+1, silkPulsesPerBlockICDF[nRateLevels-1][:], 8)
-	}
-	offset := 0
-	if block.nLShifts == 10 {
-		offset = 1
-	}
-	enc.EncodeIcdf(block.sum, silkPulsesPerBlockICDF[nRateLevels-1][offset:], 8)
-}
-
-func encodeShellBlock(enc *entcode.Encoder, absPulses [shellCodecFrameLength]int) {
-	splitEncode := func(first, total int, table []uint8) {
-		if total <= 0 {
-			return
-		}
-		off := int(silkShellCodeTableOffsets[total])
-		enc.EncodeIcdf(first, table[off:off+total+1], 8)
-	}
-
-	var p1 [8]int
-	var p2 [4]int
-	var p3 [2]int
-	for i := 0; i < 8; i++ {
-		p1[i] = absPulses[2*i] + absPulses[2*i+1]
-	}
-	for i := 0; i < 4; i++ {
-		p2[i] = p1[2*i] + p1[2*i+1]
-	}
-	for i := 0; i < 2; i++ {
-		p3[i] = p2[2*i] + p2[2*i+1]
-	}
-
-	splitEncode(p3[0], p3[0]+p3[1], silkShellCodeTable3[:])
-	splitEncode(p2[0], p3[0], silkShellCodeTable2[:])
-	splitEncode(p1[0], p2[0], silkShellCodeTable1[:])
-	splitEncode(absPulses[0], p1[0], silkShellCodeTable0[:])
-	splitEncode(absPulses[2], p1[1], silkShellCodeTable0[:])
-	splitEncode(p1[2], p2[1], silkShellCodeTable1[:])
-	splitEncode(absPulses[4], p1[2], silkShellCodeTable0[:])
-	splitEncode(absPulses[6], p1[3], silkShellCodeTable0[:])
-	splitEncode(p2[2], p3[1], silkShellCodeTable2[:])
-	splitEncode(p1[4], p2[2], silkShellCodeTable1[:])
-	splitEncode(absPulses[8], p1[4], silkShellCodeTable0[:])
-	splitEncode(absPulses[10], p1[5], silkShellCodeTable0[:])
-	splitEncode(p1[6], p2[3], silkShellCodeTable1[:])
-	splitEncode(absPulses[12], p1[6], silkShellCodeTable0[:])
-	splitEncode(absPulses[14], p1[7], silkShellCodeTable0[:])
-}
-
-func encodePulseLSBs(enc *entcode.Encoder, block pulseBlock) {
-	if block.nLShifts == 0 {
-		return
-	}
-	for _, p := range block.pulses {
-		absQ := int(p)
-		if absQ < 0 {
-			absQ = -absQ
-		}
-		for bit := block.nLShifts - 1; bit >= 0; bit-- {
-			enc.EncodeIcdf((absQ>>bit)&1, silkLSBICDFDec[:], 8)
-		}
-	}
-}
-
-func encodePulseSigns(enc *entcode.Encoder, blocks []pulseBlock, signalType, quantOffset int) {
-	signRow := signalType*2 + quantOffset
-	if signRow < 0 {
-		signRow = 0
-	}
-	if signRow > 5 {
-		signRow = 5
-	}
-
-	for _, block := range blocks {
-		p := block.sum & 0x1F
-		if p == 0 {
-			continue
-		}
-		col := p
-		if col > 6 {
-			col = 6
-		}
-		icdf2 := [2]uint8{silkSignICDF[signRow][col], 0}
-		for _, pulse := range block.pulses {
-			if pulse == 0 {
-				continue
-			}
-			symbol := 1
-			if pulse < 0 {
-				symbol = 0
-			}
-			enc.EncodeIcdf(symbol, icdf2[:], 8)
-		}
-	}
-}
-
 // Reset resets the encoder state
 // resetForSideReactivation resets the side encoder when side coding resumes
 // after mid-only frames. libopus (silk_Encode) clears the coding state but
@@ -3148,7 +2900,6 @@ func (e *Encoder) resetForSideReactivation() {
 	for i := range e.prevNLSFQ15 {
 		e.prevNLSFQ15[i] = 0
 	}
-	e.prevNLSF = nlsfQ15ToRadians(e.prevNLSFQ15)
 	e.prevPitchLag = 100
 	e.prevGainQ16 = 65536
 	e.prevSignalType = SignalTypeInactive
@@ -3182,12 +2933,8 @@ func (e *Encoder) Reset() {
 	}
 	e.inputQualityBandQ15 = [silkVADNBands]int{}
 	e.variableHPSmth1Q15 = variableHPSmth1Initial()
-	e.prevEnergy = 1.0
 	for i := range e.prevLPC {
 		e.prevLPC[i] = 0
-	}
-	for i := range e.prevNLSF {
-		e.prevNLSF[i] = math.Pi * float64(i+1) / float64(e.lpcOrder+1)
 	}
 	if len(e.prevNLSFQ15) != e.lpcOrder {
 		e.prevNLSFQ15 = make([]int16, e.lpcOrder)

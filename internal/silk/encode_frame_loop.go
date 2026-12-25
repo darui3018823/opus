@@ -149,6 +149,11 @@ func (e *Encoder) encodeFrameLoop(
 		}
 	}
 
+	// A VBR frame seldom needs a second iteration.
+	if useCBR {
+		e.startNSQReuse()
+		defer e.stopNSQReuse()
+	}
 	for iter := 0; ; iter++ {
 		firstPassFits := false
 		switch {

@@ -1,6 +1,7 @@
 package kernels
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 )
@@ -53,9 +54,9 @@ func nsqReference(d *NSQDelDec, s *NSQSubframe) {
 				winner = k
 			}
 		}
-		want := d.RandState[last][d.Lane[last][winner]]
+		want := d.RandState[last][d.Lane(s.Delay-1, winner)]
 		for k := 0; k < s.States; k++ {
-			if d.RandState[last][d.Lane[last][k]] != want {
+			if d.RandState[last][d.Lane(s.Delay-1, k)] != want {
 				cand.RDc[0][k] += (1<<31 - 1) >> 4
 				cand.RDc[1][k] += (1<<31 - 1) >> 4
 			}
@@ -78,34 +79,38 @@ func nsqReference(d *NSQDelDec, s *NSQSubframe) {
 			cand.CopyRank(dst, src)
 		}
 		if i >= s.OutFrom {
-			l := d.Lane[last][winner]
-			s.Pulses[s.PulsesBase+i] = int16(round(d.QQ10[last][l], 10))
-			v := round(int32((int64(d.XQQ14[last][l])*int64(d.GainQ10[last]))>>16), 8)
+			l := d.Lane(s.Delay-1, winner)
+			gain := s.GainQ10
+			if i < s.Delay {
+				gain = s.PrevGainQ10
+			}
+			s.Pulses[s.PulsesBase+i] = int16(d.Pulse[last][l])
+			v := round(int32((int64(d.XQQ14[last][l])*int64(gain))>>16), 8)
 			s.XQ[s.XQBase+i] = int16(min(max(v, -32768), 32767))
 			s.ShpQ14[s.ShpBase+i] = d.ShapeQ14[last][l]
 			s.PredQ15[s.PredBase+i] = d.PredQ15[last][l]
 		}
 		d.LFARQ14, d.DiffQ14, d.RDQ10 = cand.LFOut[0], cand.Diff[0], cand.RDc[0]
-		d.XQQ14[s.Index], d.QQ10[s.Index], d.ShapeQ14[s.Index] = cand.XQ[0], cand.Q[0], cand.LTPShp[0]
+		d.XQQ14[s.Index], d.ShapeQ14[s.Index] = cand.XQ[0], cand.LTPShp[0]
 		d.SLPCQ14[16+i] = cand.XQ[0]
 		for k := range d.Seed {
 			d.PredQ15[s.Index][k] = cand.LPCExc[0][k] * 2
-			d.Seed[k] += round(cand.Q[0][k], 10)
+			d.Pulse[s.Index][k] = round(cand.Q[0][k], 10)
+			d.Seed[k] += d.Pulse[s.Index][k]
 		}
 		d.RandState[s.Index] = d.Seed
-		d.Lane[s.Index] = [4]uint8{0, 1, 2, 3}
-		d.GainQ10[s.Index] = s.GainQ10
+		d.PushLane()
 	}
 	d.SAR2Q14 = war.S
 }
 
 // view resolves the lanes of the live states, whose dead ones and stale
 // entries differ between implementations.
-func (d *NSQDelDec) view(states, order, rows int) (v [4][]int32) {
+func (d *NSQDelDec) view(states, order, rows, index, delay int) (v [4][]int32) {
 	for k := 0; k < states; k++ {
-		for r := range d.Lane {
-			l := d.Lane[r][k]
-			v[k] = append(v[k], d.RandState[r][l], d.QQ10[r][l], d.XQQ14[r][l], d.PredQ15[r][l], d.ShapeQ14[r][l], d.GainQ10[r])
+		for a := range delay {
+			r, l := (index+a)%NSQDelay, d.Lane(a, k)
+			v[k] = append(v[k], d.RandState[r][l], d.Pulse[r][l], d.XQQ14[r][l], d.PredQ15[r][l], d.ShapeQ14[r][l])
 		}
 		for j := 0; j < order; j++ {
 			v[k] = append(v[k], d.SAR2Q14[j][k])
@@ -136,9 +141,17 @@ func checkNSQDelDec(t *testing.T, r *rand.Rand) (all, done int) {
 
 	var a NSQDelDec
 	a.Reset()
+	lfAR, diff, shape := i32(8+loud), i32(8+loud), i32(8+loud)
+	if r.Intn(10) == 0 {
+		lfAR, shape = i32(31), i32(31)
+	}
+	highCost := r.Intn(10) == 0
 	for k := 0; k < 4; k++ {
 		a.Seed[k], a.SeedInit[k] = int32(k), int32(k)
-		a.LFARQ14[k], a.DiffQ14[k] = a.LFARQ14[0], a.DiffQ14[0]
+		a.LFARQ14[k], a.DiffQ14[k], a.ShapeQ14[0][k] = lfAR, diff, shape
+		if highCost {
+			a.RDQ10[k] = 1<<29 - 1 - r.Int31n(1<<20)
+		}
 	}
 	for j := range a.SAR2Q14 {
 		v := i32(8 + loud)
@@ -148,6 +161,11 @@ func checkNSQDelDec(t *testing.T, r *rand.Rand) (all, done int) {
 	shp, pred := make([]int32, mem+frame), make([]int32, mem+frame)
 	for i := range shp[:mem] {
 		shp[i], pred[i] = i32(10+loud), i32(10+loud)
+	}
+	if r.Intn(10) == 0 { // sums of these overflow
+		for i := range shp[:mem] {
+			shp[i] = i32(32)
+		}
 	}
 	b := a
 	clone16 := func(s []int16) []int16 { return append([]int16(nil), s...) }
@@ -164,7 +182,7 @@ func checkNSQDelDec(t *testing.T, r *rand.Rand) (all, done int) {
 			ShpQ14: shp, ShpBase: mem + base - delay, PredQ15: pred, PredBase: mem + base - delay,
 			Voiced: r.Intn(2) == 0, Lag: lag, ShpLag: mem + base - lag + 1, PredLag: mem + base - lag + 2,
 			BQ14: i16s(5, 13), AQ12: i16s(lpcOrder, 11), ARQ13: i16s(order, 12), WarpQ16: int16(r.Intn(2*warpedWarpMax+1) - warpedWarpMax),
-			HarmQ14: i32(28), TiltQ14: i32(14), LFQ14: i32(30), GainQ10: 1 + r.Int31n(1<<22),
+			HarmQ14: i32(28), TiltQ14: i32(14), LFQ14: i32(30), GainQ10: 1 + r.Int31n(1<<22), PrevGainQ10: 1 + r.Int31n(1<<22),
 			OffsetQ10: []int32{32, 100, 240}[r.Intn(3)], LambdaQ10: r.Int31n(5000),
 		}
 		if sf == 0 {
@@ -175,6 +193,9 @@ func checkNSQDelDec(t *testing.T, r *rand.Rand) (all, done int) {
 		}
 		for i := range s.X {
 			s.X[i] = i32(8 + loud)
+		}
+		if r.Intn(5) == 0 {
+			s.X[r.Intn(length)] = i32(21 + uint(r.Intn(12)))
 		}
 		ref := s
 		ref.Pulses, ref.XQ, ref.ShpQ14, ref.PredQ15 = pulses2, xq2, shp2, pred2
@@ -189,7 +210,7 @@ func checkNSQDelDec(t *testing.T, r *rand.Rand) (all, done int) {
 		if part.Index != s.Index {
 			t.Fatalf("index %d, want %d", s.Index, part.Index)
 		}
-		va, vb := a.view(states, order, n), b.view(states, order, n)
+		va, vb := a.view(states, order, n, s.Index, delay), b.view(states, order, n, s.Index, delay)
 		for k := range va {
 			if i := diffInt32(va[k], vb[k]); i >= 0 {
 				t.Fatalf("states %d order %d subframe %d done %d/%d: state %d differs at %d: %d, want %d", states, order, sf, n, length, k, i, va[k][i], vb[k][i])
@@ -246,6 +267,80 @@ func TestNSQDelDecMatchesReference(t *testing.T) {
 			t.Errorf("kernel did %d of %d samples, %d subframes in part", done, all, partial)
 		}
 	})
+}
+
+func TestNSQDelDecRejects(t *testing.T) {
+	var d NSQDelDec
+	good := NSQSubframe{
+		X: make([]int32, 40), States: 4, Delay: 32, OutFrom: 40, AQ12: make([]int16, 16), ARQ13: make([]int16, 24),
+		GainQ10: 1, PrevGainQ10: 1, OffsetQ10: 100, LambdaQ10: 1000,
+	}
+	if s := good; hasNSQDelDec() && d.Run(&s) != 40 {
+		t.Fatal("valid subframe not done")
+	}
+	for name, change := range map[string]func(*NSQSubframe){
+		"offset below 0":     func(s *NSQSubframe) { s.OffsetQ10 = -1 },
+		"offset too large":   func(s *NSQSubframe) { s.OffsetQ10 = 401 },
+		"warping":            func(s *NSQSubframe) { s.WarpQ16 = warpedWarpMax + 1 },
+		"index":              func(s *NSQSubframe) { s.Index = NSQDelay },
+		"delay":              func(s *NSQSubframe) { s.Delay = NSQDelay + 1 },
+		"no room for output": func(s *NSQSubframe) { s.OutFrom = 39 },
+		"too many samples":   func(s *NSQSubframe) { s.X = make([]int32, LPCRows-15) },
+	} {
+		s := good
+		change(&s)
+		if n := d.Run(&s); n != 0 {
+			t.Errorf("%s: did %d samples", name, n)
+		}
+	}
+	d.RDQ10[1] = 1 << 29
+	if s := good; d.Run(&s) != 0 {
+		t.Error("cost out of range accepted")
+	}
+}
+
+// TestWarpedGrowth computes the largest t that states and inputs of magnitude
+// one lead to, from the absolute values of the filter's responses.
+func TestWarpedGrowth(t *testing.T) {
+	const rows, samples = MaxShapeOrder, LPCRows - 16
+	step := func(s *[rows]float64, x, w float64) {
+		last := s[0]
+		s[0] = x + s[0]*w
+		for j := 1; j < rows; j++ {
+			last, s[j] = s[j], last+(s[j]-s[j-1])*w
+		}
+	}
+	for i := -8; i <= 8; i++ {
+		w := warpedWarpMax * float64(i) / 8 / 65536
+		var sum, response [rows]float64 // of all inputs so far
+		var fromState [rows][rows]float64
+		for j := range fromState {
+			fromState[j][j] = 1
+		}
+		worst := 0.0
+		for n := range samples {
+			x := 0.0
+			if n == 0 {
+				x = 1
+			}
+			step(&response, x, w)
+			for j := range fromState {
+				step(&fromState[j], 0, w)
+			}
+			for j := range sum {
+				sum[j] += math.Abs(response[j])
+				v := sum[j]
+				for k := range fromState {
+					v += math.Abs(fromState[k][j])
+				}
+				worst = max(worst, v)
+			}
+		}
+		// 2^26 times this and the difference of two of them fit in 32 bits.
+		if worst > 5.9 {
+			t.Errorf("warping %v: growth %v", w, worst)
+		}
+	}
 }
 
 func BenchmarkNSQDelDec(b *testing.B) {

@@ -3367,6 +3367,9 @@ type Decoder struct {
 	// rate change hands the state to the new rate's decoders.
 	silkActiveRi       int
 	prevSilkInternalCh int // previous packet's SILK internal channel count (0 = none yet)
+	// silkPrimaryOwner[ri] tracks whether mono (1) or stereo (2) holds newer
+	// primary state than its peer at rate index ri; 0 means both are in sync.
+	silkPrimaryOwner [3]int8
 
 	// silkRange and hybridRange hold the range decoder of the SILK-only and
 	// hybrid frame in flight, reused across frames instead of allocated. Each
@@ -4288,11 +4291,6 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 	// Switch the per-packet frame geometry (10ms/20ms) without resetting the
 	// synthesis state, so it stays continuous across frame-size changes.
 	info.dec.SetFrameMs(frameDurationMs)
-	monoPeer := d.silkDecoders[ri][0]
-	stereoPeer := d.silkDecoders[ri][1]
-	if pktChannels == 2 && monoPeer != nil && monoPeer.dec != nil {
-		info.dec.CopyPrimaryStateFrom(monoPeer.dec)
-	}
 
 	var frameBuf [maxPacketFrames][]byte
 	silkStreams, err := splitOpusFramesInto(frameBuf[:0], payload, countCode)
@@ -4378,6 +4376,7 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 		// Decode SILK sub-frames from this stream, retaining the range decoder so
 		// the mandatory SILK-only redundancy direction bit can be read when the
 		// packet has enough trailing data for a 5 ms CELT redundancy frame.
+		d.syncSILKPrimary(ri, ci)
 		d.prepareSILKStream(info.dec, pktChannels)
 		silkPCM, err := info.dec.DecodeMultiWithDecoderReuse(dec, nSilkFramesPerStream)
 		if err != nil {
@@ -4489,12 +4488,7 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 	d.lastPitch = info.dec.Pitch() * 48 / rateKHz
 	d.silkPitch48 = d.lastPitch
 	d.prevSilkInternalCh = pktChannels
-
-	if pktChannels == 1 && stereoPeer != nil && stereoPeer.dec != nil {
-		stereoPeer.dec.CopyPrimaryStateFrom(info.dec)
-	} else if pktChannels == 2 && monoPeer != nil && monoPeer.dec != nil {
-		monoPeer.dec.CopyPrimaryStateFrom(info.dec)
-	}
+	d.silkPrimaryOwner[ri] = int8(ci + 1)
 
 	d.pcmScratch = allPCM
 	if single != nil {
@@ -4667,11 +4661,6 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 	}
 	info := d.silkDecoders[ri][ci]
 	info.dec.SetFrameMs(frameDurationMs)
-	monoPeer := d.silkDecoders[ri][0]
-	stereoPeer := d.silkDecoders[ri][1]
-	if pktChannels == 2 && monoPeer != nil && monoPeer.dec != nil {
-		info.dec.CopyPrimaryStateFrom(monoPeer.dec)
-	}
 
 	// One SILK frame per Opus frame in hybrid mode.
 	nSilkFrames := silkSubframesPerOpusFrame(config)
@@ -4741,6 +4730,7 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 		}
 
 		// SILK low-band layer (front of the stream), at the 16 kHz internal rate.
+		d.syncSILKPrimary(ri, ci)
 		d.prepareSILKStream(info.dec, pktChannels)
 		silkPCM, serr := info.dec.DecodeMultiWithDecoderReuse(dec, nSilkFrames)
 		if serr != nil {
@@ -4884,12 +4874,7 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 	d.lastPitch = info.dec.Pitch() * 48 / rateKHz
 	d.silkPitch48 = d.lastPitch
 	d.prevSilkInternalCh = pktChannels
-
-	if pktChannels == 1 && stereoPeer != nil && stereoPeer.dec != nil {
-		stereoPeer.dec.CopyPrimaryStateFrom(info.dec)
-	} else if pktChannels == 2 && monoPeer != nil && monoPeer.dec != nil {
-		monoPeer.dec.CopyPrimaryStateFrom(info.dec)
-	}
+	d.silkPrimaryOwner[ri] = int8(ci + 1)
 
 	d.pcmScratch = allPCM
 	if single != nil {
@@ -5104,6 +5089,22 @@ func (d *Decoder) resetSILKAfterCELT() {
 	d.silkRSInKHz = [2]int{}
 	d.silkSMid = [2]int16{}
 	d.silkActiveRi = -1
+	d.silkPrimaryOwner = [3]int8{}
+}
+
+// syncSILKPrimary brings d.silkDecoders[ri][ci]'s primary (mono/mid) state up
+// to date with its mono/stereo peer when the peer decoded more recently.
+func (d *Decoder) syncSILKPrimary(ri, ci int) {
+	owner := int(d.silkPrimaryOwner[ri]) - 1
+	if owner < 0 || owner == ci {
+		return
+	}
+	src := d.silkDecoders[ri][owner]
+	dst := d.silkDecoders[ri][ci]
+	if src != nil && src.dec != nil && dst != nil && dst.dec != nil {
+		dst.dec.CopyPrimaryStateFrom(src.dec)
+	}
+	d.silkPrimaryOwner[ri] = 0
 }
 
 // switchSILKRate hands the SILK decoder state to the decoders of internal
@@ -5111,8 +5112,10 @@ func (d *Decoder) resetSILKAfterCELT() {
 func (d *Decoder) switchSILKRate(ri int) {
 	if d.silkActiveRi >= 0 && d.silkActiveRi != ri {
 		ci := max(d.prevSilkInternalCh, 1) - 1
+		d.syncSILKPrimary(d.silkActiveRi, ci)
 		prev := d.silkDecoders[d.silkActiveRi][ci]
 		if prev == nil || prev.dec == nil {
+			d.syncSILKPrimary(d.silkActiveRi, 0)
 			prev = d.silkDecoders[d.silkActiveRi][0]
 		}
 		if prev != nil && prev.dec != nil {
@@ -5121,6 +5124,7 @@ func (d *Decoder) switchSILKRate(ri int) {
 					n.dec.AdoptAfterRateSwitch(prev.dec)
 				}
 			}
+			d.silkPrimaryOwner[ri] = 0
 		}
 	}
 	d.silkActiveRi = ri
@@ -5284,6 +5288,7 @@ func (d *Decoder) decodePLCFloat(frameSize int) ([]float32, error) {
 	if info == nil || info.dec == nil {
 		return nil, fmt.Errorf("%w: SILK decoder for %d kHz and %d channels", ErrInvalidState, rateKHz, d.lossChannels)
 	}
+	d.syncSILKPrimary(ri, ci)
 	out := make([]float32, 0, frameSize*d.channels)
 	for remaining := frameSize; remaining > 0; {
 		chunk := lossDecodeChunk(min(remaining, d.plcFrameSize), d.sampleRate, lossMode)
@@ -5322,9 +5327,7 @@ func (d *Decoder) decodePLCFloat(frameSize int) ([]float32, error) {
 	d.lastPitch = info.dec.Pitch() * 48 / rateKHz
 	d.silkPitch48 = d.lastPitch
 	d.prevSilkInternalCh = d.lossChannels
-	if peer := d.silkDecoders[ri][1-ci]; peer != nil && peer.dec != nil {
-		peer.dec.CopyPrimaryStateFrom(info.dec)
-	}
+	d.silkPrimaryOwner[ri] = int8(ci + 1)
 	return out, nil
 }
 
@@ -5590,6 +5593,7 @@ func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32,
 	if infoDec == nil || infoDec.dec == nil {
 		return nil, 0, fmt.Errorf("%w: SILK decoder for %d kHz", ErrInvalidState, rateKHz)
 	}
+	d.syncSILKPrimary(ri, ci)
 	frameMs := 20
 	if is10msConfig(config) {
 		frameMs = 10
@@ -5669,10 +5673,7 @@ func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32,
 	out = append(out, silkPCM...)
 
 	d.prevSilkInternalCh = info.channels
-	peerCI := 1 - ci
-	if peer := d.silkDecoders[ri][peerCI]; peer != nil && peer.dec != nil {
-		peer.dec.CopyPrimaryStateFrom(infoDec.dec)
-	}
+	d.silkPrimaryOwner[ri] = int8(ci + 1)
 	d.lastPacketConfig = config
 	d.lastPacketChannels = info.channels
 	d.lossConfig, d.lossChannels = config, info.channels
@@ -5766,6 +5767,7 @@ func (d *Decoder) cloneState() (*Decoder, error) {
 			dst.dec.CopyAllStateFrom(src.dec)
 		}
 	}
+	clone.silkPrimaryOwner = d.silkPrimaryOwner
 	for ch, src := range d.silkRS {
 		if src != nil {
 			clone.silkRS[ch] = new(silk.Resampler)
@@ -5826,6 +5828,7 @@ func (d *Decoder) Reset() error {
 	d.silkSMid = [2]int16{}
 	d.silkActiveRi = -1
 	d.prevSilkInternalCh = 0
+	d.silkPrimaryOwner = [3]int8{}
 	d.lastPacketDuration = d.frameSize
 	d.lastCeltDec = nil
 	d.prevMode = -1

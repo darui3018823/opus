@@ -136,3 +136,5 @@ func ltpSynthArch(s, exc, res []int32, lag int, b *[5]int16) int { return 0 }
 func scaleQ16Arch(x []int32, g int32) int { return 0 }
 
 func gainToInt16Arch(dst []int16, src []int32, gainQ10 int32) int { return 0 }
+
+func up2HQArch(dst, in []int16, s *[6]int32) int { return 0 }

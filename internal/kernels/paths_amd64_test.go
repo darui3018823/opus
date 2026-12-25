@@ -27,3 +27,18 @@ func benchNarrowerPaths(b *testing.B, name string, f func(b *testing.B)) {
 	defer func() { useAVX = true }()
 	b.Run(name+"/sse", f)
 }
+
+// TestFIR8PeriodicCoversUpsampling checks that the ratios to 48 kHz take the
+// periodic kernels for a whole 10 ms batch.
+func TestFIR8PeriodicCoversUpsampling(t *testing.T) {
+	if !useAVX2 {
+		t.Skip("no AVX2")
+	}
+	var table FIR8Table
+	for _, idxInc := range []int32{21846, 32768, 43691} {
+		dst := make([]int16, 480)
+		if n := fir8Periodic(dst, make([]int16, 336), &table, 0, idxInc); n != len(dst) {
+			t.Errorf("step %d: %d outputs", idxInc, n)
+		}
+	}
+}

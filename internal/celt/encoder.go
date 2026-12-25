@@ -321,9 +321,11 @@ type Encoder struct {
 	// samples of the previous filtered frame. overlapMax is
 	// st->overlap_max, the peak of the previous frame's overlap region used
 	// by the input silence test.
+	// prefilterMem[c] is the start of prefilterPre[c], which has room for the
+	// frame behind it.
 	prefilterMem   [][]float32
-	window32       []float32 // the overlap window in float32 for the comb filter
 	prefilterPre   [][]float32
+	window32       []float32 // the overlap window in float32 for the comb filter
 	prefilterPitch []float32
 	// upsample is st->upsample (resampling_factor(Fs)): an input below 48 kHz
 	// reaches the 48 kHz mode zero-stuffed by this factor; the MDCT bins
@@ -431,10 +433,12 @@ func NewEncoder(frameSize, sampleRate, channels int, config *EncoderConfig) (*En
 		lsbDepth:     24,
 	}
 	e.prefilterMem = make([][]float32, channels)
+	e.prefilterPre = make([][]float32, channels)
 	e.window32 = celtWindow(overlap)
 	for c := 0; c < channels; c++ {
 		e.overlap[c] = make([]float32, overlap)
-		e.prefilterMem[c] = make([]float32, combFilterMaxPeriod)
+		e.prefilterPre[c] = make([]float32, combFilterMaxPeriod+frameSize)
+		e.prefilterMem[c] = e.prefilterPre[c][:combFilterMaxPeriod:combFilterMaxPeriod]
 	}
 
 	// oldBandE history is zeroed by libopus OPUS_RESET_STATE.

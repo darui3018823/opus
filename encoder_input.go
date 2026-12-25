@@ -158,8 +158,10 @@ func (e *Encoder) conditionInput(pcm []float64, frameSize, nFrames int) []float6
 		e.hpFreqSmth1(nFrames)-e.variableHPSmth2Q15, variableHPSmthQ16)
 	cutoffHz := silk.Log2Lin(e.variableHPSmth2Q15 >> 8)
 
-	e.conditionBuf = growFloat64s(e.conditionBuf, len(pcm))
-	out := e.conditionBuf
+	// The result goes where delayedCELTInput wants it, behind the delay.
+	d := e.delayCompensation() * e.channels
+	e.delayJoined = growFloat64s(e.delayJoined, d+len(pcm))
+	out := e.delayJoined[d:]
 	if e.application == ApplicationVOIP {
 		hpCutoff(pcm, cutoffHz, out, &e.hpMem, frameSize, e.channels, e.sampleRate)
 	} else {

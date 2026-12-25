@@ -98,10 +98,9 @@ type Encoder struct {
 	// against it because the high-pass shifts phase relative to the caller's
 	// samples. Read-only after the call, and reused by the next call.
 	lastConditionedInput []float64
-	// conditionBuf and delayJoined back conditionInput's and
-	// delayedCELTInput's per-packet outputs.
-	conditionBuf []float64
-	delayJoined  []float64
+	// delayJoined backs conditionInput's and delayedCELTInput's per-packet
+	// outputs, which overlap.
+	delayJoined []float64
 	// hybridFadeBuf holds a hybrid frame's faded CELT input.
 	hybridFadeBuf []float64
 	// silkInOut and silkDownmix back silkInput's result and its L/R
@@ -2438,7 +2437,7 @@ func (e *Encoder) delayedCELTInput(pcm []float64) []float64 {
 	e.delayJoined = growFloat64s(e.delayJoined, d+len(pcm))
 	joined := e.delayJoined
 	copy(joined, e.delayBuffer)
-	copy(joined[d:], pcm)
+	copy(joined[d:], pcm) // nothing to do for conditionInput's result
 	copy(e.delayBuffer, joined[len(pcm):])
 	return joined[:len(pcm)]
 }

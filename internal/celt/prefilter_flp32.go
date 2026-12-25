@@ -491,15 +491,9 @@ func (e *Encoder) runPrefilter(in [][]float32, N, overlap int, enabled bool, tfE
 	CC := len(in)
 	maxPeriod := combFilterMaxPeriod
 	minPeriod := combFilterMinPeriod
-	if len(e.prefilterPre) != CC || len(e.prefilterPre[0]) < N+maxPeriod {
-		e.prefilterPre = make([][]float32, CC)
-		for c := range e.prefilterPre {
-			e.prefilterPre[c] = make([]float32, N+maxPeriod)
-		}
-	}
+	// pre is prefilterMem extended by the frame.
 	pre := e.prefilterPre
 	for c := 0; c < CC; c++ {
-		copy(pre[c], e.prefilterMem[c])
 		copy(pre[c][maxPeriod:], in[c][overlap:overlap+N])
 	}
 	var gain1 float32
@@ -646,12 +640,7 @@ func (e *Encoder) runPrefilter(in [][]float32, N, overlap int, enabled bool, tfE
 		// overlap samples.
 		copy(in[c][:overlap], e.overlap[c])
 		copy(e.overlap[c], in[c][N:N+overlap])
-		if N > maxPeriod {
-			copy(e.prefilterMem[c], pre[c][N:N+maxPeriod])
-		} else {
-			copy(e.prefilterMem[c], e.prefilterMem[c][N:])
-			copy(e.prefilterMem[c][maxPeriod-N:], pre[c][maxPeriod:maxPeriod+N])
-		}
+		copy(e.prefilterMem[c], pre[c][N:N+maxPeriod])
 	}
 	res.gain = gain1
 	res.pitchIndex = pitchIndex

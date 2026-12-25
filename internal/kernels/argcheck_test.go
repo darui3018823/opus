@@ -183,5 +183,11 @@ func TestSilkSynthChecksLengths(t *testing.T) {
 	mustPanic(t, "LTP lag", func() { LTPSynth(x, x[:80], x[:80], 2, &b) })
 	mustPanic(t, "LTP short state", func() { LTPSynth(make([]int32, 101), x[:80], x[:80], 20, &b) })
 	mustPanic(t, "LTP short res", func() { LTPSynth(x, x[:80], make([]int32, 79), 20, &b) })
+	s := make([]int16, 82)
+	mustPanic(t, "Up2HQ short dst", func() { Up2HQ(make([]int16, 159), s[:80], &[6]int32{}) })
+	mustPanic(t, "excitation short pulses", func() { SilkExcitation(x[:83], make([]int16, 82), 0, 0) })
+	mustPanic(t, "stereo short right", func() { StereoMSToLR(s[:80], make([]int16, 79), s, s, [2]int32{}, [2]int32{}) })
+	mustPanic(t, "stereo short mid", func() { StereoMSToLR(s[:80], s[:80], make([]int16, 81), s, [2]int32{}, [2]int32{}) })
+	mustPanic(t, "stereo short side", func() { StereoMSToLR(s[:80], s[:80], s, make([]int16, 81), [2]int32{}, [2]int32{}) })
 	mustPanic(t, "gain short dst", func() { GainToInt16(make([]int16, 79), x[:80], 1) })
 }

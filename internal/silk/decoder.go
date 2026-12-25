@@ -1138,19 +1138,18 @@ func (d *Decoder) appendStereo(out, mid, side []int16, predQ13 [2]int32) []int16
 		return append(out, mid[:n]...)
 	}
 	x1, x2 := d.stereoMSInput(n)
-	copy(x1[2:], mid[:min(n, len(mid))])
-	copy(x2[2:], side[:min(n, len(side))])
+	clear(x1[2+copy(x1[2:], mid):])
+	clear(x2[2+copy(x2[2:], side):])
 	return d.appendMSToLR(out, x1, x2, predQ13)
 }
 
-// stereoMSInput returns zeroed x1/x2 buffers of n+2 samples whose first two
-// samples are the carried mid/side history.
+// stereoMSInput returns x1/x2 buffers of n+2 samples whose first two samples
+// are the carried mid/side history; the rest is for the caller to fill.
 func (d *Decoder) stereoMSInput(n int) (x1, x2 []int16) {
 	if cap(d.msX) < 2*(n+2) {
 		d.msX = make([]int16, 2*(n+2))
 	}
 	x := d.msX[:2*(n+2)]
-	clear(x)
 	x1, x2 = x[:n+2], x[n+2:]
 	copy(x1[:2], d.stereoMid[:])
 	copy(x2[:2], d.stereoSide[:])
@@ -1163,41 +1162,20 @@ func (d *Decoder) appendMSToLR(out, x1, x2 []int16, predQ13 [2]int32) []int16 {
 	d.stereoMid[0], d.stereoMid[1] = x1[n], x1[n+1]
 	d.stereoSide[0], d.stereoSide[1] = x2[n], x2[n+1]
 
-	pred0Q13 := d.stereoPredPrevQ13[0]
-	pred1Q13 := d.stereoPredPrevQ13[1]
-	interpLen := 8 * d.fsKHz
-	if interpLen > n {
-		interpLen = n
-	}
+	interpLen := min(8*d.fsKHz, n)
 	denomQ16 := int32((1 << 16) / (8 * d.fsKHz))
-	delta0Q13 := rshiftRound(int64(predQ13[0]-d.stereoPredPrevQ13[0])*int64(denomQ16), 16)
-	delta1Q13 := rshiftRound(int64(predQ13[1]-d.stereoPredPrevQ13[1])*int64(denomQ16), 16)
-
-	for i := 0; i < n; i++ {
-		if i < interpLen {
-			pred0Q13 += delta0Q13
-			pred1Q13 += delta1Q13
-		} else {
-			pred0Q13 = predQ13[0]
-			pred1Q13 = predQ13[1]
-		}
-
-		sumQ11 := int64(int32(x1[i])+int32(x1[i+2])+(int32(x1[i+1])<<1)) << 9
-		sideQ8 := int64(int32(x2[i+1])) << 8
-		sumQ8 := sideQ8 + ((sumQ11 * int64(pred0Q13)) >> 16)
-		sumQ8 += ((int64(int32(x1[i+1])) << 11) * int64(pred1Q13)) >> 16
-		x2[i+1] = clamp16(rshiftRound(sumQ8, 8))
+	deltaQ13 := [2]int32{
+		rshiftRound(int64(predQ13[0]-d.stereoPredPrevQ13[0])*int64(denomQ16), 16),
+		rshiftRound(int64(predQ13[1]-d.stereoPredPrevQ13[1])*int64(denomQ16), 16),
 	}
-	d.stereoPredPrevQ13 = predQ13
 
 	base := len(out)
 	out = slices.Grow(out, 2*n)[:base+2*n]
 	left, right := out[base:base+n], out[base+n:]
-	for i := range left {
-		mid, side := int32(x1[i+1]), int32(x2[i+1])
-		left[i] = clamp16(mid + side)
-		right[i] = clamp16(mid - side)
-	}
+	// The predictors move linearly for the first 8 ms and then stay.
+	kernels.StereoMSToLR(left[:interpLen], right, x1, x2, d.stereoPredPrevQ13, deltaQ13)
+	kernels.StereoMSToLR(left[interpLen:], right[interpLen:], x1[interpLen:], x2[interpLen:], predQ13, [2]int32{})
+	d.stereoPredPrevQ13 = predQ13
 	return out
 }
 
@@ -2424,18 +2402,7 @@ func (d *Decoder) synthesize(
 	// rand_seed += pulses[i]   (silk_ADD32_ovflw)
 	// psDec->exc_Q14 keeps the excitation for PLC and CNG.
 	excQ14 := d.excQ14[:d.frameSize]
-	// The sign tests are done with masks: the seed's sign is random, so a
-	// branch on it would be mispredicted about half the time.
-	for i, p := range pulses[:len(excQ14)] {
-		seed = 196314165*seed + 907633515 // silk_RAND: LCG first
-		e := int32(p) << 14
-		sgn := e>>31 | int32(uint32(-e)>>31) // -1, 0 or 1
-		e -= sgn * (80 << 4)                 // QUANT_LEVEL_ADJUST_Q10=80, <<4 to Q14
-		e += offsetQ10 << 4
-		m := seed >> 31
-		excQ14[i] = (e ^ m) - m
-		seed += int32(p) // silk_ADD32_ovflw (wrapping)
-	}
+	seed = kernels.SilkExcitation(excQ14, pulses, offsetQ10<<4, seed)
 	if d.trace != nil && len(d.trace.Frames) > 0 {
 		tf := &d.trace.Frames[len(d.trace.Frames)-1]
 		tf.ExcQ14 = append([]int32(nil), excQ14...)

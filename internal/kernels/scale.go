@@ -18,3 +18,12 @@ func ScaleInt32(dst []float32, src []int32, g float32) {
 		dst[i] = float32(src[i]) * g
 	}
 }
+
+// Sum32 sets dst[i] = a[i]+b[i] for i < len(dst). dst may be a or b; a
+// partial overlap is not allowed.
+func Sum32(dst, a, b []float32) {
+	a, b = a[:len(dst)], b[:len(dst)]
+	for i := sum32Arch(dst, a, b); i < len(dst); i++ {
+		dst[i] = a[i] + b[i]
+	}
+}

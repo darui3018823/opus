@@ -68,3 +68,26 @@ ilast:
 
 idone:
 	RET
+
+// func sum32SSE(dst, a, b *float32, blocks int)
+TEXT ·sum32SSE(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ blocks+24(FP), CX
+
+sumloop:
+	MOVUPS 0(SI), X0
+	MOVUPS 16(SI), X1
+	MOVUPS 0(DX), X2
+	MOVUPS 16(DX), X3
+	ADDPS  X2, X0
+	ADDPS  X3, X1
+	MOVUPS X0, 0(DI)
+	MOVUPS X1, 16(DI)
+	ADDQ   $32, SI
+	ADDQ   $32, DX
+	ADDQ   $32, DI
+	DECQ   CX
+	JNZ    sumloop
+	RET

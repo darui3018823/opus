@@ -36,3 +36,25 @@ func checkScale(t *testing.T, r *rand.Rand, trial int) {
 		t.Fatalf("in place n %d: [%d] = %v, want %v", n, i, src[i], want[i])
 	}
 }
+
+func TestSum32MatchesScalar(t *testing.T) { runTrials(t, 81, 400, checkSum32) }
+
+func checkSum32(t *testing.T, r *rand.Rand, trial int) {
+	n := r.Intn(70)
+	a, b := make([]float32, n), make([]float32, n)
+	fillFloat32(r, a, trial%3 == 0)
+	fillFloat32(r, b, trial%3 == 0)
+	want := make([]float32, n+1)
+	for i := range a {
+		want[i] = a[i] + b[i]
+	}
+	got := make([]float32, n+1)
+	Sum32(got[:n], a, b)
+	if i := sameSlices(got, want); i >= 0 {
+		t.Fatalf("n %d: [%d] = %v, want %v", n, i, got[i], want[i])
+	}
+	Sum32(a, a, b)
+	if i := sameSlices(a, want[:n]); i >= 0 {
+		t.Fatalf("in place n %d: [%d] = %v, want %v", n, i, a[i], want[i])
+	}
+}

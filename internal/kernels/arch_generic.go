@@ -67,6 +67,8 @@ func scaleArch(dst, src []float32, g float32) int { return 0 }
 
 func scaleInt32Arch(dst []float32, src []int32, g float32) int { return 0 }
 
+func sum32Arch(dst, a, b []float32) int { return 0 }
+
 func i16ToF32Arch(dst []float32, src []int16) int { return 0 }
 
 func interleaveI16Arch(dst []float32, l, r []int16) int { return 0 }
@@ -92,6 +94,10 @@ func gemmAccumArch(out []float32, w []int8, rows, stride int, x []float32) int {
 func lagProductsArch(x, y []float32, lags []int, sums []float32) int { return 0 }
 
 func lagProducts64Arch(x, y []float32, groups int, sums []float64) int { return 0 }
+
+func transientForwardArch(t *TransientForward, a, b, tmpA, tmpB []float32, decay float32, x []float32, lagEnd int) int {
+	return 0
+}
 
 func lpcResidual32Arch(dst, s, coef []float32) int { return 0 }
 

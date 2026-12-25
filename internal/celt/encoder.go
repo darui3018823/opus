@@ -313,8 +313,8 @@ type Encoder struct {
 	// lsbDepth is OPUS_SET_LSB_DEPTH (24 for float input, 16 for int16),
 	// used by the dynalloc noise floor.
 	lsbDepth int
-	// analysisScratch is the float32 work buffer shared by tone_detect and
-	// transient_analysis (frame + overlap samples).
+	// analysisScratch is the float32 work buffer of transient_analysis and
+	// tone_detect (frame + overlap samples each).
 	analysisScratch []float32
 	// Pitch prefilter state (libopus st->prefilter_mem, prefilter_period /
 	// gain / tapset). e.overlap doubles as st->in_mem: the last overlap
@@ -771,20 +771,34 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 
 	// tone_detect first: a dominant pure tone disables the transient detector
 	// near DC, biases dynalloc and gates tf_analysis and the prefilter.
-	if len(e.analysisScratch) < frameSize+ov {
-		e.analysisScratch = make([]float32, frameSize+ov)
+	n := frameSize + ov
+	if len(e.analysisScratch) < 2*n {
+		e.analysisScratch = make([]float32, 2*n)
 	}
-	toneFreq, toneishness := toneDetect(bufs, frameSize+ov, e.mode.SampleRate, e.analysisScratch)
+	toneIn := toneInput(bufs, n, e.analysisScratch[n:])
+	detectTransient := e.complexity >= 1 && !e.lfe
+	// Reduces the likelihood of energy instability on fricatives at low
+	// bitrate in hybrid mode.
+	allowWeakTransients := hybrid && effectiveBytes < 15 && e.silkSignalType != 2
+	// The transient detector's serial passes come first, as they gather the
+	// tone detector's serial sums on the way.
+	var passes transientPasses
+	var toneSums [len(kernels.ToneLags)]float32
+	toneSumsEnd := 0
+	if detectTransient {
+		if toneMaxDelayLog(e.mode.SampleRate) == toneMaxLog {
+			toneSumsEnd = n - 2<<toneMaxLog
+		}
+		toneSums = passes.run(bufs, n, allowWeakTransients, e.analysisScratch[:n], toneIn, toneSumsEnd)
+	}
+	toneFreq, toneishness := toneDetect(toneIn, e.mode.SampleRate, toneSums, toneSumsEnd)
 	isTransient := false
 	tfChan := 0
 	tfEstimate := 0.0
 	weakTransient := false
-	if e.complexity >= 1 && !e.lfe {
+	if detectTransient {
 		var tfEst32 float32
-		// Reduces the likelihood of energy instability on fricatives at low
-		// bitrate in hybrid mode.
-		allowWeakTransients := hybrid && effectiveBytes < 15 && e.silkSignalType != 2
-		isTransient, tfEst32, tfChan, weakTransient = transientAnalysis32(bufs, frameSize+ov, CC, allowWeakTransients, toneFreq, toneishness, e.analysisScratch)
+		isTransient, tfEst32, tfChan, weakTransient = transientAnalysis32(&passes, CC, allowWeakTransients, toneFreq, toneishness)
 		tfEstimate = float64(tfEst32)
 		if CC == 2 && ch == 1 {
 			tfChan = 0

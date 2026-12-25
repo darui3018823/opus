@@ -130,6 +130,17 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 	short := func(name string, fn func()) { t.Helper(); mustPanic(t, name, fn) }
 
 	short("Scale", func() { Scale(f(7), f(8), 1) })
+	short("Sum32 a", func() { Sum32(f(8), f(7), f(8)) })
+	short("Sum32 b", func() { Sum32(f(8), f(8), f(7)) })
+	transient := func(a, b, tmpA, tmpB, x, lagEnd int) func() {
+		return func() { new(TransientForward).Run(f(a), f(b), f(tmpA), f(tmpB), 0.5, f(x), lagEnd) }
+	}
+	transient(64, 64, 32, 32, 128, 64)()
+	short("TransientForward a", transient(63, 64, 32, 32, 128, 64))
+	short("TransientForward b", transient(64, 63, 32, 32, 128, 64))
+	short("TransientForward tmpB", transient(64, 64, 32, 31, 128, 64))
+	short("TransientForward x", transient(64, 64, 32, 32, 127, 64))
+	short("TransientForward lagEnd", transient(64, 64, 32, 32, 128, -1))
 	short("ScaleInt32", func() { ScaleInt32(f(7), make([]int32, 8), 1) })
 	short("Int16ToFloat32", func() { Int16ToFloat32(f(7), make([]int16, 8)) })
 	short("InterleaveInt16 dst", func() { InterleaveInt16(f(15), make([]int16, 8), make([]int16, 8)) })

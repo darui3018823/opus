@@ -159,6 +159,9 @@ func decodeBandStereo(ctx *bandDecoder, X, Y []float32, b, B int, lowband []floa
 	qalloc := dec.TellFrac() - tell
 	b -= qalloc
 	ctx.remainingBits -= qalloc
+	if qabDebug {
+		qabTheta = append(qabTheta, [6]int{ctx.i, n, qn, itheta, qalloc, dec.TellFrac()})
+	}
 	switch itheta {
 	case 0:
 		fill &= 1<<B - 1
@@ -228,22 +231,46 @@ func decodeBandStereo(ctx *bandDecoder, X, Y []float32, b, B int, lowband []floa
 	return cm
 }
 
-// splitBits[lm+1][band] is the most Q3 bits quant_partition codes without
-// splitting the band: the cost of the largest pulse count, plus 12.
-var splitBits = func() (t [5][NumBands48000]int16) {
-	for l := range t {
-		for band := range t[l] {
-			t[l][band] = math.MaxInt16
-			// The shortest partitions have lm == -1 or two bins.
-			if n := int(EBands48000[band+1]-EBands48000[band]) << l >> 1; l > 0 && n > 2 {
-				cache := cacheSlice(l-1, band)
-				t[l][band] = int16(cache[cache[0]]) + 12
-			}
-		}
+// decodePulses decodes a vector of k pulses into iy (decode_pulses) and
+// returns its energy.
+func decodePulses(iy []int32, dec *entcode.Decoder, k int) int32 {
+	n := len(iy)
+	ft := pvqV(n, k)
+	tb := 0
+	db := uint32(0)
+	if qabDebug {
+		tb = dec.TellFrac()
+		db = dec.GetDif()
 	}
-	return
-}()
+	idx := dec.DecodeUint(ft)
+	if qabDebug {
+		qabDP = append(qabDP, [8]uint64{uint64(n), uint64(k), uint64(ft), uint64(idx), uint64(db), uint64(dec.GetDif()), uint64(tb), uint64(dec.TellFrac())})
+	}
+	if n >= 2 && pvqURowsCover(n, k) {
+		return cwrsiRows(iy, k, idx)
+	}
+	cwrsiWide(iy, n, k, idx)
+	var yy int32
+	for _, y := range iy {
+		yy += y * y
+	}
+	return yy
+}
 
+// algUnquant is libopus alg_unquant: it decodes a vector of k pulses and
+// writes the normalised, rotated spectrum to X. qs provides the pulse
+// vector's storage.
+func algUnquant(X []float32, k, spread, b int, dec *entcode.Decoder, gain float32, qs *quantAllBandsScratch) uint {
+	n := len(X)
+	iy := qs.iy[:n]
+	yy := decodePulses(iy, dec, k)
+	normaliseResidual(iy, X, yy, gain)
+	expRotation(X, n, -1, b, k, spread, &qs.rot)
+	return extractCollapseMask(iy, n, b)
+}
+
+// decodePartition is quant_partition: it splits X while it has more bits than
+// one codebook can use, and decodes the parts.
 func decodePartition(ctx *bandDecoder, X []float32, b, B int, lowband []float32, lm int, gain float32, fill uint) uint {
 	i := ctx.i
 	n := len(X)
@@ -256,13 +283,12 @@ func decodePartition(ctx *bandDecoder, X []float32, b, B int, lowband []float32,
 		}
 		B = (B + 1) >> 1
 
-		// compute_theta
+		// compute_theta for a mono split
 		dec := ctx.dec
 		pulseCap := int(LogN400[i]) + lm*(1<<bitres)
 		qn := computeQn(n, b, pulseCap>>1-qThetaOffset, pulseCap, false)
 		itheta, delta := 0, -16384
-		mid, side := gain, float32(0)
-		mid = gain * (32767. / 32768)
+		mid, side := gain*(32767./32768), float32(0)
 		if qn != 1 {
 			tell := dec.TellFrac()
 			var step int
@@ -297,6 +323,9 @@ func decodePartition(ctx *bandDecoder, X []float32, b, B int, lowband []float32,
 				mid = gain * (float32(split.imid) * (1. / 32768))
 				side = gain * (float32(split.iside) * (1. / 32768))
 			}
+		}
+		if qabDebug {
+			qabTheta = append(qabTheta, [6]int{i, n, qn, itheta, 0, dec.TellFrac()})
 		}
 		switch itheta {
 		case 0:
@@ -346,36 +375,11 @@ func decodePartition(ctx *bandDecoder, X []float32, b, B int, lowband []float32,
 		ctx.remainingBits -= currBits
 	}
 	if q != 0 {
-		return algUnquant(X, n, getPulses(q), ctx.spread, B, ctx.dec, float64(gain), ctx.qs)
+		return algUnquant(X, getPulses(q), ctx.spread, B, ctx.dec, gain, ctx.qs)
 	}
-	return foldBand(ctx, X, B, lowband, gain, fill)
-}
-
-func foldBand(ctx *bandDecoder, X []float32, B int, lowband []float32, gain float32, fill uint) uint {
-	n := len(X)
-	cmMask := uint(1)<<B - 1
-	fill &= cmMask
-	if fill == 0 {
-		clear(X)
-		return 0
-	}
-	seed := ctx.seed
-	if lowband == nil {
-		for j := range X {
-			seed = celtLCGRand(seed)
-			X[j] = float32(int32(seed) >> 20)
-		}
-		fill = cmMask
-	} else {
-		const minusTmp = 0xBB800000 // float32 bits of -1/256
-		for j, x := range lowband[:n] {
-			seed = celtLCGRand(seed)
-			X[j] = x + math.Float32frombits(minusTmp^(seed&0x8000)<<16)
-		}
-	}
+	cm, seed := foldBand(X, B, lowband, gain, fill, ctx.seed)
 	ctx.seed = seed
-	renormaliseVector(X, n, float64(gain))
-	return fill
+	return cm
 }
 
 // QuantAllBands decodes the band shapes of a frame (quant_all_bands).

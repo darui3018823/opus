@@ -9,12 +9,13 @@ import (
 	"github.com/darui3018823/opus/internal/kernels"
 )
 
-// This file is a faithful Go port of the libopus CELT band-quantization decoder
-// path (celt/bands.c quant_all_bands / quant_band / quant_partition / compute_theta
-// and celt/vq.c alg_unquant), float build, decoder-only (encode=0, resynth=1).
+// This file is a faithful Go port of the encoder's half of libopus's CELT band
+// quantization (celt/bands.c quant_all_bands / quant_band / quant_partition /
+// compute_theta with encode == 1), float build, and of the helpers it shares
+// with the decoder's half in dequant.go.
 //
-// celt_norm is float64. Q15 fixed-point scaling collapses to plain float multiply
-// in the float build, so MULT16_16*/PSHR32/EXTRACT16 etc. become direct arithmetic.
+// Q15 fixed-point scaling collapses to plain float multiply in the float build,
+// so MULT16_16*/PSHR32/EXTRACT16 etc. become direct arithmetic.
 
 const (
 	bitres               = 3 // libopus BITRES (1<<bitres == 8)
@@ -113,43 +114,11 @@ func cacheSlice(lm, band int) []uint8 {
 
 // ---- vq.c (float) ----
 
-func decodePulses(dec *entcode.Decoder, n, k int) ([]int32, float64) {
-	iy := make([]int32, n)
-	return iy, decodePulsesInto(iy, dec, n, k)
-}
-
-// decodePulsesInto is decodePulses writing the pulse vector into iy (length
-// n) and returning its energy.
-func decodePulsesInto(iy []int32, dec *entcode.Decoder, n, k int) float64 {
-	ft := pvqV(n, k)
-	tb := 0
-	db := uint32(0)
-	if qabDebug {
-		tb = dec.TellFrac()
-		db = dec.GetDif()
-	}
-	idx := dec.DecodeUint(ft)
-	if qabDebug {
-		qabDP = append(qabDP, [8]uint64{uint64(n), uint64(k), uint64(ft), uint64(idx), uint64(db), uint64(dec.GetDif()), uint64(tb), uint64(dec.TellFrac())})
-	}
-	if n >= 2 && pvqURowsCover(n, k) {
-		return float64(cwrsiRows(iy[:n], k, idx))
-	}
-	cwrsiWide(iy[:n], n, k, idx)
-	ryy := 0.0
-	for _, y := range iy {
-		ryy += float64(y * y)
-	}
-	return ryy
-}
-
-func normaliseResidual(iy []int32, X []float32, n int, ryy, gain float64) {
-	g := float32(gain)
-	if ryy > 0 {
-		sqrtRyy := float32(math.Sqrt(float64(float32(ryy))))
-		g = (float32(1.0) / sqrtRyy) * float32(gain)
-	}
-	kernels.ScaleInt32(X, iy[:n], g)
+// normaliseResidual writes the pulse vector iy, whose energy is ryy > 0, to X
+// with norm gain.
+func normaliseResidual(iy []int32, X []float32, ryy int32, gain float32) {
+	g := 1 / float32(math.Sqrt(float64(float32(ryy))))
+	kernels.ScaleInt32(X, iy, g*gain)
 }
 
 // expRotation1 is libopus exp_rotation1 for stride > 1: a forward and a
@@ -319,17 +288,6 @@ func extractCollapseMask(iy []int32, n, b int) uint {
 	return mask
 }
 
-// algUnquant is libopus alg_unquant: it decodes a pulse vector and writes
-// the normalised, rotated spectrum to X. qs provides the pulse vector's
-// storage, so a band does not have to zero a new one.
-func algUnquant(X []float32, n, k, spread, b int, dec *entcode.Decoder, gain float64, qs *quantAllBandsScratch) uint {
-	iy := qs.iy[:n]
-	ryy := decodePulsesInto(iy, dec, n, k)
-	normaliseResidual(iy, X, n, ryy, gain)
-	expRotation(X, n, -1, b, k, spread, &qs.rot)
-	return extractCollapseMask(iy, n, b)
-}
-
 func renormaliseVector(X []float32, n int, gain float64) {
 	X = X[:n]
 	// E = EPSILON + celt_inner_prod_norm(X, X, N): the sum starts at zero
@@ -416,32 +374,21 @@ type bandCtx struct {
 	intensity  int
 	spread     int
 	tfChange   int
-	dec        *entcode.Decoder
-	enc        *entcode.Encoder // non-nil when encode==true
-	encode     bool
-	nbEBands   int       // for second-channel bandE indexing (stereo encode)
-	bandE      []float64 // band energies (channel-major), encode-side only
+	enc        *entcode.Encoder
+	nbEBands   int       // for second-channel bandE indexing
+	bandE      []float64 // band energies (channel-major)
 	thetaRound int
 	// thetaRounded reports that thetaRound chose a stereo angle, i.e. that
 	// the other rounding would code the band differently.
 	thetaRounded bool
 	// resynth makes the encoder reconstruct the coded spectrum as well. Only
-	// the theta RDO looks at it; the decoder always resynthesises.
+	// the theta RDO looks at it.
 	resynth       bool
 	remainingBits int
 	seed          uint32
-	arch          int
 	disableInv    bool
 	avoidSplit    bool
 	qs            *quantAllBandsScratch
-}
-
-// tellFrac returns ec_tell_frac on whichever entropy coder is active.
-func (ctx *bandCtx) tellFrac() int {
-	if ctx.encode {
-		return ctx.enc.TellFrac()
-	}
-	return ctx.dec.TellFrac()
 }
 
 // celtAtanNorm is libopus celt_atan_norm (float build): a Remez
@@ -568,13 +515,10 @@ type splitResult struct {
 	inv, imid, iside, delta, itheta, qalloc int
 }
 
-// computeTheta — shared encode/decode port of libopus compute_theta (bands.c).
-// When ctx.encode is set, the angle is derived from the signal (X,Y) and written
-// to ctx.enc; otherwise it is read from ctx.dec. The surrounding budget
-// accounting (qn, qalloc, *b) is identical in both directions.
+// computeTheta is libopus compute_theta (bands.c): it derives the split angle
+// of (X,Y) from their energies, codes it and takes its cost off *b.
 func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, stereo bool, fill *int) splitResult {
 	i := ctx.i
-	encode := ctx.encode
 	pulseCap := int(LogN400[i]) + lm*(1<<bitres)
 	off := pulseCap >> 1
 	if stereo && n == 2 {
@@ -587,49 +531,44 @@ func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, st
 		qn = 1
 	}
 
-	// Encoder: pick the raw angle (0..16384) from the signal energies.
-	ithetaRaw := 0
-	if encode {
-		ithetaRaw = stereoIthetaF(X, Y, stereo, n)
-	}
+	// Pick the raw angle (0..16384) from the signal energies.
+	ithetaRaw := stereoIthetaF(X, Y, stereo, n)
 
-	tell := ctx.tellFrac()
+	tell := ctx.enc.TellFrac()
 	var split *thetaSplit
 	itheta := 0
 	inv := 0
 	if qn != 1 {
-		if encode {
-			if !stereo || ctx.thetaRound == 0 {
-				itheta = (ithetaRaw*qn + 8192) >> 14
-				if !stereo && ctx.avoidSplit && itheta > 0 && itheta < qn {
-					unquantized := itheta * 16384 / qn
-					imid := bitexactCos(int16(unquantized))
-					iside := bitexactCos(int16(16384 - unquantized))
-					delta := fracMul16((n-1)<<7, bitexactLog2Tan(iside, imid))
-					if delta > *b {
-						itheta = qn
-					} else if delta < -*b {
-						itheta = 0
-					}
+		if !stereo || ctx.thetaRound == 0 {
+			itheta = (ithetaRaw*qn + 8192) >> 14
+			if !stereo && ctx.avoidSplit && itheta > 0 && itheta < qn {
+				unquantized := itheta * 16384 / qn
+				imid := bitexactCos(int16(unquantized))
+				iside := bitexactCos(int16(16384 - unquantized))
+				delta := fracMul16((n-1)<<7, bitexactLog2Tan(iside, imid))
+				if delta > *b {
+					itheta = qn
+				} else if delta < -*b {
+					itheta = 0
 				}
+			}
+		} else {
+			ctx.thetaRounded = true
+			bias := -32767 / qn
+			if ithetaRaw > 8192 {
+				bias = 32767 / qn
+			}
+			down := (ithetaRaw*qn + bias) >> 14
+			if down < 0 {
+				down = 0
+			}
+			if down > qn-1 {
+				down = qn - 1
+			}
+			if ctx.thetaRound < 0 {
+				itheta = down
 			} else {
-				ctx.thetaRounded = true
-				bias := -32767 / qn
-				if ithetaRaw > 8192 {
-					bias = 32767 / qn
-				}
-				down := (ithetaRaw*qn + bias) >> 14
-				if down < 0 {
-					down = 0
-				}
-				if down > qn-1 {
-					down = qn - 1
-				}
-				if ctx.thetaRound < 0 {
-					itheta = down
-				} else {
-					itheta = down + 1
-				}
+				itheta = down + 1
 			}
 		}
 
@@ -637,68 +576,31 @@ func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, st
 			p0 := 3
 			x0 := qn / 2
 			ft := p0*(x0+1) + x0
-			if encode {
-				x := itheta
-				var fl, fh int
-				if x <= x0 {
-					fl, fh = p0*x, p0*(x+1)
-				} else {
-					fl, fh = (x-1-x0)+(x0+1)*p0, (x-x0)+(x0+1)*p0
-				}
-				ctx.enc.Encode(uint32(fl), uint32(fh), uint32(ft))
+			x := itheta
+			var fl, fh int
+			if x <= x0 {
+				fl, fh = p0*x, p0*(x+1)
 			} else {
-				fs := int(ctx.dec.Decode(uint32(ft)))
-				var x int
-				if fs < (x0+1)*p0 {
-					x = fs / p0
-				} else {
-					x = x0 + 1 + (fs - (x0+1)*p0)
-				}
-				var fl, fh int
-				if x <= x0 {
-					fl, fh = p0*x, p0*(x+1)
-				} else {
-					fl, fh = (x-1-x0)+(x0+1)*p0, (x-x0)+(x0+1)*p0
-				}
-				ctx.dec.DecodeUpdate(uint32(fl), uint32(fh), uint32(ft))
-				itheta = x
+				fl, fh = (x-1-x0)+(x0+1)*p0, (x-x0)+(x0+1)*p0
 			}
+			ctx.enc.Encode(uint32(fl), uint32(fh), uint32(ft))
 		} else if B0 > 1 || stereo {
-			if encode {
-				ctx.enc.EncodeUint(uint32(itheta), uint32(qn+1))
-			} else {
-				itheta = int(ctx.dec.DecodeUint(uint32(qn + 1)))
-			}
+			ctx.enc.EncodeUint(uint32(itheta), uint32(qn+1))
 		} else {
 			ft := ((qn >> 1) + 1) * ((qn >> 1) + 1)
-			if encode {
-				var fl, fs int
-				if itheta <= qn>>1 {
-					fs = itheta + 1
-					fl = itheta * (itheta + 1) >> 1
-				} else {
-					fs = qn + 1 - itheta
-					fl = ft - ((qn + 1 - itheta) * (qn + 2 - itheta) >> 1)
-				}
-				ctx.enc.Encode(uint32(fl), uint32(fl+fs), uint32(ft))
+			var fl, fs int
+			if itheta <= qn>>1 {
+				fs = itheta + 1
+				fl = itheta * (itheta + 1) >> 1
 			} else {
-				fm := int(ctx.dec.Decode(uint32(ft)))
-				var fl, fs int
-				if fm < (qn>>1)*((qn>>1)+1)>>1 {
-					itheta = (isqrt32(uint32(8*fm+1)) - 1) >> 1
-					fs = itheta + 1
-					fl = itheta * (itheta + 1) >> 1
-				} else {
-					itheta = (2*(qn+1) - isqrt32(uint32(8*(ft-fm-1)+1))) >> 1
-					fs = qn + 1 - itheta
-					fl = ft - ((qn + 1 - itheta) * (qn + 2 - itheta) >> 1)
-				}
-				ctx.dec.DecodeUpdate(uint32(fl), uint32(fl+fs), uint32(ft))
+				fs = qn + 1 - itheta
+				fl = ft - ((qn + 1 - itheta) * (qn + 2 - itheta) >> 1)
 			}
+			ctx.enc.Encode(uint32(fl), uint32(fl+fs), uint32(ft))
 		}
 		split = &thetaSplits[int(thetaRow[uint(qn>>1)%uint(len(thetaRow))])+itheta]
 		itheta = int(split.theta)
-		if encode && stereo {
+		if stereo {
 			if itheta == 0 {
 				intensityStereo(ctx, X, Y, n)
 			} else {
@@ -706,30 +608,20 @@ func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, st
 			}
 		}
 	} else if stereo {
-		if encode {
-			inv = boolToInt(ithetaRaw > 8192 && !ctx.disableInv)
-			if inv != 0 {
-				for j := 0; j < n; j++ {
-					Y[j] = -Y[j]
-				}
+		inv = boolToInt(ithetaRaw > 8192 && !ctx.disableInv)
+		if inv != 0 {
+			for j := 0; j < n; j++ {
+				Y[j] = -Y[j]
 			}
-			intensityStereo(ctx, X, Y, n)
 		}
+		intensityStereo(ctx, X, Y, n)
 		if *b > 2<<bitres && ctx.remainingBits > 2<<bitres {
-			if encode {
-				ctx.enc.EncodeBitLogp(inv != 0, 2)
-			} else {
-				inv = boolToInt(ctx.dec.DecodeBitLogp(2))
-			}
+			ctx.enc.EncodeBitLogp(inv != 0, 2)
 		} else {
 			inv = 0
 		}
-		if ctx.disableInv {
-			inv = 0
-		}
-		itheta = 0
 	}
-	qalloc := ctx.tellFrac() - tell
+	qalloc := ctx.enc.TellFrac() - tell
 	*b -= qalloc
 
 	var imid, iside, delta int
@@ -745,9 +637,6 @@ func computeTheta(ctx *bandCtx, X, Y []float32, n int, b *int, B, B0, lm int, st
 	default:
 		imid, iside = int(split.imid), int(split.iside)
 		delta = fracMul16((n-1)<<7, int(split.log2Tan))
-	}
-	if qabDebug {
-		qabTheta = append(qabTheta, [6]int{i, n, qn, itheta, qalloc, ctx.dec.TellFrac()})
 	}
 	return splitResult{inv: inv, imid: imid, iside: iside, delta: delta, itheta: itheta, qalloc: qalloc}
 }
@@ -787,14 +676,10 @@ func quantBandN1(ctx *bandCtx, X, Y, lowbandOut []float32) uint {
 	for c := 0; c < chans; c++ {
 		sign := 0
 		if ctx.remainingBits >= 1<<bitres {
-			if ctx.encode {
-				if x[0] < 0 {
-					sign = 1
-				}
-				ctx.enc.EncodeBits(uint32(sign), 1)
-			} else {
-				sign = int(ctx.dec.DecodeBits(1))
+			if x[0] < 0 {
+				sign = 1
 			}
+			ctx.enc.EncodeBits(uint32(sign), 1)
 			ctx.remainingBits -= 1 << bitres
 		}
 		if sign != 0 {
@@ -810,15 +695,30 @@ func quantBandN1(ctx *bandCtx, X, Y, lowbandOut []float32) uint {
 	return 1
 }
 
-// quantPartition — decoder-only port (bands.c).
+// splitBits[lm+1][band] is the most Q3 bits quant_partition codes without
+// splitting the band: the cost of the largest pulse count, plus 12.
+var splitBits = func() (t [5][NumBands48000]int16) {
+	for l := range t {
+		for band := range t[l] {
+			t[l][band] = math.MaxInt16
+			// The shortest partitions have lm == -1 or two bins.
+			if n := int(EBands48000[band+1]-EBands48000[band]) << l >> 1; l > 0 && n > 2 {
+				cache := cacheSlice(l-1, band)
+				t[l][band] = int16(cache[cache[0]]) + 12
+			}
+		}
+	}
+	return
+}()
+
+// quantPartition is libopus quant_partition (bands.c).
 func quantPartition(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int, gain float64, fill int) uint {
 	i := ctx.i
 	spread := ctx.spread
 	B0 := B
 	var cm uint
 
-	cache := cacheSlice(lm, i)
-	if lm != -1 && cache != nil && b > int(cache[cache[0]])+12 && n > 2 {
+	if b > int(splitBits[lm+1][i]) {
 		var Y []float32
 		n >>= 1
 		Y = X[n:]
@@ -891,47 +791,42 @@ func quantPartition(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, l
 	}
 
 	if q != 0 {
-		K := getPulses(q)
-		if ctx.encode {
-			cm = algQuant(X, n, K, spread, B, ctx.enc, gain, ctx.qs, ctx.resynth)
-		} else {
-			cm = algUnquant(X, n, K, spread, B, ctx.dec, gain, ctx.qs)
-		}
+		cm = algQuant(X, n, getPulses(q), spread, B, ctx.enc, gain, ctx.qs, ctx.resynth)
 	} else if ctx.resynth {
-		// fill the band with folded spectrum or noise
-		cmMask := uint((1 << uint(B)) - 1)
-		fill &= int(cmMask)
-		if fill == 0 {
-			for j := 0; j < n; j++ {
-				X[j] = 0
-			}
-		} else {
-			if lowband == nil {
-				seed := ctx.seed
-				for j := range X[:n] {
-					seed = celtLCGRand(seed)
-					X[j] = float32(int32(seed) >> 20)
-				}
-				ctx.seed = seed
-				cm = cmMask
-			} else {
-				// Add 1/256 where bit 15 of the seed is set and subtract it
-				// elsewhere. The bit is random, so it goes to the sign of
-				// the addend instead of a branch.
-				const minusTmp = 0xBB800000 // float32 bits of -1/256
-				seed := ctx.seed
-				src := lowband[:n]
-				for j, x := range src {
-					seed = celtLCGRand(seed)
-					X[j] = x + math.Float32frombits(minusTmp^(seed&0x8000)<<16)
-				}
-				ctx.seed = seed
-				cm = uint(fill)
-			}
-			renormaliseVector(X, n, gain)
-		}
+		cm, ctx.seed = foldBand(X[:n], B, lowband, float32(gain), uint(fill), ctx.seed)
 	}
 	return cm
+}
+
+// foldBand fills a band without pulses with the spectrum folded from
+// lowband, or with noise where there is none, at norm gain. It returns the
+// band's collapse mask and the next noise seed.
+func foldBand(X []float32, B int, lowband []float32, gain float32, fill uint, seed uint32) (uint, uint32) {
+	mask := uint(1)<<uint(B) - 1
+	fill &= mask
+	if fill == 0 {
+		clear(X)
+		return 0, seed
+	}
+	if lowband == nil {
+		for j := range X {
+			seed = celtLCGRand(seed)
+			X[j] = float32(int32(seed) >> 20)
+		}
+		fill = mask
+	} else {
+		// Add 1/256 where bit 15 of the seed is set and subtract it
+		// elsewhere. The bit is random, so it goes to the sign of the addend
+		// instead of a branch.
+		const minusTmp = 0xBB800000 // float32 bits of -1/256
+		src := lowband[:len(X)]
+		for j, x := range src {
+			seed = celtLCGRand(seed)
+			X[j] = x + math.Float32frombits(minusTmp^(seed&0x8000)<<16)
+		}
+	}
+	renormaliseVector(X, len(X), float64(gain))
+	return fill, seed
 }
 
 var (
@@ -943,8 +838,8 @@ var (
 	exp2Table8 = [8]int16{16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048}
 )
 
-// quantBand — mono band (bands.c quant_band). Without ctx.resynth it only
-// codes the band: X is left unspecified and lowbandOut unwritten.
+// quantBand is libopus quant_band (bands.c). Without ctx.resynth it only codes
+// the band: X is left unspecified and lowbandOut unwritten.
 func quantBand(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int, lowbandOut []float32, gain float64, lowbandScratch []float32, fill int) uint {
 	n0 := n
 	nB := n
@@ -971,9 +866,7 @@ func quantBand(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int
 	}
 
 	for k := 0; k < recombine; k++ {
-		if ctx.encode {
-			haar1(X, n>>uint(k), 1<<uint(k))
-		}
+		haar1(X, n>>uint(k), 1<<uint(k))
 		if lowband != nil {
 			haar1(lowband, n>>uint(k), 1<<uint(k))
 		}
@@ -983,9 +876,7 @@ func quantBand(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int
 	nB <<= recombine
 
 	for (nB&1) == 0 && tfChange < 0 {
-		if ctx.encode {
-			haar1(X, nB, B)
-		}
+		haar1(X, nB, B)
 		if lowband != nil {
 			haar1(lowband, nB, B)
 		}
@@ -999,9 +890,7 @@ func quantBand(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int
 	nB0 := nB
 
 	if B0 > 1 {
-		if ctx.encode {
-			deinterleaveHadamard(X, nB>>uint(recombine), B0<<uint(recombine), longBlocks)
-		}
+		deinterleaveHadamard(X, nB>>uint(recombine), B0<<uint(recombine), longBlocks)
 		if lowband != nil {
 			deinterleaveHadamard(lowband, nB>>uint(recombine), B0<<uint(recombine), longBlocks)
 		}
@@ -1048,21 +937,19 @@ func stereoN2Sign(x2, y2 []float32) int {
 	return 0
 }
 
-// quantBandStereo — decoder-only stereo band (bands.c).
+// quantBandStereo is libopus quant_band_stereo (bands.c).
 func quantBandStereo(ctx *bandCtx, X, Y []float32, n, b, B int, lowband []float32, lm int, lowbandOut, lowbandScratch []float32, fill int) uint {
 	var cm uint
 	if n == 1 {
 		return quantBandN1(ctx, X, Y, lowbandOut)
 	}
 	origFill := fill
-	if ctx.encode {
-		const minStereoEnergy = 1e-10
-		if ctx.bandE[ctx.i] < minStereoEnergy || ctx.bandE[ctx.nbEBands+ctx.i] < minStereoEnergy {
-			if ctx.bandE[ctx.i] > ctx.bandE[ctx.nbEBands+ctx.i] {
-				copy(Y[:n], X[:n])
-			} else {
-				copy(X[:n], Y[:n])
-			}
+	const minStereoEnergy = 1e-10
+	if ctx.bandE[ctx.i] < minStereoEnergy || ctx.bandE[ctx.nbEBands+ctx.i] < minStereoEnergy {
+		if ctx.bandE[ctx.i] > ctx.bandE[ctx.nbEBands+ctx.i] {
+			copy(Y[:n], X[:n])
+		} else {
+			copy(X[:n], Y[:n])
 		}
 	}
 	sc := computeTheta(ctx, X, Y, n, &b, B, B, lm, true, &fill)
@@ -1087,12 +974,8 @@ func quantBandStereo(ctx *bandCtx, X, Y []float32, n, b, B int, lowband []float3
 		}
 		sign := 0
 		if sbits != 0 {
-			if ctx.encode {
-				sign = stereoN2Sign(x2, y2)
-				ctx.enc.EncodeBits(uint32(sign), 1)
-			} else {
-				sign = int(ctx.dec.DecodeBits(1))
-			}
+			sign = stereoN2Sign(x2, y2)
+			ctx.enc.EncodeBits(uint32(sign), 1)
 		}
 		signf := float32(1 - 2*sign)
 		cm = quantBand(ctx, x2, n, mbits, B, lowband, lm, lowbandOut, 1.0, lowbandScratch, origFill)
@@ -1211,7 +1094,7 @@ func quantAllBandsEncodeTrace(enc *entcode.Encoder, bandE []float64, start, end 
 	collapseMasks []byte, pulses []int, shortBlocks bool, spread int,
 	dualStereo bool, intensity int, tfRes []int, totalBitsQ3, balance, lm, codedBands int,
 	seed uint32, disableInv bool, complexity int, bandTells *[]int, qs *quantAllBandsScratch) uint32 {
-	return quantAllBandsImpl(true, enc, nil, bandE, start, end, X, Y,
+	return quantAllBandsImpl(enc, bandE, start, end, X, Y,
 		collapseMasks, pulses, shortBlocks, spread, dualStereo, intensity, tfRes,
 		totalBitsQ3, balance, lm, codedBands, seed, disableInv, complexity, bandTells, qs)
 }
@@ -1249,14 +1132,14 @@ func zeroedFloat32(buf *[]float32, n int) []float32 {
 	return *buf
 }
 
-func quantAllBandsImpl(encode bool, enc *entcode.Encoder, dec *entcode.Decoder, bandE []float64,
+func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 	start, end int, X, Y []float32,
 	collapseMasks []byte, pulses []int, shortBlocks bool, spread int,
 	dualStereo bool, intensity int, tfRes []int, totalBitsQ3, balance, lm, codedBands int,
 	seed uint32, disableInv bool, complexity int, bandTells *[]int, qs *quantAllBandsScratch) uint32 {
 	// theta_rdo: at complexity >= 8 the stereo encoder codes each joint band
 	// twice (theta rounded down and up) and keeps the better reconstruction.
-	thetaRdo := encode && Y != nil && !dualStereo && complexity >= 8
+	thetaRdo := Y != nil && !dualStereo && complexity >= 8
 
 	eBands := EBands48000
 	nbEBands := NumBands48000
@@ -1284,9 +1167,7 @@ func quantAllBandsImpl(encode bool, enc *entcode.Encoder, dec *entcode.Decoder, 
 		i:          start,
 		intensity:  intensity,
 		spread:     spread,
-		dec:        dec,
 		enc:        enc,
-		encode:     encode,
 		nbEBands:   nbEBands,
 		bandE:      bandE,
 		seed:       seed,
@@ -1307,7 +1188,7 @@ func quantAllBandsImpl(encode bool, enc *entcode.Encoder, dec *entcode.Decoder, 
 			Yband = Y[M*int(eBands[i]):]
 		}
 		N := M*int(eBands[i+1]) - M*int(eBands[i])
-		tell := ctx.tellFrac()
+		tell := enc.TellFrac()
 		if i != start {
 			balance -= tell
 		}
@@ -1339,7 +1220,7 @@ func quantAllBandsImpl(encode bool, enc *entcode.Encoder, dec *entcode.Decoder, 
 		// The encoder only needs the reconstruction for the bands the theta
 		// RDO measures and for those they fold from; the RDO ends at the
 		// intensity band.
-		ctx.resynth = !encode || (thetaRdo && i < intensity)
+		ctx.resynth = thetaRdo && i < intensity
 
 		lowbandScratch := scratch
 		if last && !thetaRdo {
@@ -1468,30 +1349,12 @@ func quantAllBandsImpl(encode bool, enc *entcode.Encoder, dec *entcode.Decoder, 
 		collapseMasks[i*C+0] = byte(xcm)
 		collapseMasks[i*C+C-1] = byte(ycm)
 		if qabRangeTrace {
-			var rng uint32
-			if encode {
-				rng = enc.GetRng()
-			} else {
-				rng = dec.GetRng()
-			}
-			tag := "DEC"
-			if encode {
-				tag = "ENC"
-			}
-			fmt.Fprintf(os.Stderr, "[QAB %s] band=%d N=%d b=%d tellf=%d rng=%08x xcm=%d\n",
-				tag, i, N, b, ctx.tellFrac(), rng, xcm)
-		}
-		if qabDebug && dec != nil {
-			qabLog = append(qabLog, qabBandTrace{i: i, N: N, b: b, tellf: dec.TellFrac(), rng: dec.GetRng(), xcm: xcm})
-			fmt.Fprintf(os.Stderr, "[XB] band=%d N=%d", i, N)
-			for j := 0; j < N; j++ {
-				fmt.Fprintf(os.Stderr, " X[%d]=%.9g", j, Xband[j])
-			}
-			fmt.Fprintln(os.Stderr)
+			fmt.Fprintf(os.Stderr, "[QAB ENC] band=%d N=%d b=%d tellf=%d rng=%08x xcm=%d\n",
+				i, N, b, enc.TellFrac(), enc.GetRng(), xcm)
 		}
 		balance += pulses[i] + tell
-		if encode && bandTells != nil {
-			*bandTells = append(*bandTells, ctx.tellFrac())
+		if bandTells != nil {
+			*bandTells = append(*bandTells, enc.TellFrac())
 		}
 		updateLowband = b > (N << bitres)
 		ctx.avoidSplit = false

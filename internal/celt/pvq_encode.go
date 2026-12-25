@@ -179,7 +179,7 @@ func algQuant(X []float32, n, k, spread, b int, enc *entcode.Encoder, gain float
 	if !resynth {
 		return 0
 	}
-	normaliseResidual(iy, X, n, yy, gain)
+	normaliseResidual(iy, X[:n], int32(yy), float32(gain))
 	expRotation(X, n, -1, b, k, spread, &qs.rot)
 	return extractCollapseMask(iy, n, b)
 }

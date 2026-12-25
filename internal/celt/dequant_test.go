@@ -32,6 +32,21 @@ func TestThetaSplitsMatchBitexactTrig(t *testing.T) {
 	}
 }
 
+func TestSplitBitsMatchPulseCache(t *testing.T) {
+	for lm := -1; lm <= 3; lm++ {
+		for band := range NumBands48000 {
+			n := int(EBands48000[band+1]-EBands48000[band]) << (lm + 1) >> 1
+			cache := cacheSlice(lm, band)
+			for b := -10; b < 400; b++ {
+				want := lm != -1 && cache != nil && n > 2 && b > int(cache[cache[0]])+12
+				if got := b > int(splitBits[lm+1][band]); got != want {
+					t.Fatalf("lm %d band %d bits %d: split %v, want %v", lm, band, b, got, want)
+				}
+			}
+		}
+	}
+}
+
 func TestDecodeAllBandsIgnoresOldScratch(t *testing.T) {
 	r := rand.New(rand.NewSource(5))
 	nan := float32(math.NaN())

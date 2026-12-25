@@ -92,7 +92,7 @@ func TestAlgQuantUnquantRoundtrip(t *testing.T) {
 
 			Xdec := make([]float32, c.n)
 			dec := entcode.NewDecoder(data)
-			maskDec := algUnquant(Xdec, c.n, c.k, c.spread, c.b, dec, gain, new(quantAllBandsScratch))
+			maskDec := algUnquant(Xdec[:c.n], c.k, c.spread, c.b, dec, float32(gain), new(quantAllBandsScratch))
 
 			if maskEnc != maskDec {
 				t.Fatalf("cfg%d trial%d (n=%d k=%d B=%d): collapse mask enc=%d dec=%d",

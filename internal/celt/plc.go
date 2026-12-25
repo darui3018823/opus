@@ -243,7 +243,7 @@ func (d *Decoder) decodeLoss() []float32 {
 		for c := 0; c < C; c++ {
 			for i := start; i < end; i++ {
 				idx := c*nb + i
-				bg := float32(d.backgroundLogE[c*NumBands48000+i])
+				bg := d.backgroundLogE[c*NumBands48000+i]
 				d.prevEnergies[idx] = float64(max(bg, float32(d.prevEnergies[idx])-decay))
 			}
 		}

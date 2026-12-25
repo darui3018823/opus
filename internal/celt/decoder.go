@@ -69,7 +69,7 @@ type Decoder struct {
 	// NumBands48000) whatever this decoder's band count: libopus keeps one
 	// background energy array across bandwidth changes, and the bands above
 	// a narrower packet's end keep rising towards zero.
-	backgroundLogE []float64
+	backgroundLogE []float32
 	// highBandE holds oldBandE (stride NumBands48000) for the bands at or
 	// above this decoder's band count, inherited from a wider decoder by
 	// CopyStateFrom: libopus only clears them after the next decoded frame
@@ -174,7 +174,7 @@ func NewDecoderEx(frameSize, sampleRate, numBands, channels int) (*Decoder, erro
 		d.prevLogE[i] = -28.0
 		d.prevLogE2[i] = -28.0
 	}
-	d.backgroundLogE = make([]float64, 2*NumBands48000)
+	d.backgroundLogE = make([]float32, 2*NumBands48000)
 	d.downsample = 1
 	d.skipPLC = true
 	d.plcTail = make([][]float32, channels)
@@ -407,31 +407,33 @@ func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end i
 	// The explicit conversion keeps the product rounded (no FMA with the add).
 	maxBackgroundIncrease := float32(float32(min(160, d.lossDuration+(1<<lm))) * float32(0.001))
 	for c := 0; c < 2; c++ {
-		for i := 0; i < NumBands48000; i++ {
-			bi := c*NumBands48000 + i
-			e := float32(d.highBandE[bi])
-			if i < numBands {
-				e = float32(d.prevEnergies[c*numBands+i])
+		bg := d.backgroundLogE[c*NumBands48000 : (c+1)*NumBands48000]
+		if silence {
+			// A silence frame sets oldBandE of every band, not only
+			// start..end, to -28 before this update.
+			for i := range bg {
+				bg[i] = min(bg[i]+maxBackgroundIncrease, -28)
 			}
-			if silence {
-				// A silence frame sets oldBandE of every band, not only
-				// start..end, to -28 before this update.
-				e = -28
-			}
-			d.backgroundLogE[bi] = float64(min(float32(d.backgroundLogE[bi])+maxBackgroundIncrease, e))
+			continue
+		}
+		for i, e := range d.prevEnergies[c*numBands : (c+1)*numBands] {
+			bg[i] = min(bg[i]+maxBackgroundIncrease, float32(e))
+		}
+		for i := numBands; i < NumBands48000; i++ {
+			bg[i] = min(bg[i]+maxBackgroundIncrease, float32(d.highBandE[c*NumBands48000+i]))
 		}
 	}
 	// The bands past this decoder's band count are past end too.
-	d.highBandE = [2 * NumBands48000]float64{}
+	if numBands < NumBands48000 {
+		d.highBandE = [2 * NumBands48000]float64{}
+	}
 	// In case start or end were to change.
 	for c := 0; c < 2 && (c+1)*numBands <= len(d.prevEnergies); c++ {
-		for i := 0; i < numBands; i++ {
-			if i >= start && i < end {
-				continue
-			}
-			d.prevEnergies[c*numBands+i] = 0
-			d.prevLogE[c*numBands+i] = -28
-			d.prevLogE2[c*numBands+i] = -28
+		for i := 0; i < start; i++ {
+			d.clearBandEnergy(c*numBands + i)
+		}
+		for i := end; i < numBands; i++ {
+			d.clearBandEnergy(c*numBands + i)
 		}
 	}
 
@@ -523,6 +525,13 @@ func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end i
 		return output, ErrRangeOverrun
 	}
 	return output, nil
+}
+
+// clearBandEnergy resets the energy history of a band that is not coded.
+func (d *Decoder) clearBandEnergy(i int) {
+	d.prevEnergies[i] = 0
+	d.prevLogE[i] = -28
+	d.prevLogE2[i] = -28
 }
 
 // denormaliseBands is denormalise_bands (float build) for bands
@@ -727,7 +736,7 @@ func (d *Decoder) CopyAllStateFrom(src *Decoder) {
 	d.prevEnergies = append([]float64(nil), src.prevEnergies...)
 	d.prevLogE = append([]float64(nil), src.prevLogE...)
 	d.prevLogE2 = append([]float64(nil), src.prevLogE2...)
-	d.backgroundLogE = append([]float64(nil), src.backgroundLogE...)
+	d.backgroundLogE = append([]float32(nil), src.backgroundLogE...)
 	d.plcTail = make([][]float32, len(src.plcTail))
 	for c := range src.plcTail {
 		d.plcTail[c] = append([]float32(nil), src.plcTail[c]...)

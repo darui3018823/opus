@@ -35,14 +35,18 @@ type PostFilter struct {
 	carryLen int
 }
 
-// synthSlackFrames is how many frames mem holds past the history.
-const synthSlackFrames = 3
+// synthSlackFrames is how many frames mem holds past the history, at least
+// synthSlackMin samples.
+const (
+	synthSlackFrames = 3
+	synthSlackMin    = 1920
+)
 
 // newPostFilter allocates a PostFilter with an empty history for frames of
 // frameSize samples and an IMDCT carry of carryLen samples.
 func newPostFilter(frameSize, carryLen int) *PostFilter {
 	return &PostFilter{
-		mem:      make([]float32, decodeBufferSize+synthSlackFrames*frameSize+carryLen),
+		mem:      make([]float32, decodeBufferSize+max(synthSlackFrames*frameSize, synthSlackMin)+carryLen),
 		pos:      decodeBufferSize,
 		carryLen: carryLen,
 	}

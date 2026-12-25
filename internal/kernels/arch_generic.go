@@ -128,3 +128,11 @@ func pvqPulsesArch(s *PVQSearch, iy []int32) bool { return false }
 func countBelowArch(x []float32, scale float32, n *[3]int) int { return 0 }
 
 func downmixClampArch(dst []float32, src []float64, stereo bool) int { return 0 }
+
+func lpcSynthArch(s, res []int32, a []int16) int { return 0 }
+
+func ltpSynthArch(s, exc, res []int32, lag int, b *[5]int16) int { return 0 }
+
+func scaleQ16Arch(x []int32, g int32) int { return 0 }
+
+func gainToInt16Arch(dst []int16, src []int32, gainQ10 int32) int { return 0 }

@@ -173,3 +173,15 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 	short("NLSF order", func() { new(NLSFSearch).Run(new(NLSFShape), NLSFMaxOrder+1) })
 	short("NLSF order", func() { new(NLSFSearch).Run(new(NLSFShape), 2) })
 }
+
+func TestSilkSynthChecksLengths(t *testing.T) {
+	a := make([]int16, 17)
+	var b [5]int16
+	x := make([]int32, 200)
+	mustPanic(t, "LPC order", func() { LPCSynth(x, x[:80], a) })
+	mustPanic(t, "LPC short state", func() { LPCSynth(make([]int32, 95), x[:80], a[:16]) })
+	mustPanic(t, "LTP lag", func() { LTPSynth(x, x[:80], x[:80], 2, &b) })
+	mustPanic(t, "LTP short state", func() { LTPSynth(make([]int32, 101), x[:80], x[:80], 20, &b) })
+	mustPanic(t, "LTP short res", func() { LTPSynth(x, x[:80], make([]int32, 79), 20, &b) })
+	mustPanic(t, "gain short dst", func() { GainToInt16(make([]int16, 79), x[:80], 1) })
+}

@@ -204,7 +204,6 @@ var nlsf2AOrdering16 = [16]int{0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14
 type Decoder struct {
 	// synthesize work buffers, cleared on every use and reused between
 	// frames.
-	synthExc      []int32
 	synthSLTPQ15  []int32
 	synthOutBufQ0 []int32
 	synthSLPCQ14  []int32
@@ -364,7 +363,6 @@ func (d *Decoder) init(sampleRate, channels, frameMs int) error {
 	ltpState := reuseInt32(d.ltpState, ltpMemLen)
 	side, lbrrMid, lbrrSide := d.side, d.lbrrMid, d.lbrrSide
 	*d = Decoder{
-		synthExc:      d.synthExc,
 		synthSLTPQ15:  d.synthSLTPQ15,
 		synthOutBufQ0: d.synthOutBufQ0,
 		synthSLPCQ14:  d.synthSLPCQ14,
@@ -2424,7 +2422,8 @@ func (d *Decoder) synthesize(
 	// exc += offset_Q10 << 4   (unconditional)
 	// if rand_seed < 0: exc = -exc
 	// rand_seed += pulses[i]   (silk_ADD32_ovflw)
-	excQ14 := zeroedInt32(&d.synthExc, d.frameSize)
+	// psDec->exc_Q14 keeps the excitation for PLC and CNG.
+	excQ14 := d.excQ14[:d.frameSize]
 	// The sign tests are done with masks: the seed's sign is random, so a
 	// branch on it would be mispredicted about half the time.
 	for i, p := range pulses[:len(excQ14)] {
@@ -2441,22 +2440,22 @@ func (d *Decoder) synthesize(
 		tf := &d.trace.Frames[len(d.trace.Frames)-1]
 		tf.ExcQ14 = append([]int32(nil), excQ14...)
 	}
-	// psDec->exc_Q14 keeps the excitation for PLC and CNG.
-	copy(d.excQ14[:d.frameSize], excQ14)
 
 	ltpMemLen := len(d.ltpState)
-	sLTPQ15 := zeroedInt32(&d.synthSLTPQ15, ltpMemLen+d.frameSize)
-	outBufQ0 := zeroedInt32(&d.synthOutBufQ0, ltpMemLen+d.frameSize)
-	copy(outBufQ0, d.ltpState)
+	sLTPQ15 := scratchInt32(&d.synthSLTPQ15, ltpMemLen+d.frameSize)
+	if signalType == SignalTypeVoiced || d.lossCnt > 0 {
+		// The subframes write the rest before they read it.
+		clear(sLTPQ15[:ltpMemLen])
+	}
 	sLTPBufIdx := ltpMemLen
 
-	sLPCQ14 := zeroedInt32(&d.synthSLPCQ14, silkMaxLPCOrder+d.subfrmLen)
-	copy(sLPCQ14[:silkMaxLPCOrder], d.lpcState)
+	// Each subframe synthesizes in place behind the state of the last one.
+	sLPCBuf := scratchInt32(&d.synthSLPCQ14, silkMaxLPCOrder+d.frameSize)
+	copy(sLPCBuf[:silkMaxLPCOrder], d.lpcState)
 	if cap(d.synthOut) < d.frameSize {
 		d.synthOut = make([]int16, d.frameSize)
 	}
 	output := d.synthOut[:d.frameSize]
-	clear(output)
 	nlsfInterpolation := false
 	if d.nSubframes == 4 && len(lpcCoeffsQ12[0]) > 0 && len(lpcCoeffsQ12[d.nSubframes-1]) > 0 {
 		nlsfInterpolation = &lpcCoeffsQ12[0][0] != &lpcCoeffsQ12[d.nSubframes-1][0]
@@ -2466,12 +2465,11 @@ func (d *Decoder) synthesize(
 		start := sf * d.subfrmLen
 		gainQ10 := gainsQ16[sf] >> 6
 		invGainQ31 := silkInverse32VarQ(gainsQ16[sf], 47)
+		sLPCQ14 := sLPCBuf[start : start+silkMaxLPCOrder+d.subfrmLen]
 		gainAdjQ16 := int32(1 << 16)
 		if gainsQ16[sf] != d.prevGainQ16 {
 			gainAdjQ16 = silkDIV32VarQ(d.prevGainQ16, gainsQ16[sf], 16)
-			for i := 0; i < silkMaxLPCOrder; i++ {
-				sLPCQ14[i] = silkSMULWW(gainAdjQ16, sLPCQ14[i])
-			}
+			kernels.ScaleQ16(sLPCQ14[:silkMaxLPCOrder], gainAdjQ16)
 		}
 		d.prevGainQ16 = gainsQ16[sf]
 		lpc := lpcCoeffsQ12[sf]
@@ -2501,18 +2499,24 @@ func (d *Decoder) synthesize(
 				if startIdx < 0 {
 					startIdx = 0
 				}
-				if sf == 2 {
-					for i := 0; i < 2*d.subfrmLen; i++ {
-						outBufQ0[ltpMemLen+i] = int32(output[i])
+				filterLen := sLTPBufIdx - startIdx
+				var hist []int32
+				if sf == 0 {
+					hist = d.ltpState[startIdx:]
+				} else {
+					// The output history now ends with the two subframes
+					// synthesized so far.
+					hist = scratchInt32(&d.synthOutBufQ0, filterLen)
+					n := copy(hist, d.ltpState[min(startIdx, ltpMemLen):])
+					for i, s := range output[2*d.subfrmLen-(filterLen-n) : 2*d.subfrmLen] {
+						hist[n+i] = int32(s)
 					}
 				}
-				filterLen := sLTPBufIdx - startIdx
 				if cap(d.synthSLTP) < filterLen {
 					d.synthSLTP = make([]int16, filterLen)
 				}
 				sLTP := d.synthSLTP[:filterLen]
-				clear(sLTP)
-				silkLPCAnalysisFilter(sLTP, outBufQ0[startIdx:startIdx+filterLen], lpc, filterLen, d.lpcOrder)
+				silkLPCAnalysisFilter(sLTP, hist, lpc, filterLen, d.lpcOrder)
 				if sf == 0 {
 					invGainQ31 = silkSMULWB(invGainQ31, ltpScaleQ14) << 2
 				}
@@ -2520,55 +2524,25 @@ func (d *Decoder) synthesize(
 					sLTPQ15[sLTPBufIdx-i-1] = silkSMULWB(invGainQ31, sLTP[filterLen-i-1])
 				}
 			} else if gainAdjQ16 != 1<<16 {
-				for i := 0; i < lag+2 && sLTPBufIdx-i-1 >= 0; i++ {
-					idx := sLTPBufIdx - i - 1
-					sLTPQ15[idx] = silkSMULWW(gainAdjQ16, sLTPQ15[idx])
-				}
+				kernels.ScaleQ16(sLTPQ15[max(sLTPBufIdx-lag-2, 0):sLTPBufIdx], gainAdjQ16)
 			}
 		}
 
+		// libopus runs the long-term prediction, the short-term synthesis and
+		// the output gain sample by sample. Each depends only on its own past
+		// and on the stage before it, so they run one after the other here.
 		presQ14 := excQ14[start : start+d.subfrmLen]
-		out := output[start : start+d.subfrmLen]
-		voiced := sfSignalType == SignalTypeVoiced
-		for i := range presQ14 {
-			if voiced {
-				ltpPredQ13 := int32(2) // rounding bias (matches libopus)
-				// Taps k = 0..4 read sLTPQ15[ltpBase-k]; taps outside the
-				// buffer contribute nothing.
-				ltpBase := sLTPBufIdx - lag + 2
-				if ltpBase >= 4 && ltpBase < len(sLTPQ15) {
-					w := sLTPQ15[ltpBase-4 : ltpBase+1]
-					ltpPredQ13 = silkSMLAWB(ltpPredQ13, w[4], bQ14[0])
-					ltpPredQ13 = silkSMLAWB(ltpPredQ13, w[3], bQ14[1])
-					ltpPredQ13 = silkSMLAWB(ltpPredQ13, w[2], bQ14[2])
-					ltpPredQ13 = silkSMLAWB(ltpPredQ13, w[1], bQ14[3])
-					ltpPredQ13 = silkSMLAWB(ltpPredQ13, w[0], bQ14[4])
-				} else {
-					for k := 0; k < 5; k++ {
-						ltpIdx := ltpBase - k
-						if ltpIdx >= 0 && ltpIdx < len(sLTPQ15) {
-							ltpPredQ13 = silkSMLAWB(ltpPredQ13, sLTPQ15[ltpIdx], bQ14[k])
-						}
-					}
-				}
-				presQ14[i] += ltpPredQ13 << 1
-				sLTPQ15[sLTPBufIdx] = presQ14[i] << 1
-				sLTPBufIdx++
-			}
-
-			hist := (*[silkMaxLPCOrder]int32)(sLPCQ14[i : i+silkMaxLPCOrder])
-			lpcPredQ10 := silkLPCPredictQ10(hist, lpc, d.lpcOrder)
-			predQ14 := silkLShiftSat32(lpcPredQ10, 4)
-			v := silkAddSat32(presQ14[i], predQ14)
-			sLPCQ14[silkMaxLPCOrder+i] = v
-			pxq := silkRShiftRound(int64(silkSMULWW(v, gainQ10)), 8)
-			out[i] = clamp16(pxq)
+		if sfSignalType == SignalTypeVoiced {
+			resQ14 := sLPCQ14[silkMaxLPCOrder:]
+			kernels.LTPSynth(sLTPQ15[sLTPBufIdx-lag-2:], presQ14, resQ14, lag, &bQ14)
+			sLTPBufIdx += d.subfrmLen
+			presQ14 = resQ14
 		}
-
-		copy(sLPCQ14[:silkMaxLPCOrder], sLPCQ14[d.subfrmLen:d.subfrmLen+silkMaxLPCOrder])
+		kernels.LPCSynth(sLPCQ14, presQ14, lpc[:d.lpcOrder])
+		kernels.GainToInt16(output[start:start+d.subfrmLen], sLPCQ14[silkMaxLPCOrder:], gainQ10)
 	}
 
-	copy(d.lpcState, sLPCQ14[:silkMaxLPCOrder])
+	copy(d.lpcState, sLPCBuf[d.frameSize:])
 	if d.frameSize <= ltpMemLen {
 		mvLen := ltpMemLen - d.frameSize
 		copy(d.ltpState[:mvLen], d.ltpState[d.frameSize:])
@@ -2732,7 +2706,7 @@ func (d *Decoder) CopyAllStateFrom(src *Decoder) {
 	dstSide := d.side
 	*d = *src
 	// Work buffers must not be shared with src.
-	d.synthExc, d.synthSLTPQ15, d.synthOutBufQ0, d.synthSLPCQ14, d.synthSLTP, d.synthOut, d.pulseBuf = nil, nil, nil, nil, nil, nil, nil
+	d.synthSLTPQ15, d.synthOutBufQ0, d.synthSLPCQ14, d.synthSLTP, d.synthOut, d.pulseBuf = nil, nil, nil, nil, nil, nil
 	d.sideI16, d.msX, d.packetOut = nil, nil, nil
 	d.lbrrMid, d.lbrrSide = nil, nil
 	d.prevNLSFQ15 = append([]int16(nil), src.prevNLSFQ15...)
@@ -2775,6 +2749,14 @@ func (d *Decoder) CopyAllStateFrom(src *Decoder) {
 
 // zeroedInt32 returns *buf resized to n zeroed elements, keeping the backing
 // array for the next call.
+// scratchInt32 returns n values of the reusable buffer *buf, with any contents.
+func scratchInt32(buf *[]int32, n int) []int32 {
+	if cap(*buf) < n {
+		*buf = make([]int32, n)
+	}
+	return (*buf)[:n]
+}
+
 func zeroedInt32(buf *[]int32, n int) []int32 {
 	if cap(*buf) < n {
 		*buf = make([]int32, n)

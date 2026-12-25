@@ -19,3 +19,12 @@ func Features() string {
 func warpedAutocorr4Arch(c, s *[MaxShapeOrder + 1][4]float64, x [][4]float64, order int, warping float64) bool {
 	return false
 }
+
+// The SILK decoder synthesis has no NEON versions: the references run instead.
+func lpcSynthArch(s, res []int32, a []int16) int { return 0 }
+
+func ltpSynthArch(s, exc, res []int32, lag int, b *[5]int16) int { return 0 }
+
+func scaleQ16Arch(x []int32, g int32) int { return 0 }
+
+func gainToInt16Arch(dst []int16, src []int32, gainQ10 int32) int { return 0 }

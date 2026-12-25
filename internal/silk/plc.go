@@ -1,5 +1,7 @@
 package silk
 
+import "github.com/darui3018823/opus/internal/kernels"
+
 // Packet loss concealment and comfort noise generation ported from libopus
 // silk/PLC.c and silk/CNG.c. All arithmetic mirrors the fixed-point C code so
 // that concealed frames, the state carried into the next good frame, and the
@@ -291,20 +293,12 @@ func (d *Decoder) plcConceal() (frame []int16, lag int) {
 	// LPC synthesis filtering.
 	sLPCQ14 := sLTPQ14[ltpMemLength-silkMaxLPCOrder:]
 	copy(sLPCQ14[:silkMaxLPCOrder], d.lpcState)
+	resQ14 := sLPCQ14[silkMaxLPCOrder:]
+	kernels.LPCSynth(sLPCQ14, resQ14, aQ12[:d.lpcOrder])
 
+	// Scale with gain.
 	frame = make([]int16, d.frameSize)
-	for i := 0; i < d.frameSize; i++ {
-		lpcPredQ10 := int32(d.lpcOrder >> 1)
-		for j := 0; j < d.lpcOrder; j++ {
-			lpcPredQ10 = silkSMLAWB(lpcPredQ10, sLPCQ14[silkMaxLPCOrder+i-j-1], aQ12[j])
-		}
-
-		// Add prediction to LPC excitation.
-		sLPCQ14[silkMaxLPCOrder+i] = silkAddSat32(sLPCQ14[silkMaxLPCOrder+i], silkLShiftSat32(lpcPredQ10, 4))
-
-		// Scale with gain.
-		frame[i] = silkSAT16(silkRShiftRound(int64(silkSMULWW(sLPCQ14[silkMaxLPCOrder+i], prevGainQ10[1])), 8))
-	}
+	kernels.GainToInt16(frame, resQ14, prevGainQ10[1])
 
 	// Save LPC state.
 	copy(d.lpcState, sLPCQ14[d.frameSize:d.frameSize+silkMaxLPCOrder])
@@ -439,16 +433,11 @@ func (d *Decoder) cngProcess(ctrl *decoderControl, frame []int16) {
 
 		// Generate CNG signal by synthesis filtering.
 		copy(cngSigQ14[:silkMaxLPCOrder], psCNG.synthState[:])
-		for i := 0; i < length; i++ {
-			lpcPredQ10 := int32(d.lpcOrder >> 1)
-			for j := 0; j < d.lpcOrder; j++ {
-				lpcPredQ10 = silkSMLAWB(lpcPredQ10, cngSigQ14[silkMaxLPCOrder+i-j-1], aQ12[j])
-			}
-			// Update states.
-			cngSigQ14[silkMaxLPCOrder+i] = silkAddSat32(cngSigQ14[silkMaxLPCOrder+i], silkLShiftSat32(lpcPredQ10, 4))
-
-			// Scale with gain and add to input signal.
-			frame[i] = silkAddSat16(frame[i], silkSAT16(silkRShiftRound(int64(silkSMULWW(cngSigQ14[silkMaxLPCOrder+i], gainQ10)), 8)))
+		sig := cngSigQ14[silkMaxLPCOrder:]
+		kernels.LPCSynth(cngSigQ14, sig, aQ12[:d.lpcOrder])
+		// Scale with gain and add to input signal.
+		for i, v := range sig {
+			frame[i] = silkAddSat16(frame[i], silkSAT16(silkRShiftRound(int64(silkSMULWW(v, gainQ10)), 8)))
 		}
 		copy(psCNG.synthState[:], cngSigQ14[length:length+silkMaxLPCOrder])
 	} else {

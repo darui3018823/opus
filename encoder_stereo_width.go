@@ -67,6 +67,12 @@ func applyGainFade(pcm []float64, g1, g2 float32, channels, sampleRate int) {
 	}
 }
 
+// stereoWidthFades reports whether applyStereoWidthFade does anything.
+func (e *Encoder) stereoWidthFades(widthQ14 int) bool {
+	return e.channels == 2 && len(e.surroundEnergyMask) == 0 &&
+		(e.hybridStereoWidthQ14 < 1<<14 || widthQ14 < 1<<14)
+}
+
 // applyStereoWidthFade mirrors the stereo_fade step of opus_encode_native for
 // one 20 ms CELT input chunk at the input rate: when the previous or the
 // current stereo width is below full, the side signal is attenuated with a
@@ -74,10 +80,7 @@ func applyGainFade(pcm []float64, g1, g2 float32, channels, sampleRate int) {
 // The fade only touches the CELT input (it runs after the delay buffer), and
 // is skipped when a surround energy mask is active.
 func (e *Encoder) applyStereoWidthFade(pcm []float64, widthQ14 int) {
-	if e.channels != 2 || len(e.surroundEnergyMask) > 0 {
-		return
-	}
-	if e.hybridStereoWidthQ14 >= 1<<14 && widthQ14 >= 1<<14 {
+	if !e.stereoWidthFades(widthQ14) {
 		return
 	}
 	g1 := float32(float32(e.hybridStereoWidthQ14) * float32(1.0/16384))

@@ -136,3 +136,13 @@ func pvqPulsesArch(s *PVQSearch, iy []int32) bool { return false }
 func countBelowArch(x []float32, scale float32, n *[3]int) int { return 0 }
 
 func downmixClampArch(dst []float32, src []float64, stereo bool) int { return 0 }
+
+func preEmphasisArch(dst []float32, src []float64, coef float32, mem *float32) int { return 0 }
+
+func preEmphasisStereoArch(left, right []float32, src []float64, coef float32, mem *[2]float32) int {
+	return 0
+}
+
+func dcRejectStereoArch(dst, src []float64, coef, rest, tiny float32, m *[2]float32) int { return 0 }
+
+func stereoEnergiesArch(src []float64, sums *[4]float32) int { return 0 }

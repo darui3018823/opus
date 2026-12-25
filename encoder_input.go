@@ -131,20 +131,12 @@ func biquadResStereo(in []float64, bQ28 [3]int32, aQ28 [2]int32, s *[4]float32, 
 // dcReject ports the float dc_reject: a first-order DC blocker at cutoffHz.
 func dcReject(in []float64, cutoffHz int32, out []float64, hpMem *[4]float32, frameSize, channels, fs int) {
 	coef := float32(float32(6.3)*float32(cutoffHz)) / float32(fs)
-	coef2 := float32(1 - coef)
 	if channels == 2 {
-		m0, m2 := hpMem[0], hpMem[2]
-		for i := 0; i < frameSize; i++ {
-			x0 := float32(in[2*i])
-			x1 := float32(in[2*i+1])
-			out[2*i] = float64(float32(x0 - m0))
-			out[2*i+1] = float64(float32(x1 - m2))
-			m0 = float32(float32(float32(coef*x0)+hpVerySmall) + float32(coef2*m0))
-			m2 = float32(float32(float32(coef*x1)+hpVerySmall) + float32(coef2*m2))
-		}
-		hpMem[0], hpMem[2] = m0, m2
+		m := kernels.DCRejectStereo(out, in[:2*frameSize], coef, hpVerySmall, [2]float32{hpMem[0], hpMem[2]})
+		hpMem[0], hpMem[2] = m[0], m[1]
 		return
 	}
+	coef2 := float32(1 - coef)
 	m0 := hpMem[0]
 	for i := 0; i < frameSize; i++ {
 		x := float32(in[i])

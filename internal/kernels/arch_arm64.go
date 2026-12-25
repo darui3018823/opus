@@ -19,3 +19,13 @@ func Features() string {
 func warpedAutocorr4Arch(c, s *[MaxShapeOrder + 1][4]float64, x [][4]float64, order int, warping float64) bool {
 	return false
 }
+
+func preEmphasisArch(dst []float32, src []float64, coef float32, mem *float32) int { return 0 }
+
+func preEmphasisStereoArch(left, right []float32, src []float64, coef float32, mem *[2]float32) int {
+	return 0
+}
+
+func dcRejectStereoArch(dst, src []float64, coef, rest, tiny float32, m *[2]float32) int { return 0 }
+
+func stereoEnergiesArch(src []float64, sums *[4]float32) int { return 0 }

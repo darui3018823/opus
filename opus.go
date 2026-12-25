@@ -599,9 +599,7 @@ func (e *Encoder) EncodeFloat32(pcm []float32, frameSize int) ([]byte, error) {
 		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), expectedSize)
 	}
 	floatPCM := e.inputScratch(expectedSize)
-	for i := range floatPCM {
-		floatPCM[i] = float64(pcm[i])
-	}
+	kernels.Float32sToFloat64s(floatPCM, pcm[:expectedSize])
 	// opus_encode_float passes an LSB depth of 24.
 	e.inputLSBDepth, e.inputIntegerAPI = 24, false
 	return e.encodeCallerFrame(floatPCM, frameSize, selectedFrameSize)
@@ -2296,13 +2294,13 @@ func (e *Encoder) encodeOneCELTFrame(pcm []float64) ([]byte, error) {
 func (e *Encoder) encodeOneCELTFrameMax(pcm []float64, maxBytes int) ([]byte, error) {
 	streamChannels := e.celtStreamChannels()
 	e.celtEncoder.SetStreamChannels(streamChannels)
-	if e.channels == 2 {
+	if width := celtOnlyStereoWidthQ14(e.celtEquivRate(streamChannels)); e.stereoWidthFades(width) {
 		if len(e.celtFadeScratch) < len(pcm) {
 			e.celtFadeScratch = make([]float64, len(pcm))
 		}
 		faded := e.celtFadeScratch[:len(pcm)]
 		copy(faded, pcm)
-		e.applyStereoWidthFade(faded, celtOnlyStereoWidthQ14(e.celtEquivRate(streamChannels)))
+		e.applyStereoWidthFade(faded, width)
 		pcm = faded
 	}
 	celtInput := e.celtInputFrame(pcm)

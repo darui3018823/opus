@@ -636,32 +636,20 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// time-domain signal both the transient detector and the forward MDCT read.
 	bufs := scratchRows(&e.frame.bufs, CC, frameSize+ov)
 	for c := 0; c < CC; c++ {
-		// celt_preemphasis (float build): x = CELT_SIG_SCALE * pcm,
-		// inp = x - m, m = coef0 * x, all in float32 with the 48 kHz mode's
-		// coef0 = 0.8500061035f. The state stays in a float32 local (the
-		// stored float64 holds a float32 value exactly).
-		buf := bufs[c]
 		// The analysis (tone / transient detectors) sees the raw pre-emphasised
 		// history; run_prefilter swaps in the filtered tail before the MDCT.
-		copy(buf[:ov], e.prefilterMem[c][combFilterMaxPeriod-ov:])
-		pe := buf[ov:][:frameSize]
-		mem := float32(e.preemphMem[c])
-		coef := float32(preemphCoef0)
-		if CC == 1 {
-			for i, s := range samples[:frameSize] {
-				x := float32(float32(s) * 32768)
-				pe[i] = x - mem
-				mem = float32(coef * x) // explicit rounding: no FMA into the next x - mem
-			}
-		} else {
-			src := samples[c : c+(frameSize-1)*CC+1]
-			for i := range pe {
-				x := float32(float32(src[i*CC]) * 32768)
-				pe[i] = x - mem
-				mem = float32(coef * x) // explicit rounding: no FMA into the next x - mem
-			}
-		}
-		e.preemphMem[c] = float64(mem)
+		copy(bufs[c][:ov], e.prefilterMem[c][combFilterMaxPeriod-ov:])
+	}
+	// celt_preemphasis (float build): x = CELT_SIG_SCALE * pcm, inp = x - m,
+	// m = coef0 * x, all in float32 with the 48 kHz mode's coef0 =
+	// 0.8500061035f (the stored float64 holds a float32 value exactly).
+	if CC == 1 {
+		mem := kernels.PreEmphasis(bufs[0][ov:][:frameSize], samples, float32(preemphCoef0), float32(e.preemphMem[0]))
+		e.preemphMem[0] = float64(mem)
+	} else {
+		mem := kernels.PreEmphasisStereo(bufs[0][ov:][:frameSize], bufs[1][ov:][:frameSize], samples,
+			float32(preemphCoef0), [2]float32{float32(e.preemphMem[0]), float32(e.preemphMem[1])})
+		e.preemphMem[0], e.preemphMem[1] = float64(mem[0]), float64(mem[1])
 	}
 	// libopus input silence test: the peak over the frame plus the previous
 	// frame's overlap region against one LSB of the declared input depth.

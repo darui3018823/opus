@@ -15,8 +15,7 @@ func TestAllocSearchMatchesBisection(t *testing.T) {
 		lm, ch, trim := r.Intn(4), 1+r.Intn(2), r.Intn(11)
 		start := 17 * r.Intn(2)
 		end := start + 1 + r.Intn(NumBands48000-start)
-		l := new(allocLimits)
-		l.set(end, lm, ch, trim)
+		l := getAllocLimits(end, lm, ch, trim)
 		offsets := make([]int, NumBands48000)
 		if r.Intn(3) != 0 {
 			for j := start; j < end; j++ {

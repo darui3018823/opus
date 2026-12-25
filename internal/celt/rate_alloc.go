@@ -5,6 +5,7 @@ package celt
 import (
 	"fmt"
 	"os"
+	"sync/atomic"
 
 	"github.com/darui3018823/opus/internal/entcode"
 )
@@ -306,21 +307,13 @@ func computeAllocationScratch(
 type allocScratch struct {
 	ints [5][NumBands48000]int
 	// level is the BandAllocation level of the last frame.
-	level  int
-	limits allocLimits
-}
-
-// allocKey is everything allocLimits depends on.
-type allocKey struct {
-	valid             bool
-	end, lm, ch, trim int
+	level int
 }
 
 // allocLimits holds the parts of the allocation that only depend on the
-// frame's configuration, so consecutive frames with the same trim share
-// them. All values are in Q3 bits.
+// frame's configuration, i.e. on the coded bands' end, LM, the channels and
+// the trim. All values are in Q3 bits.
 type allocLimits struct {
-	key     allocKey
 	thresh  [NumBands48000]int // minimum for coding a band's shape
 	cap     [NumBands48000]int // maximum useful allocation
 	trimOff [NumBands48000]int // allocation tilt
@@ -329,12 +322,26 @@ type allocLimits struct {
 	level [numAllocLevels][NumBands48000]int
 }
 
-func (l *allocLimits) set(end, lm, ch, trim int) {
-	key := allocKey{valid: true, end: end, lm: lm, ch: ch, trim: trim}
-	if l.key == key {
-		return
+// allocLimitsCache holds the limits that have been used, by end, LM,
+// channels-1 and trim. The trim can change with every frame.
+var allocLimitsCache [NumBands48000 + 1][4][2][11]atomic.Pointer[allocLimits]
+
+// getAllocLimits returns the limits of a configuration.
+func getAllocLimits(end, lm, ch, trim int) *allocLimits {
+	if uint(end) > NumBands48000 || uint(lm) >= 4 || uint(ch-1) >= 2 || uint(trim) >= 11 {
+		return newAllocLimits(end, lm, ch, trim)
 	}
-	l.key = key
+	p := &allocLimitsCache[end][lm][ch-1][trim]
+	l := p.Load()
+	if l == nil {
+		l = newAllocLimits(end, lm, ch, trim)
+		p.Store(l)
+	}
+	return l
+}
+
+func newAllocLimits(end, lm, ch, trim int) *allocLimits {
+	l := new(allocLimits)
 	for j := range NumBands48000 {
 		M := int(EBands48000[j+1]-EBands48000[j]) << uint(lm)
 		// max(C<<BITRES, (3*N0<<LM<<BITRES)>>4); no C factor in the second term.
@@ -360,6 +367,7 @@ func (l *allocLimits) set(end, lm, ch, trim int) {
 			l.level[k][j] = bits
 		}
 	}
+	return l
 }
 
 // sum totals the allocations base[j] + scale*slope[j]>>shift of the bands
@@ -547,13 +555,7 @@ func computeAllocationShared(
 		}
 	}
 
-	var lim *allocLimits
-	if sc != nil {
-		lim = &sc.limits
-	} else {
-		lim = new(allocLimits)
-	}
-	lim.set(end, lm, ch, allocTrim)
+	lim := getAllocLimits(end, lm, ch, allocTrim)
 	thresh, cap := lim.thresh[:numBands], lim.cap[:numBands]
 
 	allocFloor := ch << 3 // C<<BITRES = C*8 Q3-bits

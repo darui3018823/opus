@@ -611,61 +611,34 @@ func (e *Encoder) runPrefilter(in [][]float32, N, overlap int, enabled bool, tfE
 		res.qg = qg
 	}
 	// Apply the filter with a crossfade from the previous parameters, and
-	// measure whether it helped.
+	// measure whether it helped. With both gains at zero the filter copies its
+	// input, which in already holds.
 	offset := e.mode.NBase - overlap
 	if e.prefilterPeriod < minPeriod {
 		e.prefilterPeriod = minPeriod
 	}
-	var before, after [2]float32
-	cancelPitch := false
-	// pre[c][maxPeriod:] holds the unfiltered in[c][overlap:]. The sums are serial, so stereo adds both
-	// channels' sums in one loop to overlap the two chains.
-	if CC == 2 {
-		before[0], before[1] = absSum2(pre[0][maxPeriod:maxPeriod+N], pre[1][maxPeriod:maxPeriod+N])
-	} else {
-		before[0] = absSum1(pre[0][maxPeriod : maxPeriod+N])
-	}
-	for c := 0; c < CC; c++ {
-		y := in[c][overlap : overlap+N]
-		if offset > 0 {
-			combFilter32(y, pre[c], maxPeriod, e.prefilterPeriod, e.prefilterPeriod, offset,
-				-e.prefilterGain, -e.prefilterGain, e.prefilterTapset, e.prefilterTapset, nil, 0)
-		}
-		combFilter32(y[offset:], pre[c], maxPeriod+offset, e.prefilterPeriod, pitchIndex, N-offset,
-			-e.prefilterGain, -gain1, e.prefilterTapset, res.tapset, window, overlap)
-	}
-	if CC == 2 {
-		after[0], after[1] = absSum2(in[0][overlap:overlap+N], in[1][overlap:overlap+N])
-	} else {
-		after[0] = absSum1(in[0][overlap : overlap+N])
-	}
-	if CC == 2 {
-		var thresh [2]float32
-		thresh[0] = float32(float32(float32(0.25)*gain1)*before[0]) + float32(float32(0.01)*before[1])
-		thresh[1] = float32(float32(float32(0.25)*gain1)*before[1]) + float32(float32(0.01)*before[0])
-		// Don't use the filter if one channel gets significantly worse.
-		if after[0]-before[0] > thresh[0] || after[1]-before[1] > thresh[1] {
-			cancelPitch = true
-		}
-		// Use the filter only if at least one channel gets significantly better.
-		if before[0]-after[0] < thresh[0] && before[1]-after[1] < thresh[1] {
-			cancelPitch = true
-		}
-	} else if after[0] > before[0] {
-		// Check that the mono channel actually got better.
-		cancelPitch = true
-	}
-	// If needed, revert to a gain of zero.
-	if cancelPitch {
+	if gain1 != 0 || e.prefilterGain != 0 {
 		for c := 0; c < CC; c++ {
 			y := in[c][overlap : overlap+N]
-			copy(y, pre[c][maxPeriod:])
-			combFilter32(y[offset:], pre[c], maxPeriod+offset, e.prefilterPeriod, pitchIndex, overlap,
-				-e.prefilterGain, 0, e.prefilterTapset, res.tapset, window, overlap)
+			if offset > 0 {
+				combFilter32(y, pre[c], maxPeriod, e.prefilterPeriod, e.prefilterPeriod, offset,
+					-e.prefilterGain, -e.prefilterGain, e.prefilterTapset, e.prefilterTapset, nil, 0)
+			}
+			combFilter32(y[offset:], pre[c], maxPeriod+offset, e.prefilterPeriod, pitchIndex, N-offset,
+				-e.prefilterGain, -gain1, e.prefilterTapset, res.tapset, window, overlap)
 		}
-		gain1 = 0
-		res.pfOn = false
-		res.qg = 0
+		// If needed, revert to a gain of zero.
+		if prefilterHurts(pre, in, maxPeriod, overlap, N, gain1) {
+			for c := 0; c < CC; c++ {
+				y := in[c][overlap : overlap+N]
+				copy(y, pre[c][maxPeriod:])
+				combFilter32(y[offset:], pre[c], maxPeriod+offset, e.prefilterPeriod, pitchIndex, overlap,
+					-e.prefilterGain, 0, e.prefilterTapset, res.tapset, window, overlap)
+			}
+			gain1 = 0
+			res.pfOn = false
+			res.qg = 0
+		}
 	}
 	for c := 0; c < CC; c++ {
 		// The MDCT overlap comes from the previous filtered frame (st->in_mem,
@@ -683,6 +656,57 @@ func (e *Encoder) runPrefilter(in [][]float32, N, overlap int, enabled bool, tfE
 	res.gain = gain1
 	res.pitchIndex = pitchIndex
 	return res
+}
+
+// prefilterHurts is run_prefilter's test whether the filtered frame
+// out[c][outAt:] is no better than the unfiltered in[c][inAt:], N samples
+// each, by their sums of magnitudes.
+//
+// The exact sums are serial, so estimates decide unless they are too close
+// to call. Whatever the order of its additions, the sum of N <= 960
+// magnitudes is within 960*2^-24 of the true one, relatively, so an estimate
+// differs from libopus' sum by less than 2^-13 of it.
+func prefilterHurts(in, out [][]float32, inAt, outAt, N int, gain float32) bool {
+	var before, after [2]float32
+	for c := range out {
+		before[c] = kernels.AbsSumEstimate32(in[c][inAt : inAt+N])
+		after[c] = kernels.AbsSumEstimate32(out[c][outAt : outAt+N])
+	}
+	if hurts, sure := comparePrefilter(&before, &after, gain, len(out)); sure {
+		return hurts
+	}
+	if len(out) == 2 {
+		before[0], before[1] = absSum2(in[0][inAt:inAt+N], in[1][inAt:inAt+N])
+		after[0], after[1] = absSum2(out[0][outAt:outAt+N], out[1][outAt:outAt+N])
+	} else {
+		before[0] = absSum1(in[0][inAt : inAt+N])
+		after[0] = absSum1(out[0][outAt : outAt+N])
+	}
+	hurts, _ := comparePrefilter(&before, &after, gain, len(out))
+	return hurts
+}
+
+// comparePrefilter decides prefilterHurts from the sums before and after the
+// filter. sure is false when changing the sums by up to 2^-13 of themselves
+// could change the result: every comparison is between combinations of the
+// sums with weights of at most 1.25 in total per sum, so it has a margin of
+// 2^-12 of all of them.
+func comparePrefilter(before, after *[2]float32, gain float32, C int) (hurts, sure bool) {
+	margin := float32(1.0/4096) * ((before[0] + before[1]) + (after[0] + after[1]))
+	if C != 2 {
+		// Check that the mono channel actually got better.
+		return after[0] > before[0], abs32(after[0]-before[0]) > margin
+	}
+	var thresh [2]float32
+	thresh[0] = float32(float32(float32(0.25)*gain)*before[0]) + float32(float32(0.01)*before[1])
+	thresh[1] = float32(float32(float32(0.25)*gain)*before[1]) + float32(float32(0.01)*before[0])
+	d0, d1 := after[0]-before[0], after[1]-before[1]
+	// Don't use the filter if one channel gets significantly worse, and only
+	// use it if at least one channel gets significantly better.
+	hurts = d0 > thresh[0] || d1 > thresh[1] || (-d0 < thresh[0] && -d1 < thresh[1])
+	sure = abs32(d0-thresh[0]) > margin && abs32(d1-thresh[1]) > margin &&
+		abs32(d0+thresh[0]) > margin && abs32(d1+thresh[1]) > margin
+	return hurts, sure
 }
 
 // absSum1 returns the float32 sum of |x[i]| in index order. The absolute

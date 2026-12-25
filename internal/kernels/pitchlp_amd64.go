@@ -14,6 +14,9 @@ func maxAbs64AVX(x *float64, blocks int) float32
 //go:noescape
 func energy64AVX(x *float64, blocks int) float32
 
+//go:noescape
+func absSum32AVX(x *float32, blocks int) float32
+
 // halfBandMask keeps (index 1) or drops (index 0) the previous output.
 var halfBandMask = [2][8]uint32{1: {^uint32(0), ^uint32(0), ^uint32(0), ^uint32(0), ^uint32(0), ^uint32(0), ^uint32(0), ^uint32(0)}}
 
@@ -54,4 +57,12 @@ func energy64Arch(x []float64) (int, float32) {
 		return 0, 0
 	}
 	return blocks * 16, energy64AVX(&x[0], blocks)
+}
+
+func absSum32Arch(x []float32) (int, float32) {
+	blocks := len(x) / 32
+	if !useAVX || blocks == 0 {
+		return 0, 0
+	}
+	return blocks * 32, absSum32AVX(&x[0], blocks)
 }

@@ -35,6 +35,8 @@ type frameLoopScratch struct {
 	lower             frameLoopSnapshot
 	lowerGains        []int
 	lowerPulses       []int16
+	symbols           [silkMaxNBSubframes]int
+	absIdx            [silkMaxNBSubframes]int
 }
 
 type frameLoopSnapshot struct {
@@ -96,8 +98,10 @@ func (e *Encoder) encodeFrameLoop(
 	lambdaRaised := false
 	var lambdaOrig float64
 
-	symbols := append([]int(nil), pg.symbols...)
-	absIdx := append([]int(nil), pg.absIndices...)
+	symbols := e.loopScratch.symbols[:e.nSubframes]
+	absIdx := e.loopScratch.absIdx[:e.nSubframes]
+	copy(symbols, pg.symbols)
+	copy(absIdx, pg.absIndices)
 	gainsID := silkGainsID(symbols)
 	gainMultQ8 := int32(256)
 	foundLower, foundUpper := false, false
@@ -137,9 +141,11 @@ func (e *Encoder) encodeFrameLoop(
 		if signalType == SignalTypeVoiced {
 			res.ltpCoeffsQ14, res.ltpScaleQ14, res.pitchLags = e.encodePitchAndLTP(enc, signal, nlsf.lpcQ12, pitchGain, conditional)
 		} else {
-			res.ltpCoeffsQ14 = make([][5]int16, e.nSubframes)
+			sc := &e.frameScratch
+			clear(sc.zeroLTPCoeffs[:e.nSubframes])
+			res.ltpCoeffsQ14 = sc.zeroLTPCoeffs[:e.nSubframes]
 			res.ltpScaleQ14 = silkLTPScalesTable[0]
-			res.pitchLags = make([]int, e.nSubframes)
+			res.pitchLags = sc.pitchLags[:e.nSubframes]
 			for sf := range res.pitchLags {
 				res.pitchLags[sf] = pitchLag
 			}
@@ -326,7 +332,8 @@ func (e *Encoder) encodeFrameLoop(
 			}
 		}
 
-		gainsQ16 := make([]int32, e.nSubframes)
+		var gainsQ16Arr [silkMaxNBSubframes]int32
+		gainsQ16 := gainsQ16Arr[:e.nSubframes]
 		for i := 0; i < e.nSubframes; i++ {
 			tmp := gainMultQ8
 			if gainLock[i] {
@@ -336,7 +343,7 @@ func (e *Encoder) encodeFrameLoop(
 		}
 		// Quantize gains from LastGainIndex before this frame.
 		lastGainIndex := lastGainIndexPrev
-		symbols, absIdx = silkGainsQuant(gainsQ16, &lastGainIndex, conditional, e.nSubframes)
+		symbols, absIdx = silkGainsQuantInto(symbols, absIdx, gainsQ16, &lastGainIndex, conditional, e.nSubframes)
 		gainsID = silkGainsID(symbols)
 	}
 

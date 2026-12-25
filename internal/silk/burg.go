@@ -28,8 +28,13 @@ func silkBurgModifiedFLP(x []float64, minInvGain float64, subfrLength, nbSubfr, 
 // silkBurgModifiedF32 is silkBurgModifiedFLP on silk_float input. It takes
 // up to kernels.BurgOrder coefficients and MAX_NB_SUBFR subframes.
 func silkBurgModifiedF32(xs []float32, minInvGain float64, subfrLength, nbSubfr, order int) ([]float64, float64) {
+	return silkBurgModifiedF32Into(make([]float64, order), xs, minInvGain, subfrLength, nbSubfr, order)
+}
+
+// silkBurgModifiedF32Into is silkBurgModifiedF32 writing coefficients into dst.
+func silkBurgModifiedF32Into(A []float64, xs []float32, minInvGain float64, subfrLength, nbSubfr, order int) ([]float64, float64) {
 	D := order
-	A := make([]float64, D)
+	A = A[:D]
 	var b kernels.Burg
 	b.Load(xs, subfrLength, nbSubfr, D)
 	CFirstRow, CLastRow, Af := b.CFirst[:D], b.CLast[:D], b.Af[:D]

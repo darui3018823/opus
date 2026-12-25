@@ -109,6 +109,11 @@ type Encoder struct {
 	// celtFadeBuf holds the faded CELT input of a SILK-only (redundancy) or
 	// CELT-only packet; it is used within the packet only.
 	celtFadeBuf []float64
+	// hybridRangeEnc / hybridFrameBuf / silkFrameBuf reuse the entropy coder
+	// and single-frame assembly buffers across packets.
+	hybridRangeEnc entcode.Encoder
+	hybridFrameBuf []byte
+	silkFrameBuf   []byte
 
 	// Configuration
 	bitrateSetting      int // requested bitrate or BitrateAuto/BitrateMax
@@ -1531,7 +1536,13 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 	silkFrameSize := e.silkSampleRate * e.silkFrameMsOrDefault() / 1000
 	silkChunkLen := silkFrameSize * streamChannels
 
-	frames := make([][]byte, 0, nFrames)
+	var framesArr [1][]byte
+	var frames [][]byte
+	if nFrames == 1 {
+		frames = framesArr[:0]
+	} else {
+		frames = make([][]byte, 0, nFrames)
+	}
 	var rangeFinal uint32
 	redundancyEmitted := false
 	for k := 0; k < nFrames; k++ {
@@ -1546,7 +1557,13 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 			((celtToSilk && k == 0) || (!celtToSilk && k == nFrames-1))
 
 		maxBytes := nominalBytes
-		enc := entcode.NewEncoder(maxBytes)
+		var enc *entcode.Encoder
+		if nFrames == 1 {
+			enc = &e.hybridRangeEnc
+			enc.Reset(maxBytes)
+		} else {
+			enc = entcode.NewEncoder(maxBytes)
+		}
 		e.silkEncoder.SetHybridMode(true)
 		if cbr {
 			// libopus switches SILK to VBR-with-cap inside a CBR hybrid packet.
@@ -1724,16 +1741,32 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		busted := enc.ECTell() > (maxDataBytes-1)*8
 		frameRng := enc.GetRng()
 		enc.Flush()
-		frame := enc.Bytes()
+		var frame []byte
+		if nFrames == 1 {
+			e.hybridFrameBuf = enc.BytesInto(e.hybridFrameBuf[:0])
+			frame = e.hybridFrameBuf
+		} else {
+			frame = enc.Bytes()
+		}
 		if !busted {
 			rangeFinal ^= frameRng
 			if len(frame) > targetBytes {
 				return nil, false, fmt.Errorf("hybrid frame %d exceeds target: %d > %d bytes", k, len(frame), targetBytes)
 			}
 			if len(frame) < targetBytes {
-				padded := make([]byte, targetBytes)
-				copy(padded, frame)
-				frame = padded
+				if nFrames == 1 && cap(e.hybridFrameBuf) >= targetBytes {
+					prevLen := len(frame)
+					frame = e.hybridFrameBuf[:targetBytes]
+					clear(frame[prevLen:])
+					e.hybridFrameBuf = frame
+				} else {
+					padded := make([]byte, targetBytes)
+					copy(padded, frame)
+					frame = padded
+					if nFrames == 1 {
+						e.hybridFrameBuf = frame
+					}
+				}
 			}
 		}
 
@@ -1937,7 +1970,14 @@ func (e *Encoder) encodeSILKOnlyPacket(pcm, raw, celtPCM []float64, nFrames int,
 					sharedEnc.Flush()
 					stream = sharedEnc.Bytes()
 				} else {
-					stream, err = e.silkEncoder.EncodeMulti(silkPCM, group)
+					if len(groups) == 1 {
+						stream, err = e.silkEncoder.EncodeMultiInto(e.silkFrameBuf[:0], silkPCM, group)
+						if err == nil {
+							e.silkFrameBuf = stream
+						}
+					} else {
+						stream, err = e.silkEncoder.EncodeMulti(silkPCM, group)
+					}
 					// SILK-only without redundancy: libopus strips trailing
 					// zero bytes (the decoder fills them in), keeping >= 2.
 					for len(stream) > 2 && stream[len(stream)-1] == 0 {

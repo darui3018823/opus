@@ -21,7 +21,12 @@ const (
 // absolute index after each subframe.
 func silkGainsQuant(gainQ16 []int32, prevInd *int, conditional bool, nbSubfr int) (ind, absInd []int) {
 	both := make([]int, 2*nbSubfr)
-	ind, absInd = both[:nbSubfr:nbSubfr], both[nbSubfr:]
+	return silkGainsQuantInto(both[:nbSubfr:nbSubfr], both[nbSubfr:], gainQ16, prevInd, conditional, nbSubfr)
+}
+
+// silkGainsQuantInto is silkGainsQuant writing into caller-provided ind and absInd slices.
+func silkGainsQuantInto(ind, absInd []int, gainQ16 []int32, prevInd *int, conditional bool, nbSubfr int) ([]int, []int) {
+	ind, absInd = ind[:nbSubfr], absInd[:nbSubfr]
 	for k := 0; k < nbSubfr; k++ {
 		// Convert to log scale, scale, floor(); the C code stores into an
 		// opus_int8, which the value range never exceeds here.
@@ -106,7 +111,25 @@ type silkProcessGainsResult struct {
 // resNrg the residual energies, prevInd the shape state LastGainIndex.
 func silkProcessGainsFLP32(signalType, quantOffset int, shapeGains []float64, ltpPredCodGain float64, snrDBQ7, inputTiltQ15, subfrLength, nbSubfr int,
 	resNrg [silkMaxNBSubframes]float64, prevInd *int, conditional bool) silkProcessGainsResult {
+	var res silkProcessGainsResult
+	indBoth := make([]int, 2*nbSubfr)
+	gainsBoth := make([]int32, 2*nbSubfr)
 	gains := make([]float64, nbSubfr)
+	silkProcessGainsFLP32Into(&res, indBoth[:nbSubfr:nbSubfr], indBoth[nbSubfr:], gainsBoth[:nbSubfr:nbSubfr], gainsBoth[nbSubfr:], gains,
+		signalType, quantOffset, shapeGains, ltpPredCodGain, snrDBQ7, inputTiltQ15, subfrLength, nbSubfr, resNrg, prevInd, conditional)
+	return res
+}
+
+func silkProcessGainsFLP32Into(
+	res *silkProcessGainsResult,
+	symbolsBuf, absBuf []int,
+	gainsQ16Buf, gainsUnqQ16Buf []int32,
+	gainsBuf []float64,
+	signalType, quantOffset int, shapeGains []float64, ltpPredCodGain float64, snrDBQ7, inputTiltQ15, subfrLength, nbSubfr int,
+	resNrg [silkMaxNBSubframes]float64, prevInd *int, conditional bool,
+) {
+	var gainsArr [silkMaxNBSubframes]float64
+	gains := gainsArr[:nbSubfr]
 	copy(gains, shapeGains)
 	if signalType == SignalTypeVoiced {
 		s := f32(1.0 - f32(0.5*silkSigmoidFLP32(f32(c32(0.25)*f32(ltpPredCodGain-12.0)))))
@@ -123,15 +146,16 @@ func silkProcessGainsFLP32(signalType, quantOffset int, shapeGains []float64, lt
 		}
 		gains[k] = g
 	}
-	res := silkProcessGainsResult{quantOffset: quantOffset, lastGainPrev: *prevInd}
-	gainsBoth := make([]int32, 2*nbSubfr)
-	res.gainsQ16 = gainsBoth[:nbSubfr:nbSubfr]
+	*res = silkProcessGainsResult{quantOffset: quantOffset, lastGainPrev: *prevInd}
+	res.gainsQ16 = gainsQ16Buf[:nbSubfr]
+	res.gainsUnqQ16 = gainsUnqQ16Buf[:nbSubfr]
 	for k := 0; k < nbSubfr; k++ {
-		res.gainsQ16[k] = int32(f32(gains[k] * 65536)) // (opus_int32)(Gains * 65536.0f) truncates
+		v := int32(f32(gains[k] * 65536)) // (opus_int32)(Gains * 65536.0f) truncates
+		res.gainsQ16[k] = v
+		res.gainsUnqQ16[k] = v
 	}
-	res.gainsUnqQ16 = append(gainsBoth[nbSubfr:nbSubfr], res.gainsQ16...)
-	res.symbols, res.absIndices = silkGainsQuant(res.gainsQ16, prevInd, conditional, nbSubfr)
-	res.gains = make([]float64, nbSubfr)
+	res.symbols, res.absIndices = silkGainsQuantInto(symbolsBuf, absBuf, res.gainsQ16, prevInd, conditional, nbSubfr)
+	res.gains = gainsBuf[:nbSubfr]
 	for k := 0; k < nbSubfr; k++ {
 		res.gains[k] = f32(float64(res.gainsQ16[k]) / 65536)
 	}
@@ -142,7 +166,6 @@ func silkProcessGainsFLP32(signalType, quantOffset int, shapeGains []float64, lt
 			res.quantOffset = 1
 		}
 	}
-	return res
 }
 
 // exactProcessGains runs the libopus residual-energy and process_gains
@@ -174,8 +197,9 @@ func (e *Encoder) exactProcessGains(signal []float64, signalType, quantOffset in
 	resNrg := silkResidualEnergyFLP32(cfg.lpcInPre, a, shapeGains, subfrLength, e.nSubframes, e.lpcOrder)
 	snrDBQ7 := e.frameSNRdBQ7()
 	prev := e.prevGainIdx
-	res := silkProcessGainsFLP32(signalType, quantOffset, shapeGains, cfg.ltpPredCodGain, snrDBQ7, e.inputTiltQ15,
+	silkProcessGainsFLP32Into(&sc.pgRes, sc.pgSymbols[:], sc.pgAbsIndices[:], sc.pgGainsQ16[:], sc.pgGainsUnqQ16[:], sc.pgGains[:],
+		signalType, quantOffset, shapeGains, cfg.ltpPredCodGain, snrDBQ7, e.inputTiltQ15,
 		subfrLength, e.nSubframes, resNrg, &prev, conditional)
-	res.lambda = 0
-	return &res
+	sc.pgRes.lambda = 0
+	return &sc.pgRes
 }

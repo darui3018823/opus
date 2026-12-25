@@ -21,7 +21,12 @@ func silkInterpolate(xi, x0, x1 []int16, ifactQ2, d int) {
 // silkNLSF2AFLP ports libopus silk_NLSF2A_FLP: converts NLSF Q15 to float LPC
 // coefficients in monic whitening form (a[0..order-1]).
 func silkNLSF2AFLP(pAR []float64, nlsfQ15 []int16, order int) {
-	aQ12 := nlsfToLPCLibopus(nlsfQ15, order)
+	var aBuf [silkMaxLPCOrder]int16
+	aQ12 := aBuf[:]
+	if order > len(aBuf) {
+		aQ12 = make([]int16, order)
+	}
+	aQ12 = nlsfToLPCLibopusInto(aQ12[:order], nlsfQ15, order)
 	for i := 0; i < order; i++ {
 		pAR[i] = float64(aQ12[i]) / 4096.0
 	}
@@ -29,7 +34,12 @@ func silkNLSF2AFLP(pAR []float64, nlsfQ15 []int16, order int) {
 
 // silkFloatToQ16 converts float64 LPC coefficients to Q16 int32 for silkA2NLSF.
 func silkFloatToQ16(a []float64) []int32 {
-	q16 := make([]int32, len(a))
+	return silkFloatToQ16Into(make([]int32, len(a)), a)
+}
+
+// silkFloatToQ16Into writes Q16 int32 LPC coefficients into q16.
+func silkFloatToQ16Into(q16 []int32, a []float64) []int32 {
+	q16 = q16[:len(a)]
 	for i, v := range a {
 		q16[i] = silkFloat2Int(v * 65536.0)
 	}
@@ -61,23 +71,48 @@ func silkFindLPCF32(
 	useInterpolatedNLSFs, firstFrameAfterReset bool,
 	prevNLSFQ15 []int16,
 ) ([]int16, int) {
+	return silkFindLPCF32Into(make([]int16, order), x, minInvGain, subfrLength, nbSubfr, order, useInterpolatedNLSFs, firstFrameAfterReset, prevNLSFQ15)
+}
+
+// silkFindLPCF32Into writes target NLSFs in Q15 into targetNLSFQ15 without heap allocation.
+func silkFindLPCF32Into(
+	targetNLSFQ15 []int16,
+	x []float32,
+	minInvGain float64,
+	subfrLength, nbSubfr, order int,
+	useInterpolatedNLSFs, firstFrameAfterReset bool,
+	prevNLSFQ15 []int16,
+) ([]int16, int) {
 	interpFactor := 4
+	if cap(targetNLSFQ15) < order {
+		targetNLSFQ15 = make([]int16, order)
+	} else {
+		targetNLSFQ15 = targetNLSFQ15[:order]
+		clear(targetNLSFQ15)
+	}
 	if order <= 0 || subfrLength <= order || nbSubfr <= 0 || len(x) < subfrLength*nbSubfr {
-		return make([]int16, order), 4
+		return targetNLSFQ15, 4
+	}
+	var aArr, aTmpArr [silkMaxLPCOrder]float64
+	var q16Arr [silkMaxLPCOrder]int32
+	aBuf, aTmpBuf, q16Buf := aArr[:], aTmpArr[:], q16Arr[:]
+	if order > silkMaxLPCOrder {
+		aBuf = make([]float64, order)
+		aTmpBuf = make([]float64, order)
+		q16Buf = make([]int32, order)
 	}
 	// Burg AR analysis for the full frame
-	a, resNrg := silkBurgModifiedF32(x[:subfrLength*nbSubfr], minInvGain, subfrLength, nbSubfr, order)
-	targetNLSFQ15 := make([]int16, order)
+	a, resNrg := silkBurgModifiedF32Into(aBuf[:order], x[:subfrLength*nbSubfr], minInvGain, subfrLength, nbSubfr, order)
 
 	if useInterpolatedNLSFs && !firstFrameAfterReset && nbSubfr == 4 && len(prevNLSFQ15) == order {
 		// Optimal solution for last 10 ms (subframes 2 and 3); subtract residual energy here
 		halfSubfr := 2
 		secondStart := halfSubfr * subfrLength
-		aTmp, secondNrg := silkBurgModifiedF32(x[secondStart:subfrLength*nbSubfr], minInvGain, subfrLength, halfSubfr, order)
+		aTmp, secondNrg := silkBurgModifiedF32Into(aTmpBuf[:order], x[secondStart:subfrLength*nbSubfr], minInvGain, subfrLength, halfSubfr, order)
 		resNrg = float64(float32(resNrg - secondNrg))
 
 		// Convert last-half AR to NLSFs
-		silkA2NLSF(targetNLSFQ15, silkFloatToQ16(aTmp), order)
+		silkA2NLSF(targetNLSFQ15, silkFloatToQ16Into(q16Buf[:order], aTmp), order)
 
 		// Search over interpolation indices to find the one with lowest residual energy
 		resNrg2nd := float64(math.MaxFloat32)
@@ -119,7 +154,7 @@ func silkFindLPCF32(
 
 	if interpFactor == 4 {
 		// NLSF interpolation is currently inactive, calculate NLSFs from full frame AR coefficients
-		silkA2NLSF(targetNLSFQ15, silkFloatToQ16(a), order)
+		silkA2NLSF(targetNLSFQ15, silkFloatToQ16Into(q16Buf[:order], a), order)
 	}
 
 	return targetNLSFQ15, interpFactor

@@ -5,7 +5,6 @@ import (
 
 	framing "github.com/darui3018823/opus/internal"
 	"github.com/darui3018823/opus/internal/celt"
-	"github.com/darui3018823/opus/internal/entcode"
 	"github.com/darui3018823/opus/internal/silk"
 )
 
@@ -242,7 +241,8 @@ func (e *Encoder) encodeSILKOnlyPacketLibopus(pcm, celtPCM []float64, nFrames in
 	silkPCM := e.silkInput(pcm, silkFrameSize*nFrames*streamChannels)
 	e.silkStaleSideBuf = nil
 	e.inDTX = false
-	enc := entcode.NewEncoder(maxDataBytes - 1)
+	enc := &e.hybridRangeEnc
+	enc.Reset(maxDataBytes - 1)
 	if err := e.silkEncoder.EncodeMultiWithEncoder(enc, silkPCM, nFrames); err != nil {
 		return nil, fmt.Errorf("SILK encoding failed: %w", err)
 	}
@@ -290,7 +290,8 @@ func (e *Encoder) encodeSILKOnlyPacketLibopus(pcm, celtPCM []float64, nFrames in
 	ret := (tell + 7) >> 3
 	enc.Shrink(ret)
 	enc.Flush()
-	stream := enc.Bytes()
+	e.silkFrameBuf = enc.BytesInto(e.silkFrameBuf[:0])
+	stream := e.silkFrameBuf
 	if len(stream) > ret {
 		stream = stream[:ret]
 	}
@@ -299,6 +300,7 @@ func (e *Encoder) encodeSILKOnlyPacketLibopus(pcm, celtPCM []float64, nFrames in
 		// coder's unused tail cleared by ec_enc_done.
 		stream = append(stream, 0)
 	}
+	e.silkFrameBuf = stream
 	// st->rangeFinal = enc.rng (ec_enc_done leaves rng unchanged).
 	rangeFinal := enc.GetRng()
 	if redundancy {
@@ -310,6 +312,7 @@ func (e *Encoder) encodeSILKOnlyPacketLibopus(pcm, celtPCM []float64, nFrames in
 			return nil, fmt.Errorf("CELT redundant frame encoding failed: %w", err)
 		}
 		stream = append(stream, redFrame...)
+		e.silkFrameBuf = stream
 		rangeFinal ^= redRng
 	} else {
 		// LPC-only packets may drop trailing zero bytes (the decoder fills
@@ -333,15 +336,21 @@ func (e *Encoder) encodeSILKOnlyPacketLibopus(pcm, celtPCM []float64, nFrames in
 		rangeFinal = 0
 	}
 	e.lastFinalRange = rangeFinal
-	packet := append([]byte{toc}, stream...)
-	if e.rateMode == celt.RateModeCBR && len(packet) < maxDataBytes {
+	if e.rateMode == celt.RateModeCBR && 1+len(stream) < maxDataBytes {
 		// opus_packet_pad to cbr_bytes.
-		payload, code, err := packOpusFramesToPacketSize([][]byte{stream}, false, maxDataBytes)
+		frames := [1][]byte{stream}
+		payload, code, err := packOpusFramesToPacketSize(frames[:], false, maxDataBytes)
 		if err != nil {
 			return nil, fmt.Errorf("failed to pad SILK packet: %w", err)
 		}
-		packet = append([]byte{toc | byte(code)}, payload...)
+		packet := make([]byte, 1+len(payload))
+		packet[0] = toc | byte(code)
+		copy(packet[1:], payload)
+		return packet, nil
 	}
+	packet := make([]byte, 1+len(stream))
+	packet[0] = toc
+	copy(packet[1:], stream)
 	return packet, nil
 }
 

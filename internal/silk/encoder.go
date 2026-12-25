@@ -211,6 +211,14 @@ type Encoder struct {
 	ltpCorrState         float64   // Normalized LTP correlation from prev frame
 	pitchResidual        []float64 // res_pitch: whitened [history|frame|LTP_ORDER] from the pitch analysis
 	curLTP               *frameLTPResult
+	curLTPBuf            frameLTPResult
+	stereoScratch        stereoLRToMSScratch
+	stereoL, stereoR     []float64
+	stereoMidF           []float64
+	stereoSideF          []float64
+	stereoLeft           []int16
+	stereoRight          []int16
+	rangeEnc             entcode.Encoder
 	firstFrameAfterReset bool // True until the first frame after reset is encoded
 	curPitchLagIndex     int  // Lag index selected for the current frame
 	curPitchContourIndex int  // Pitch contour index for the current frame
@@ -308,6 +316,24 @@ type encoderFrameScratch struct {
 	lpcInPreIn      []float64
 	nsWindow        sineWindow32
 	pgA             [2][silkMaxLPCOrder]float64
+	pgSymbols       [silkMaxNBSubframes]int
+	pgAbsIndices    [silkMaxNBSubframes]int
+	pgGainsQ16      [silkMaxNBSubframes]int32
+	pgGainsUnqQ16   [silkMaxNBSubframes]int32
+	pgGains         [silkMaxNBSubframes]float64
+	pgRes           silkProcessGainsResult
+	gainAbs         [silkMaxNBSubframes]int
+	gainSym         [silkMaxNBSubframes]int
+	pitchLags       [silkMaxNBSubframes]int
+	subframeLengths [silkMaxNBSubframes]int
+	invGains        [silkMaxNBSubframes]float64
+	ltpCoefsRows    [silkMaxNBSubframes][]float64
+	ltpCoefsData    [silkMaxNBSubframes * ltpOrder]float64
+	zeroLTPCoeffs   [silkMaxNBSubframes][5]int16
+	nlsfTargetQ15   [silkMaxLPCOrder]int16
+	nlsfRawIdx      [silkMaxLPCOrder]int
+	nlsfQ15         [silkMaxLPCOrder]int16
+	nlsfPredQ12     [2][silkMaxLPCOrder]int16
 	nsqX16          []int16
 	vadX16          []int16
 	xq32            []int32
@@ -529,6 +555,23 @@ func (e *Encoder) EncodeMulti(pcm []float64, nFrames int) ([]byte, error) {
 	return out, nil
 }
 
+// EncodeMultiInto encodes n consecutive SILK frames like EncodeMulti, reusing
+// the encoder's internal range coder and writing the result into dst.
+func (e *Encoder) EncodeMultiInto(dst []byte, pcm []float64, nFrames int) ([]byte, error) {
+	e.rangeEnc.Reset(64)
+	if err := e.EncodeMultiWithEncoder(&e.rangeEnc, pcm, nFrames); err != nil {
+		return nil, err
+	}
+	e.lastFinalRange = e.rangeEnc.GetRng()
+	n := (e.rangeEnc.ECTell() + 7) >> 3
+	e.rangeEnc.Flush()
+	out := e.rangeEnc.BytesInto(dst)
+	if len(out) > n && n >= 2 {
+		out = out[:n]
+	}
+	return out, nil
+}
+
 // EncodeMultiWithEncoder writes n consecutive SILK frames into an existing
 // range encoder. It is used by hybrid Opus packets, where SILK and CELT share
 // one entropy stream.
@@ -676,20 +719,36 @@ func (e *Encoder) encodeMultiStereoWithEncoder(enc *entcode.Encoder, pcm []float
 		e.packetFrames, e.side.packetFrames = prevPacketFrames, prevSidePacketFrames
 	}()
 
-	left := make([][]int16, nFrames)
-	right := make([][]int16, nFrames)
+	var leftRowsArr, rightRowsArr [3][]int16
+	var left, right [][]int16
+	if nFrames <= len(leftRowsArr) {
+		left, right = leftRowsArr[:nFrames], rightRowsArr[:nFrames]
+	} else {
+		left = make([][]int16, nFrames)
+		right = make([][]int16, nFrames)
+	}
+	totalSamples := nFrames * e.frameSize
+	e.stereoLeft = growInt16Slice(e.stereoLeft, totalSamples)
+	e.stereoRight = growInt16Slice(e.stereoRight, totalSamples)
+	if cap(e.stereoL) < e.frameSize {
+		e.stereoL = make([]float64, e.frameSize)
+	}
+	if cap(e.stereoR) < e.frameSize {
+		e.stereoR = make([]float64, e.frameSize)
+	}
+	l := e.stereoL[:e.frameSize]
+	r := e.stereoR[:e.frameSize]
 	for frame := 0; frame < nFrames; frame++ {
 		base := frame * e.frameSize * 2
 		// Each channel passes the int16 quantisation and resampler delay
 		// before the mid/side conversion (which adds the inputBuf offset).
-		l := make([]float64, e.frameSize)
-		r := make([]float64, e.frameSize)
 		for i := 0; i < e.frameSize; i++ {
 			l[i] = pcm[base+2*i]
 			r[i] = pcm[base+2*i+1]
 		}
-		left[frame] = floatFrameToInt16(e.frontEndFrame(l, false))
-		right[frame] = floatFrameToInt16(e.side.frontEndFrame(r, false))
+		off := frame * e.frameSize
+		left[frame] = floatFrameToInt16Into(e.stereoLeft[off:off+e.frameSize], e.frontEndFrame(l, false))
+		right[frame] = floatFrameToInt16Into(e.stereoRight[off:off+e.frameSize], e.side.frontEndFrame(r, false))
 	}
 
 	e.setupLBRR()
@@ -697,7 +756,8 @@ func (e *Encoder) encodeMultiStereoWithEncoder(enc *entcode.Encoder, pcm []float
 	// Placeholder for the VAD and LBRR flags of both channels.
 	flagBits := uint((nFrames + 1) * 2)
 	placeholder := 256 - (256 >> flagBits) // iCDF[0] = 256 - silk_RSHIFT(256, (nFramesPerPacket + 1) * nChannelsInternal)
-	enc.EncodeIcdf(0, []uint8{uint8(placeholder), 0}, 8)
+	phICDF := [2]uint8{uint8(placeholder), 0}
+	enc.EncodeIcdf(0, phICDF[:], 8)
 	lbrrSymbols := [2]int{
 		e.pendingLBRRSymbol(nFrames),
 		e.side.pendingLBRRSymbol(nFrames),
@@ -744,9 +804,28 @@ func (e *Encoder) encodeMultiStereoWithEncoder(enc *entcode.Encoder, pcm []float
 	e.beginLBRRPacket()
 	e.side.beginLBRRPacket()
 	e.lastSNRVBRStream = false
-	vadFlags := [2][]bool{make([]bool, nFrames), make([]bool, nFrames)}
-	predIx := make([][2][3]int8, nFrames)
-	midOnly := make([]bool, nFrames)
+	var vadFlagsArr [2][3]bool
+	var predIxArr [3][2][3]int8
+	var midOnlyArr [3]bool
+	var vadFlags [2][]bool
+	var predIx [][2][3]int8
+	var midOnly []bool
+	if nFrames <= 3 {
+		vadFlags[0] = vadFlagsArr[0][:nFrames]
+		vadFlags[1] = vadFlagsArr[1][:nFrames]
+		predIx = predIxArr[:nFrames]
+		midOnly = midOnlyArr[:nFrames]
+	} else {
+		vadFlags = [2][]bool{make([]bool, nFrames), make([]bool, nFrames)}
+		predIx = make([][2][3]int8, nFrames)
+		midOnly = make([]bool, nFrames)
+	}
+	if cap(e.stereoMidF) < e.frameSize {
+		e.stereoMidF = make([]float64, e.frameSize)
+	}
+	if cap(e.stereoSideF) < e.frameSize {
+		e.stereoSideF = make([]float64, e.frameSize)
+	}
 	e.lastStereoTrace = e.lastStereoTrace[:0]
 	for i := 0; i < nFrames; i++ {
 		tell := enc.ECTell()
@@ -759,13 +838,13 @@ func (e *Encoder) encodeMultiStereoWithEncoder(enc *entcode.Encoder, pcm []float
 		e.side.targetRateBps = total
 		st := StereoFrameTrace{PrevDecodeOnlyMiddle: e.prevOnlyMiddle, TotalRate: total, PrevSpeechActQ8: e.speechActivityQ8}
 		// silk_stereo_LR_to_MS with the mid channel's previous speech activity.
-		ms := e.stereoState.lrToMS(left[i], right[i], fsKHz, e.frameSize, int32(total), e.speechActivityQ8, e.toMono)
+		ms := e.stereoState.lrToMSInto(&e.stereoScratch, left[i], right[i], fsKHz, e.frameSize, int32(total), e.speechActivityQ8, e.toMono)
 		st.Ix, st.MidOnly, st.Rates = ms.ix, ms.midOnly, ms.midSideRates
 		st.WidthPrev, st.SmthWidth, st.SilentSideLen, st.PredPrev = e.stereoState.widthPrevQ14, e.stereoState.smthWidthQ14, e.stereoState.silentSideLen, e.stereoState.predPrevQ13
 		predIx[i] = ms.ix
 		midOnly[i] = ms.midOnly
-		mid := int16FrameToFloat(ms.mid)
-		side := int16FrameToFloat(ms.side)
+		mid := int16FrameToFloatInto(e.stereoMidF[:e.frameSize], ms.mid)
+		side := int16FrameToFloatInto(e.stereoSideF[:e.frameSize], ms.side)
 		if !ms.midOnly {
 			if e.prevOnlyMiddle {
 				// Reset side channel encoder memory for first frame with side coding.
@@ -854,7 +933,11 @@ func (e *Encoder) encodeMultiStereoWithEncoder(enc *entcode.Encoder, pcm []float
 // floatFrameToInt16 converts front-end output (exact int16/32768 values) back
 // to int16 samples; int16FrameToFloat is the inverse.
 func floatFrameToInt16(x []float64) []int16 {
-	out := make([]int16, len(x))
+	return floatFrameToInt16Into(make([]int16, len(x)), x)
+}
+
+func floatFrameToInt16Into(out []int16, x []float64) []int16 {
+	out = out[:len(x)]
 	for i, v := range x {
 		out[i] = floatToInt16Sample(v)
 	}
@@ -862,7 +945,11 @@ func floatFrameToInt16(x []float64) []int16 {
 }
 
 func int16FrameToFloat(x []int16) []float64 {
-	out := make([]float64, len(x))
+	return int16FrameToFloatInto(make([]float64, len(x)), x)
+}
+
+func int16FrameToFloatInto(out []float64, x []int16) []float64 {
+	out = out[:len(x)]
 	for i, v := range x {
 		out[i] = float64(v) / 32768.0
 	}
@@ -927,8 +1014,10 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 	// libopus codes TYPE_NO_VOICE_ACTIVITY frames through the same analysis
 	// and quantizer as unvoiced frames; only the coded type differs.
 	cb := getNLSFCB(e.lpcOrder)
+	var domainBuf [1]lpcInPreConfig
 	var domainConfig []lpcInPreConfig
 	{
+		sc := &e.frameScratch
 		// The two functions that take this short-term prediction read it only
 		// if the pitch analysis left no residual, which it does when its
 		// buffers are complete.
@@ -937,7 +1026,7 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 			bootstrapQ12 = e.analyzeNLSF(signal, cb, signalType).lpcQ12
 		}
 		quantOffset = e.estimateQuantOffsetType(signal, bootstrapQ12, signalType, pitchLag, pitchGain)
-		pitchLags := make([]int, e.nSubframes)
+		pitchLags := sc.pitchLags[:e.nSubframes]
 		for sf := range pitchLags {
 			pitchLags[sf] = pitchLag
 		}
@@ -961,16 +1050,21 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 		// find_pred_coefs_FLP scales LPC_in_pre by 1.0f / Gains[i], the
 		// unquantised noise-shape gains, and find_LPC's minInvGain reads
 		// the exact coding_quality.
-		invGains := make([]float64, e.nSubframes)
+		invGains := sc.invGains[:e.nSubframes]
 		for k := range invGains {
 			invGains[k] = f32(1.0 / e.pendingShape32.gains[k])
 		}
+		subfrLen := e.frameSize / e.nSubframes
+		subframeLengths := sc.subframeLengths[:e.nSubframes]
+		for i := range subframeLengths {
+			subframeLengths[i] = subfrLen
+		}
 		codingQuality := e.pendingShape32.codingQuality
 		cfg := lpcInPreConfig{
-			input:           e.lpcInPreInputInto(&e.frameScratch.lpcInPreIn, signal),
-			subframeLengths: equalSubframeLengths(e.frameSize, e.nSubframes),
+			input:           e.lpcInPreInputInto(&sc.lpcInPreIn, signal),
+			subframeLengths: subframeLengths,
 			invGains:        invGains,
-			ltpCoefs:        ltpQ14ToFloat(ltpCoeffsQ14),
+			ltpCoefs:        ltpQ14ToFloatInto(sc.ltpCoefsRows[:], sc.ltpCoefsData[:], ltpCoeffsQ14),
 			pitchLags:       pitchLags,
 			ltpPredCodGain:  ltpPredCodGain,
 			codingQuality:   codingQuality,
@@ -981,7 +1075,8 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 		// so present the same values libopus sees.
 		cfg.lpcInPre = buildLPCInPre32(&e.lpcInPreScratch, cfg.input, 32768, cfg.subframeLengths, cfg.invGains,
 			cfg.ltpCoefs, cfg.pitchLags, e.lpcOrder, cfg.voiced)
-		domainConfig = []lpcInPreConfig{cfg}
+		domainBuf[0] = cfg
+		domainConfig = domainBuf[:]
 	}
 	nlsf := e.analyzeNLSF(signal, cb, signalType, domainConfig...)
 	if len(domainConfig) == 0 {
@@ -1309,7 +1404,7 @@ func (e *Encoder) encodePitchAndLTP(enc *entcode.Encoder, signal []float64, lpcQ
 	e.capLagIndex = recLag
 	e.capContour = contourIndex
 	e.capLTPPerIdx = ltpPerIdx
-	e.capLTPGainIdx = append([]int(nil), ltpGainIndices...)
+	e.capLTPGainIdx = append(e.capLTPGainIdx[:0], ltpGainIndices...)
 	e.capLTPScaleIndex = ltpScaleIndex
 
 	return ltpCoeffsQ14, silkLTPScalesTable[ltpScaleIndex], pitchLags
@@ -1344,7 +1439,7 @@ func (e *Encoder) reconstructCurrentPitchLags() []int {
 	}
 	baseLag := minLag + lagIndex*step + lagLowBits
 	contourOffsets := silkPitchContourOffsets(contourIndex, e.nSubframes, fsKHz)
-	pitchLags := make([]int, e.nSubframes)
+	pitchLags := e.frameScratch.pitchLags[:e.nSubframes]
 	for sf := 0; sf < e.nSubframes; sf++ {
 		pitchLags[sf] = clampInt(baseLag+contourOffsets[sf], minLag, maxLag)
 	}
@@ -1827,9 +1922,9 @@ func silkQuantizeGainIndex(targetQ16 float64) int {
 }
 
 func (e *Encoder) encodeGains(enc *entcode.Encoder, signalType int, targetIndices []int, conditional bool) []int {
-	both := make([]int, 2*e.nSubframes)
-	absIndices := both[:e.nSubframes:e.nSubframes]
-	e.lastGainSymbols = both[e.nSubframes:]
+	sc := &e.frameScratch
+	absIndices := sc.gainAbs[:e.nSubframes]
+	e.lastGainSymbols = sc.gainSym[:e.nSubframes]
 	if sym := e.exactGainSymbols; len(sym) == e.nSubframes {
 		// silk_encode_indices with the symbols silk_gains_quant produced.
 		copy(e.lastGainSymbols, sym)
@@ -1974,8 +2069,10 @@ func (e *Encoder) analyzeNLSF(signal []float64, cb *nlsfCBParams, signalType int
 		x = float32Copy(&e.lpcInPreScratch.x, signal)
 	}
 
-	targetNLSFQ15, interpFactor := silkFindLPCF32(x, minInvGain, subfrLength, nbSubfr, cb.order, useInterpolated, e.firstFrameAfterReset, e.prevNLSFQ15)
-	e.traceNLSFTargetQ15 = append(e.traceNLSFTargetQ15[:0], targetNLSFQ15...)
+	targetNLSFQ15, interpFactor := silkFindLPCF32Into(e.frameScratch.nlsfTargetQ15[:], x, minInvGain, subfrLength, nbSubfr, cb.order, useInterpolated, e.firstFrameAfterReset, e.prevNLSFQ15)
+	if frameTracesEnabled() {
+		e.traceNLSFTargetQ15 = append(e.traceNLSFTargetQ15[:0], targetNLSFQ15...)
+	}
 	e.traceMinInvGain = minInvGain
 	cb1Idx, rawIdx, nlsfQ15, predCoefQ12 := e.silkProcessNLSFs(cb, targetNLSFQ15, e.prevNLSFQ15, interpFactor, signalType)
 

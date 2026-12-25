@@ -265,7 +265,16 @@ func (e *Encoder) generateLBRRFrame(
 	e.nsqSeed = savedSeed
 
 	fr.pulses = append([]int16(nil), pulses...)
-	fr.nlsf = nlsf
+	fr.nlsf = nlsfAnalysis{
+		cb1Idx:       nlsf.cb1Idx,
+		rawIdx:       append([]int(nil), nlsf.rawIdx...),
+		nlsfQ15:      append([]int16(nil), nlsf.nlsfQ15...),
+		lpcQ12:       append([]int16(nil), nlsf.lpcQ12...),
+		interpFactor: nlsf.interpFactor,
+	}
+	if nlsf.lpcQ12Interp != nil {
+		fr.nlsf.lpcQ12Interp = append([]int16(nil), nlsf.lpcQ12Interp...)
+	}
 	if signalType == SignalTypeVoiced {
 		fr.lagIndex = e.capLagIndex
 		fr.contour = e.capContour

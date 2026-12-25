@@ -60,6 +60,32 @@ func NewEncoder(capacity int) *Encoder {
 	return &blk.enc
 }
 
+// Reset reinitializes enc for a new packet with the given target capacity,
+// reusing its backing buffers when large enough.
+func (enc *Encoder) Reset(capacity int) {
+	if cap(enc.buf) < capacity {
+		enc.buf = make([]byte, 0, capacity)
+	} else {
+		enc.buf = enc.buf[:0]
+	}
+	if cap(enc.endBytes) < 32 {
+		enc.endBytes = make([]byte, 0, 32)
+	} else {
+		enc.endBytes = enc.endBytes[:0]
+	}
+	enc.val = 0
+	enc.rng = CodeTop
+	enc.rem = -1
+	enc.ext = 0
+	enc.endWindow = 0
+	enc.nendBits = 0
+	enc.nbitsRaw = 0
+	enc.nbitsExtra = 0
+	enc.capacity = capacity
+	enc.mergeBits = 0
+	enc.mergeUsed = 0
+}
+
 // Bytes returns the encoded packet. Call Flush first.
 //
 // When no raw end-of-packet bits were written, this returns the minimal range-
@@ -86,7 +112,30 @@ func (enc *Encoder) Bytes() []byte {
 		n = need
 	}
 
-	out := make([]byte, n)
+	return enc.assembleInto(make([]byte, n), n)
+}
+
+// BytesInto assembles the encoded packet into dst (reusing its backing array
+// when large enough) and returns the resulting slice. Call Flush first.
+func (enc *Encoder) BytesInto(dst []byte) []byte {
+	tailLen := len(enc.endBytes)
+	if tailLen == 0 && enc.mergeUsed == 0 {
+		return append(dst[:0], enc.buf...)
+	}
+	n := enc.capacity
+	if need := len(enc.buf) + tailLen; need > n {
+		n = need
+	}
+	if cap(dst) < n {
+		dst = make([]byte, n)
+	} else {
+		dst = dst[:n]
+		clear(dst)
+	}
+	return enc.assembleInto(dst, n)
+}
+
+func (enc *Encoder) assembleInto(out []byte, n int) []byte {
 	copy(out, enc.buf)
 	// Raw tail: endBytes[0] is the very last packet byte.
 	for i, b := range enc.endBytes {
@@ -95,7 +144,7 @@ func (enc *Encoder) Bytes() []byte {
 	// Merge byte: leftover (<8) raw bits OR'd into the slot just before the tail
 	// (shared with the last range-front byte when full).
 	if enc.mergeUsed > 0 {
-		out[n-tailLen-1] |= byte(enc.mergeBits)
+		out[n-len(enc.endBytes)-1] |= byte(enc.mergeBits)
 	}
 	return out
 }

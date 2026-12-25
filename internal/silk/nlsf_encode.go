@@ -65,8 +65,12 @@ func (e *Encoder) faithfulNLSFEncode(targetQ15 []int16, cb *nlsfCBParams, signal
 }
 
 func silkNLSFWeightsLaroia(nlsfQ15 []int16) []int16 {
+	return silkNLSFWeightsLaroiaInto(make([]int16, len(nlsfQ15)), nlsfQ15)
+}
+
+func silkNLSFWeightsLaroiaInto(out, nlsfQ15 []int16) []int16 {
 	order := len(nlsfQ15)
-	out := make([]int16, order)
+	out = out[:order]
 	if order == 0 {
 		return out
 	}
@@ -115,9 +119,19 @@ func silkNLSFWeightsLaroia(nlsfQ15 []int16) []int16 {
 const nlsfMaxCBEntries = 32
 
 func silkNLSFEncode(targetQ15 []int16, cb *nlsfCBParams, weightsQ2 []int16, muQ20 int32, nSurvivors, signalType int) (int, []int) {
+	return silkNLSFEncodeInto(make([]int, cb.order), targetQ15, cb, weightsQ2, muQ20, nSurvivors, signalType)
+}
+
+func silkNLSFEncodeInto(bestRaw []int, targetQ15 []int16, cb *nlsfCBParams, weightsQ2 []int16, muQ20 int32, nSurvivors, signalType int) (int, []int) {
 	order := cb.order
+	if cap(bestRaw) < order {
+		bestRaw = make([]int, order)
+	} else {
+		bestRaw = bestRaw[:order]
+		clear(bestRaw)
+	}
 	if len(targetQ15) < order {
-		return 0, make([]int, order)
+		return 0, bestRaw
 	}
 	if order > silkMaxLPCOrder || cb.nEntries > nlsfMaxCBEntries {
 		return silkNLSFEncodeGeneric(targetQ15, cb, weightsQ2, muQ20, nSurvivors, signalType)
@@ -151,7 +165,6 @@ func silkNLSFEncode(targetQ15 []int16, cb *nlsfCBParams, weightsQ2 []int16, muQ2
 
 	vectors := cb.searchVectors()
 	bestCB1 := survivors[0]
-	bestRaw := make([]int, order)
 	bestRD := int64(math.MaxInt64)
 	search := kernels.NLSFSearch{
 		StepQ16:   int16(cb.quantStepSizeQ16),
@@ -591,14 +604,22 @@ func (e *Encoder) silkProcessNLSFs(
 	order := cb.order
 	doInterpolate := (interpFactor < 4) && len(prevNLSFQ15) == order
 
+	var weightsArr, nlsf0TempArr, weights0TempArr [silkMaxLPCOrder]int16
+	weightsBuf, nlsf0TempBuf, weights0TempBuf := weightsArr[:], nlsf0TempArr[:], weights0TempArr[:]
+	if order > silkMaxLPCOrder {
+		weightsBuf = make([]int16, order)
+		nlsf0TempBuf = make([]int16, order)
+		weights0TempBuf = make([]int16, order)
+	}
+
 	// Calculate NLSF weights (Laroia weights)
-	weightsQW := silkNLSFWeightsLaroia(targetNLSFQ15)
+	weightsQW := silkNLSFWeightsLaroiaInto(weightsBuf[:order], targetNLSFQ15)
 
 	// Update NLSF weights for interpolated NLSFs (silk/process_NLSFs.c:73-86)
 	if doInterpolate {
-		nlsf0TempQ15 := make([]int16, order)
+		nlsf0TempQ15 := nlsf0TempBuf[:order]
 		silkInterpolate(nlsf0TempQ15, prevNLSFQ15, targetNLSFQ15, interpFactor, order)
-		weights0TempQW := silkNLSFWeightsLaroia(nlsf0TempQ15)
+		weights0TempQW := silkNLSFWeightsLaroiaInto(weights0TempBuf[:order], nlsf0TempQ15)
 		iSqrQ15 := (int32(interpFactor) * int32(interpFactor)) << 11
 		for i := 0; i < order; i++ {
 			wMerged := (int32(weightsQW[i]) >> 1) + ((int32(weights0TempQW[i]) * iSqrQ15) >> 16)
@@ -609,19 +630,34 @@ func (e *Encoder) silkProcessNLSFs(
 		}
 	}
 
-	cb1Idx, rawIdx = silkNLSFEncode(targetNLSFQ15, cb, weightsQW, e.nlsfMuQ20(), e.nlsfQuantSurvivors(), signalType)
-	nlsfQ15 = reconstructNLSFQ15(cb, cb1Idx, rawIdx)
+	sc := &e.frameScratch
+	var rawBuf []int
+	var q15Buf, pred0Buf, pred1Buf []int16
+	if order <= silkMaxLPCOrder {
+		rawBuf = sc.nlsfRawIdx[:order]
+		q15Buf = sc.nlsfQ15[:order]
+		pred0Buf = sc.nlsfPredQ12[0][:order]
+		pred1Buf = sc.nlsfPredQ12[1][:order]
+	} else {
+		rawBuf = make([]int, order)
+		q15Buf = make([]int16, order)
+		pred0Buf = make([]int16, order)
+		pred1Buf = make([]int16, order)
+	}
+
+	cb1Idx, rawIdx = silkNLSFEncodeInto(rawBuf, targetNLSFQ15, cb, weightsQW, e.nlsfMuQ20(), e.nlsfQuantSurvivors(), signalType)
+	nlsfQ15 = reconstructNLSFQ15Into(q15Buf, cb, cb1Idx, rawIdx)
 
 	// Convert quantized NLSFs back to LPC coefficients (predCoefQ12[1] = 2nd half)
-	predCoefQ12[1] = nlsfToLPCLibopus(nlsfQ15, order)
+	predCoefQ12[1] = nlsfToLPCLibopusInto(pred1Buf, nlsfQ15, order)
 
 	if doInterpolate {
 		// Calculate interpolated, quantized NLSF vector for the first half
-		nlsf0TempQ15 := make([]int16, order)
+		nlsf0TempQ15 := nlsf0TempBuf[:order]
 		silkInterpolate(nlsf0TempQ15, prevNLSFQ15, nlsfQ15, interpFactor, order)
-		predCoefQ12[0] = nlsfToLPCLibopus(nlsf0TempQ15, order)
+		predCoefQ12[0] = nlsfToLPCLibopusInto(pred0Buf, nlsf0TempQ15, order)
 	} else {
-		predCoefQ12[0] = make([]int16, order)
+		predCoefQ12[0] = pred0Buf
 		copy(predCoefQ12[0], predCoefQ12[1])
 	}
 

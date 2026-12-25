@@ -279,7 +279,11 @@ func (e *Encoder) addAntiDenormalOffsets() {
 // InputBufferFLP returns the float32 x_buf (int16 scale) as it stood when the
 // most recent frame was coded, for oracle comparisons.
 func (e *Encoder) InputBufferFLP() []float32 {
-	return append([]float32(nil), e.lastXBuf...)
+	x := make([]float32, len(e.lastXBuf))
+	for i, v := range e.lastXBuf {
+		x[i] = float32(v * 32768)
+	}
+	return x
 }
 
 // LastSpeechActivityQ8 returns speech_activity_Q8 of the most recently coded

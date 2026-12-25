@@ -34,3 +34,20 @@ iloop:
 	SUBS   $1, R2
 	BNE    iloop
 	RET
+
+// func sum32NEON(dst, a, b *float32, blocks int)
+TEXT ·sum32NEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD blocks+24(FP), R3
+
+sumloop:
+	VLD1.P 32(R1), [V0.S4, V1.S4]
+	VLD1.P 32(R2), [V2.S4, V3.S4]
+	VFADD  V2.S4, V0.S4, V0.S4
+	VFADD  V3.S4, V1.S4, V1.S4
+	VST1.P [V0.S4, V1.S4], 32(R0)
+	SUBS   $1, R3
+	BNE    sumloop
+	RET

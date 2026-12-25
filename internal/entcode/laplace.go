@@ -91,16 +91,21 @@ func (enc *Encoder) EncodeLaplace(value *int, fs uint32, decay int) {
 //
 // Matches ec_laplace_decode in libopus celt/laplace.c.
 func (dec *Decoder) DecodeLaplace(fs uint32, decay int) int {
+	const ft = 1 << 15
+	// libopus divides for the symbol's position fm = ft-1 - min(dif/r, ft-1).
+	// For x > 0, fm >= x is the same as dif < r*(ft-x), so only the tail
+	// needs the division.
+	r := dec.rng >> 15
+	dif := dec.GetDif()
 	val := 0
 	fl := uint32(0)
-	fm := dec.DecodeBin(15)
 
-	if fm >= fs {
+	if dif < r*(ft-fs) {
 		val++
 		fl = fs
 		fs = laplaceGetFreq1(fs, decay) + laplaceMinp
 
-		for fs > laplaceMinp && fm >= fl+2*fs {
+		for fs > laplaceMinp && fl+2*fs <= ft && dif < r*(ft-(fl+2*fs)) {
 			fs *= 2
 			fl += fs
 			fs = uint32(int64(fs-2*laplaceMinp)*int64(decay)) >> 15
@@ -109,22 +114,28 @@ func (dec *Decoder) DecodeLaplace(fs uint32, decay int) int {
 		}
 
 		if fs <= laplaceMinp {
+			fm := ft - 1 - min(dif/r, ft-1)
 			di := int(fm-fl) >> (laplaceLogMinp + 1)
 			val += di
 			fl += uint32(2*di) * laplaceMinp
 		}
 
-		if fm < fl+fs {
+		if hi := fl + fs; hi > ft || dif >= r*(ft-hi) {
 			val = -val
 		} else {
 			fl += fs
 		}
 	}
 
-	hi := fl + fs
-	if hi > 32768 {
-		hi = 32768
+	hi := min(fl+fs, ft)
+	s := r * (ft - hi)
+	rng := dec.rng - s
+	if fl > 0 {
+		rng = r * (hi - fl)
 	}
-	dec.DecodeUpdate(fl, hi, 32768)
+	dec.normalize(dec.win-uint64(s)<<32, rng)
+	if dec.ahead < 0 {
+		dec.refill()
+	}
 	return val
 }

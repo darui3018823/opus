@@ -130,10 +130,37 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 	short := func(name string, fn func()) { t.Helper(); mustPanic(t, name, fn) }
 
 	short("Scale", func() { Scale(f(7), f(8), 1) })
+	d := func(n int) []float64 { return make([]float64, n) }
+	short("MDCTFold f", func() { MDCTFold(f(31), f(48), f(16), 32) })
+	short("MDCTFold in", func() { MDCTFold(f(32), f(47), f(16), 32) })
+	short("MDCTFold n", func() { MDCTFold(f(12), f(28), f(16), 12) })
+	short("PreEmphasis", func() { PreEmphasis(f(8), d(7), 0.5, 0) })
+	short("PreEmphasisStereo right", func() { PreEmphasisStereo(f(8), f(7), d(16), 0.5, [2]float32{}) })
+	short("PreEmphasisStereo src", func() { PreEmphasisStereo(f(8), f(8), d(15), 0.5, [2]float32{}) })
+	short("BiquadStereo", func() { BiquadStereo(d(7), d(8), [3]float32{}, [2]float32{}, 0, new([4]float32)) })
+	short("DCRejectStereo", func() { DCRejectStereo(d(7), d(8), 0.5, 0, [2]float32{}) })
+	short("Mul32 a", func() { Mul32(f(8), f(7), f(8)) })
+	short("Mul32 b", func() { Mul32(f(8), f(8), f(7)) })
+	short("DotEstimate32", func() { DotEstimate32(f(8), f(7)) })
+	short("StereoAbsEstimate", func() { StereoAbsEstimate(f(8), f(7)) })
+	short("Sum32 a", func() { Sum32(f(8), f(7), f(8)) })
+	short("Sum32 b", func() { Sum32(f(8), f(8), f(7)) })
+	transient := func(a, b, tmpA, tmpB, x, lagEnd int) func() {
+		return func() { new(TransientForward).Run(f(a), f(b), f(tmpA), f(tmpB), 0.5, f(x), lagEnd) }
+	}
+	transient(64, 64, 32, 32, 128, 64)()
+	short("TransientForward a", transient(63, 64, 32, 32, 128, 64))
+	short("TransientForward b", transient(64, 63, 32, 32, 128, 64))
+	short("TransientForward tmpB", transient(64, 64, 32, 31, 128, 64))
+	short("TransientForward x", transient(64, 64, 32, 32, 127, 64))
+	short("TransientForward lagEnd", transient(64, 64, 32, 32, 128, -1))
 	short("ScaleInt32", func() { ScaleInt32(f(7), make([]int32, 8), 1) })
 	short("Int16ToFloat32", func() { Int16ToFloat32(f(7), make([]int16, 8)) })
 	short("InterleaveInt16 dst", func() { InterleaveInt16(f(15), make([]int16, 8), make([]int16, 8)) })
 	short("InterleaveInt16 r", func() { InterleaveInt16(f(16), make([]int16, 8), make([]int16, 7)) })
+	short("InterleavePCM16 dst", func() { InterleavePCM16(make([]int16, 15), make([]int16, 8), make([]int16, 8)) })
+	short("InterleavePCM16 r", func() { InterleavePCM16(make([]int16, 16), make([]int16, 8), make([]int16, 7)) })
+	short("AddFloat32", func() { AddFloat32(f(7), f(8)) })
 	short("Haar dst", func() { Haar(f(15), f(16), 1) })
 	for _, stride := range []int{0, -4} {
 		short("Haar stride", func() { Haar(f(16), f(16), stride) })
@@ -172,4 +199,43 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 	short("Burg step", func() { burg.Step(BurgOrder) })
 	short("NLSF order", func() { new(NLSFSearch).Run(new(NLSFShape), NLSFMaxOrder+1) })
 	short("NLSF order", func() { new(NLSFSearch).Run(new(NLSFShape), 2) })
+}
+
+func TestSilkSynthChecksLengths(t *testing.T) {
+	a := make([]int16, 17)
+	var b [5]int16
+	x := make([]int32, 200)
+	mustPanic(t, "LPC order", func() { LPCSynth(x, x[:80], a) })
+	mustPanic(t, "LPC short state", func() { LPCSynth(make([]int32, 95), x[:80], a[:16]) })
+	mustPanic(t, "LTP lag", func() { LTPSynth(x, x[:80], x[:80], 2, &b) })
+	mustPanic(t, "LTP short state", func() { LTPSynth(make([]int32, 101), x[:80], x[:80], 20, &b) })
+	mustPanic(t, "LTP short res", func() { LTPSynth(x, x[:80], make([]int32, 79), 20, &b) })
+	s := make([]int16, 82)
+	mustPanic(t, "Up2HQ short dst", func() { Up2HQ(make([]int16, 159), s[:80], &[6]int32{}) })
+	mustPanic(t, "excitation short pulses", func() { SilkExcitation(x[:83], make([]int16, 82), 0, 0) })
+	mustPanic(t, "stereo short right", func() { StereoMSToLR(s[:80], make([]int16, 79), s, s, [2]int32{}, [2]int32{}) })
+	mustPanic(t, "stereo short mid", func() { StereoMSToLR(s[:80], s[:80], make([]int16, 81), s, [2]int32{}, [2]int32{}) })
+	mustPanic(t, "stereo short side", func() { StereoMSToLR(s[:80], s[:80], s, make([]int16, 81), [2]int32{}, [2]int32{}) })
+	mustPanic(t, "gain short dst", func() { GainToInt16(make([]int16, 79), x[:80], 1) })
+}
+
+func TestDeemphasis2ChecksLengths(t *testing.T) {
+	x := make([]float32, 480)
+	x[120] = 1 // not silent
+	var mem [2]float32
+	mustPanic(t, "short x1", func() { Deemphasis2(make([]float32, 960), x, make([]float32, 479), &mem, false) })
+	mustPanic(t, "short out", func() { Deemphasis2(make([]float32, 959), x, x, &mem, false) })
+}
+
+func TestDeinterleaveChecksLengths(t *testing.T) {
+	x := make([]float32, 32)
+	mustPanic(t, "short dst", func() { Deinterleave(make([]float32, 31), x, 4) })
+	mustPanic(t, "partial row", func() { Deinterleave(x, x[:31], 4) })
+	mustPanic(t, "no stride", func() { Deinterleave(x, x, 0) })
+}
+
+func TestPLCFiltersCheckLengths(t *testing.T) {
+	var c, h [PLCOrder]float32
+	mustPanic(t, "FIR24 history", func() { FIR24(make([]float32, 16), make([]float32, 39), &c) })
+	mustPanic(t, "IIR24 partial block", func() { IIR24(make([]float32, 6), &c, &h) })
 }

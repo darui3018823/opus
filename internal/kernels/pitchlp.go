@@ -101,3 +101,21 @@ func EnergyEstimate64(x []float64) float32 {
 	}
 	return sum + ((a + b) + (c + d))
 }
+
+// AbsSumEstimate32 returns about the sum of the magnitudes of x. The bound on
+// its error and the caveats are EnergyEstimate64's.
+func AbsSumEstimate32(x []float32) float32 {
+	done, sum := absSum32Arch(x)
+	x = x[done:]
+	var a, b, c, d float32
+	for ; len(x) >= 4; x = x[4:] {
+		a += fabs32(x[0])
+		b += fabs32(x[1])
+		c += fabs32(x[2])
+		d += fabs32(x[3])
+	}
+	for _, v := range x {
+		a += fabs32(v)
+	}
+	return sum + ((a + b) + (c + d))
+}

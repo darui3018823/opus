@@ -6,6 +6,7 @@ import (
 
 	framing "github.com/darui3018823/opus/internal"
 	"github.com/darui3018823/opus/internal/celt"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // libopus opus_encode_native mode, channel and bandwidth policy for the
@@ -37,19 +38,8 @@ func (m *stereoWidthState) compute(pcm []float64, frameSize, fs int) float32 {
 		den = 50
 	}
 	shortAlpha := float32(25) / float32(den)
-	var xx, xy, yy float32
-	// Unroll by 4 (the last two samples of a 2.5 ms 12 kHz frame are dropped).
-	for i := 0; i < frameSize-3; i += 4 {
-		s := pcm[2*i : 2*i+8 : 2*i+8]
-		x0, y0, x1, y1 := float32(s[0]), float32(s[1]), float32(s[2]), float32(s[3])
-		x2, y2, x3, y3 := float32(s[4]), float32(s[5]), float32(s[6]), float32(s[7])
-		pxx := float32(x0*x0) + float32(x1*x1) + float32(x2*x2) + float32(x3*x3)
-		pxy := float32(x0*y0) + float32(x1*y1) + float32(x2*y2) + float32(x3*y3)
-		pyy := float32(y0*y0) + float32(y1*y1) + float32(y2*y2) + float32(y3*y3)
-		xx += pxx
-		xy += pxy
-		yy += pyy
-	}
+	// The last two samples of a 2.5 ms 12 kHz frame are dropped.
+	xx, yy, xy := kernels.StereoEnergies(pcm[:2*frameSize])
 	if !(xx < 1e9) || xx != xx || !(yy < 1e9) || yy != yy {
 		xy, xx, yy = 0, 0, 0
 	}

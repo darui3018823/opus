@@ -98,10 +98,9 @@ type Encoder struct {
 	// against it because the high-pass shifts phase relative to the caller's
 	// samples. Read-only after the call, and reused by the next call.
 	lastConditionedInput []float64
-	// conditionBuf and delayJoined back conditionInput's and
-	// delayedCELTInput's per-packet outputs.
-	conditionBuf []float64
-	delayJoined  []float64
+	// delayJoined backs conditionInput's and delayedCELTInput's per-packet
+	// outputs, which overlap.
+	delayJoined []float64
 	// hybridFadeBuf holds a hybrid frame's faded CELT input.
 	hybridFadeBuf []float64
 	// silkInOut and silkDownmix back silkInput's result and its L/R
@@ -291,6 +290,7 @@ type Encoder struct {
 	// silkInScratch and silkResScratch hold silkInput's per-channel int16
 	// resampler input and output; both are consumed before it returns.
 	silkInScratch, silkResScratch [2][]int16
+	silkInPairs                   []int16 // stereo input before deinterleaving
 	// celtPrefillTail is the last 2.5 ms of the previous packet's CELT input
 	// (libopus tmp_prefill from the delay buffer), the prefill of the CELT
 	// encoder after a mode transition.
@@ -599,9 +599,7 @@ func (e *Encoder) EncodeFloat32(pcm []float32, frameSize int) ([]byte, error) {
 		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), expectedSize)
 	}
 	floatPCM := e.inputScratch(expectedSize)
-	for i := range floatPCM {
-		floatPCM[i] = float64(pcm[i])
-	}
+	kernels.Float32sToFloat64s(floatPCM, pcm[:expectedSize])
 	// opus_encode_float passes an LSB depth of 24.
 	e.inputLSBDepth, e.inputIntegerAPI = 24, false
 	return e.encodeCallerFrame(floatPCM, frameSize, selectedFrameSize)
@@ -2296,13 +2294,13 @@ func (e *Encoder) encodeOneCELTFrame(pcm []float64) ([]byte, error) {
 func (e *Encoder) encodeOneCELTFrameMax(pcm []float64, maxBytes int) ([]byte, error) {
 	streamChannels := e.celtStreamChannels()
 	e.celtEncoder.SetStreamChannels(streamChannels)
-	if e.channels == 2 {
+	if width := celtOnlyStereoWidthQ14(e.celtEquivRate(streamChannels)); e.stereoWidthFades(width) {
 		if len(e.celtFadeScratch) < len(pcm) {
 			e.celtFadeScratch = make([]float64, len(pcm))
 		}
 		faded := e.celtFadeScratch[:len(pcm)]
 		copy(faded, pcm)
-		e.applyStereoWidthFade(faded, celtOnlyStereoWidthQ14(e.celtEquivRate(streamChannels)))
+		e.applyStereoWidthFade(faded, width)
 		pcm = faded
 	}
 	celtInput := e.celtInputFrame(pcm)
@@ -2377,39 +2375,27 @@ func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 	}
 	ch := e.channels
 	n := len(pcm) / ch
-	out := growFloat64s(e.silkInOut, want)[:0]
-	var perChannelBuf [2][]int16
-	perChannel := perChannelBuf[:0]
-	if ch > len(perChannelBuf) {
-		perChannel = make([][]int16, 0, ch)
+	if ch == 2 {
+		e.silkInPairs = slices.Grow(e.silkInPairs[:0], 2*n)[:2*n]
+		silk.Float2Int16s(e.silkInPairs, pcm[:2*n])
 	}
+	out := growFloat64s(e.silkInOut, want)
+	clear(out)
 	for c := 0; c < ch; c++ {
-		var in, res []int16
-		if c < len(e.silkInScratch) {
-			in, res = e.silkInScratch[c][:0], e.silkResScratch[c][:0]
-		}
+		in := slices.Grow(e.silkInScratch[c][:0], n)[:n]
 		if ch == 1 {
-			in = slices.Grow(in, n)[:n]
 			silk.Float2Int16s(in, pcm[:n])
 		} else {
-			for i := 0; i < n; i++ {
-				in = append(in, silk.Float2Int16Sample(pcm[i*ch+c]))
+			pairs := e.silkInPairs[:2*len(in)]
+			for i := range in {
+				in[i] = pairs[2*i+c]
 			}
 		}
-		res = e.silkInputResamplers[c].ProcessAppend(res, in)
-		if c < len(e.silkInScratch) {
-			e.silkInScratch[c], e.silkResScratch[c] = in, res
-		}
-		perChannel = append(perChannel, res)
-	}
-	m := want / ch
-	for i := 0; i < m; i++ {
-		for c := 0; c < ch; c++ {
-			v := 0.0
-			if i < len(perChannel[c]) {
-				v = float64(perChannel[c][i]) / 32768
-			}
-			out = append(out, v)
+		res := e.silkInputResamplers[c].ProcessAppend(e.silkResScratch[c][:0], in)
+		e.silkInScratch[c], e.silkResScratch[c] = in, res
+		dst := out[c:]
+		for i, v := range res[:min(len(res), want/ch)] {
+			dst[i*ch] = float64(v) / 32768
 		}
 	}
 	e.silkInOut = out
@@ -2451,7 +2437,7 @@ func (e *Encoder) delayedCELTInput(pcm []float64) []float64 {
 	e.delayJoined = growFloat64s(e.delayJoined, d+len(pcm))
 	joined := e.delayJoined
 	copy(joined, e.delayBuffer)
-	copy(joined[d:], pcm)
+	copy(joined[d:], pcm) // nothing to do for conditionInput's result
 	copy(e.delayBuffer, joined[len(pcm):])
 	return joined[:len(pcm)]
 }
@@ -3342,6 +3328,11 @@ type Decoder struct {
 	// pcmScratch backs the PCM a packet decode returns internally, reused
 	// between calls (the float APIs copy their result out).
 	pcmScratch []float32
+	// direct16 is set during Decode if a SILK frame that needs no processing
+	// in float may go straight to the caller's buffer; direct16Len is then the
+	// number of values written.
+	direct16    []int16
+	direct16Len int
 	// SILK resampling scratch: resampleSILK returns silkResampled, valid
 	// until its next call.
 	silkDelayed        []int16
@@ -3507,9 +3498,18 @@ func (d *Decoder) Decode(data []byte, pcm []int16) (int, error) {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
 
+	d.direct16, d.direct16Len = nil, 0
+	if d.gainQ8 == 0 && d.softclipMem == [2]float32{} {
+		// Neither the gain nor the soft clip changes an int16 sample.
+		d.direct16 = pcm[:required]
+	}
 	clipped, err := d.decodeSoftClipped(data)
+	d.direct16 = nil
 	if err != nil {
 		return 0, err
+	}
+	if d.direct16Len > 0 {
+		return d.direct16Len / d.channels, nil
 	}
 
 	n := len(clipped)
@@ -4139,7 +4139,8 @@ func (d *Decoder) decodePacketFloat(data []byte) ([]float32, error) {
 		return nil, fmt.Errorf("no CELT decoder for config=%d (bw=%d lm=%d ch=%d): %w", config, bwIdx, lmIdx, pktChannels, err)
 	}
 
-	allPCM := d.pcmScratch[:0]
+	// single is the PCM of a packet's only frame, returned without a copy.
+	allPCM, single := d.pcmScratch[:0], []float32(nil)
 	// opus_decode_native overwrites rangeFinal for each constituent frame, so
 	// OPUS_GET_FINAL_RANGE reports the last frame rather than an XOR across the
 	// frames of one single-stream packet.
@@ -4200,7 +4201,15 @@ func (d *Decoder) decodePacketFloat(data []byte) ([]float32, error) {
 		if trans != nil {
 			d.applyTransition(pcm, trans)
 		}
-		allPCM = append(allPCM, pcm...)
+		if len(frames) == 1 {
+			single = pcm
+		} else {
+			allPCM = append(allPCM, pcm...)
+		}
+	}
+	d.pcmScratch = allPCM
+	if single != nil {
+		allPCM = single
 	}
 
 	d.lastPacketDuration = duration
@@ -4211,7 +4220,6 @@ func (d *Decoder) decodePacketFloat(data []byte) ([]float32, error) {
 		d.prevMode, d.prevRedundancy = framing.ModeCELTOnly, false
 	}
 	d.applyGain(allPCM)
-	d.pcmScratch = allPCM
 	return allPCM, nil
 }
 
@@ -4320,7 +4328,8 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 	stereoToMono := pktChannels == 1 && d.prevSilkInternalCh == 2 &&
 		d.silkRS[1] != nil && d.silkRSInKHz[1] == rateKHz
 
-	allPCM := d.pcmScratch[:0]
+	// single is the PCM of a packet's only frame, returned without a copy.
+	allPCM, single := d.pcmScratch[:0], []float32(nil)
 	// A single-stream packet reports its last constituent frame range. XOR is
 	// reserved for combining elementary streams in the multistream API.
 	var rangeFinal uint32
@@ -4402,10 +4411,23 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 		// per-channel bit-exact resamplers, producing d.channels-interleaved PCM.
 		// stereoToMono applies only to the very first SILK frame after the
 		// transition (si == 0; the method gates further on f == 0).
-		pcm := d.resampleSILK(silkPCM, nSilkFramesPerStream, pktChannels, stereoToMono && si == 0)
-
-		// Pad or trim to exact expected length
-		pcm = padOrTrim(pcm, samplesPerStream)
+		outL, outR := d.resampleSILKPlanes(silkPCM, nSilkFramesPerStream, pktChannels, stereoToMono && si == 0)
+		var pcm []float32
+		if d.direct16 != nil && len(silkStreams) == 1 && !redundancy &&
+			frameMode != framing.ModeCELTOnly && frameMode != framing.ModeHybrid &&
+			len(outL)*d.channels == samplesPerStream && samplesPerStream <= len(d.direct16) {
+			// Nothing below changes the samples of such a frame, so they
+			// stay int16 all the way.
+			if d.channels == 2 {
+				kernels.InterleavePCM16(d.direct16, outL, outR)
+			} else {
+				copy(d.direct16, outL)
+			}
+			d.direct16Len = samplesPerStream
+		} else {
+			// Pad or trim to exact expected length
+			pcm = padOrTrim(d.silkToFloat(outL, outR), samplesPerStream)
+		}
 		// A switch from CELT without redundancy conceals 5 ms in the old mode.
 		if frameMode == framing.ModeCELTOnly && !redundancy {
 			if trans := d.transitionPLC(samplesPerStream / d.channels); trans != nil {
@@ -4448,7 +4470,11 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 		d.lastFrameConcealed = false
 		d.lossConfig, d.lossChannels = config, pktChannels
 		decodedAny = true
-		allPCM = append(allPCM, pcm...)
+		if len(silkStreams) == 1 {
+			single = pcm
+		} else {
+			allPCM = append(allPCM, pcm...)
+		}
 		rangeFinal = dec.GetRng() ^ redundantRange
 		if sanityFailed {
 			rangeFinal = 0
@@ -4471,6 +4497,9 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 	}
 
 	d.pcmScratch = allPCM
+	if single != nil {
+		allPCM = single
+	}
 	return allPCM, trailingRedundancy, nil
 }
 
@@ -4668,7 +4697,8 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 
 	samplesPerFrame := (d.sampleRate * frameDurationMs / 1000) * d.channels
 
-	allPCM := d.pcmScratch[:0]
+	// single is the PCM of a packet's only frame, returned without a copy.
+	allPCM, single := d.pcmScratch[:0], []float32(nil)
 	// Match opus_decode_native: each packet frame replaces rangeFinal rather
 	// than being XORed with preceding frames from the same stream.
 	var rangeFinal uint32
@@ -4799,9 +4829,7 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 			// Time-domain sum of the two layers. libopus accumulates the CELT
 			// layer into the SILK output in float32 (celt deemphasis with
 			// accum) without clipping; the decoder gain comes later.
-			for i, v := range celtPCM {
-				silkOut[i] += v
-			}
+			kernels.AddFloat32(silkOut, celtPCM)
 			if len(leadingRedundancy) >= (d.sampleRate/200)*d.channels && (frameMode != framing.ModeSILKOnly || frameRedundancy) {
 				d.crossfadeLeadingRedundancy(silkOut, leadingRedundancy)
 			}
@@ -4828,7 +4856,11 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 		d.lastFrameConcealed = false
 		d.lossConfig, d.lossChannels = config, pktChannels
 		decodedAny = true
-		allPCM = append(allPCM, silkOut...)
+		if len(silkStreams) == 1 {
+			single = silkOut
+		} else {
+			allPCM = append(allPCM, silkOut...)
+		}
 		rangeFinal = dec.GetRng() ^ redundantRange
 		if celtLost {
 			rangeFinal = 0
@@ -4860,6 +4892,9 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 	}
 
 	d.pcmScratch = allPCM
+	if single != nil {
+		allPCM = single
+	}
 	return allPCM, trailingRedundancy, nil
 }
 
@@ -4910,6 +4945,24 @@ func (d *Decoder) ensureSilkResampler(ch, rateKHz int) {
 // a stereo->mono transition the first SILK frame's right channel is resampled
 // through the still-warm channel-1 resampler from the same mono signal.
 func (d *Decoder) resampleSILK(pcm []int16, nFrames, pktChannels int, stereoToMono bool) []float32 {
+	return d.silkToFloat(d.resampleSILKPlanes(pcm, nFrames, pktChannels, stereoToMono))
+}
+
+// silkToFloat interleaves the output of resampleSILKPlanes as float32.
+func (d *Decoder) silkToFloat(outL, outR []int16) []float32 {
+	if d.channels < 2 {
+		d.silkResampled = growFloat32s(d.silkResampled, len(outL))
+		kernels.Int16ToFloat32(d.silkResampled, outL)
+		return d.silkResampled
+	}
+	d.silkResampled = growFloat32s(d.silkResampled, 2*len(outL))
+	kernels.InterleaveInt16(d.silkResampled, outL, outR)
+	return d.silkResampled
+}
+
+// resampleSILKPlanes is resampleSILK before the interleaving. The planes have
+// the same length, and may be the same; a mono decoder uses the first only.
+func (d *Decoder) resampleSILKPlanes(pcm []int16, nFrames, pktChannels int, stereoToMono bool) (outL, outR []int16) {
 	nFrames = max(nFrames, 1)
 	rs0, rs1 := d.silkRS[0], d.silkRS[1]
 	if pktChannels == 2 && d.channels == 1 {
@@ -4923,10 +4976,10 @@ func (d *Decoder) resampleSILK(pcm []int16, nFrames, pktChannels int, stereoToMo
 	frameLen := len(pcm) / (nFrames * pktChannels)
 	if rs0 == nil || frameLen < 1 {
 		// Every supported rate pair has a resampler; the callers pad.
-		return nil
+		return nil, nil
 	}
 
-	outL, outR := d.silkOutL[:0], d.silkOutR[:0]
+	outL, outR = d.silkOutL[:0], d.silkOutR[:0]
 	if pktChannels == 2 {
 		// Internal stereo: L through channel 0, R through channel 1, per frame.
 		for f := 0; f < nFrames; f++ {
@@ -4965,18 +5018,10 @@ func (d *Decoder) resampleSILK(pcm []int16, nFrames, pktChannels int, stereoToMo
 		}
 	}
 	d.silkOutL, d.silkOutR = outL, outR
-
-	if d.channels < 2 {
-		d.silkResampled = growFloat32s(d.silkResampled, len(outL))
-		kernels.Int16ToFloat32(d.silkResampled, outL)
-		return d.silkResampled
-	}
 	if len(outR) != len(outL) {
 		outR = outL
 	}
-	d.silkResampled = growFloat32s(d.silkResampled, 2*len(outL))
-	kernels.InterleaveInt16(d.silkResampled, outL, outR)
-	return d.silkResampled
+	return outL, outR
 }
 
 // celtSilenceFade is opus_decode_frame's hybrid -> SILK fade-out: a 2.5 ms

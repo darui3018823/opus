@@ -63,18 +63,28 @@ preloop:
 	JNZ  preloop
 	RET
 
-// func imdctPostSSE(buf *float32, fout, trig *float32, n4, blocks int)
-TEXT ·imdctPostSSE(SB), NOSPLIT, $0-40
+// func imdctPostSSE(buf *float32, fout, trig *float32, n4, from, blocks int)
+TEXT ·imdctPostSSE(SB), NOSPLIT, $0-48
 	MOVQ buf+0(FP), DI
 	MOVQ fout+8(FP), SI
 	MOVQ trig+16(FP), R8
 	MOVQ n4+24(FP), DX
-	MOVQ blocks+32(FP), CX
+	MOVQ from+32(FP), AX
+	MOVQ blocks+40(FP), CX
 	LEAQ -32(SI)(DX*8), R9   // fout[n4-4-i]
 	LEAQ (R8)(DX*4), R10     // trig[n4+i]
 	LEAQ -16(R8)(DX*4), R11  // trig[n4-4-i]
 	LEAQ -16(R8)(DX*8), R12  // trig[2n4-4-i]
 	LEAQ -32(DI)(DX*8), R13 // buf[2n4-8-2i]
+	LEAQ (SI)(AX*8), SI
+	LEAQ (R8)(AX*4), R8
+	LEAQ (R10)(AX*4), R10
+	LEAQ (DI)(AX*8), DI
+	NEGQ AX
+	LEAQ (R9)(AX*8), R9
+	LEAQ (R11)(AX*4), R11
+	LEAQ (R12)(AX*4), R12
+	LEAQ (R13)(AX*8), R13
 
 postloop:
 	// Forward: fout[i..i+3], re = .i, im = .r
@@ -307,4 +317,88 @@ fpostloop:
 	SUBQ $32, R13
 	DECQ CX
 	JNZ  fpostloop
+	RET
+
+// FORWARD4 loads p[0], p[2], p[4], p[6].
+#define FORWARD4(p, x) \
+	VMOVUPS (p), x \
+	VSHUFPS $0x88, 16(p), x, x
+
+// BACKWARD4 loads p[7], p[5], p[3], p[1].
+#define BACKWARD4(p, x) \
+	VMOVUPS 16(p), x \
+	VSHUFPS $0x77, (p), x, x
+
+// FOLDLOAD loads a, c and w1 forwards and b, d and w2 backwards.
+#define FOLDLOAD \
+	FORWARD4(AX, X0) \
+	BACKWARD4(BX, X1) \
+	FORWARD4(CX, X2) \
+	BACKWARD4(DX, X3) \
+	FORWARD4(R8, X4) \
+	BACKWARD4(R9, X5)
+
+// FOLDSTORE stores the pairs re, im.
+#define FOLDSTORE(re, im) \
+	VUNPCKLPS im, re, X6 \
+	VUNPCKHPS im, re, X7 \
+	VMOVUPS   X6, 0(DI) \
+	VMOVUPS   X7, 16(DI)
+
+// func mdctFoldHeadAVX(f, a, b, c, d, w1, w2 *float32)
+// re = a*w2 + b*w1, im = c*w1 - d*w2
+TEXT ·mdctFoldHeadAVX(SB), NOSPLIT, $0-56
+	MOVQ f+0(FP), DI
+	MOVQ a+8(FP), AX
+	MOVQ b+16(FP), BX
+	MOVQ c+24(FP), CX
+	MOVQ d+32(FP), DX
+	MOVQ w1+40(FP), R8
+	MOVQ w2+48(FP), R9
+	FOLDLOAD
+	VMULPS X5, X0, X0
+	VMULPS X4, X1, X1
+	VADDPS X1, X0, X0
+	VMULPS X4, X2, X2
+	VMULPS X5, X3, X3
+	VSUBPS X3, X2, X2
+	FOLDSTORE(X0, X2)
+	RET
+
+// func mdctFoldTailAVX(f, a, b, c, d, w1, w2 *float32)
+// re = -a*w1 + b*w2, im = c*w2 + d*w1
+TEXT ·mdctFoldTailAVX(SB), NOSPLIT, $0-56
+	MOVQ f+0(FP), DI
+	MOVQ a+8(FP), AX
+	MOVQ b+16(FP), BX
+	MOVQ c+24(FP), CX
+	MOVQ d+32(FP), DX
+	MOVQ w1+40(FP), R8
+	MOVQ w2+48(FP), R9
+	FOLDLOAD
+	VMULPS X4, X0, X0
+	VMULPS X5, X1, X1
+	VSUBPS X0, X1, X1
+	VMULPS X5, X2, X2
+	VMULPS X4, X3, X3
+	VADDPS X3, X2, X2
+	FOLDSTORE(X1, X2)
+	RET
+
+// func mdctFoldMidAVX(f, a, b *float32, blocks int)
+TEXT ·mdctFoldMidAVX(SB), NOSPLIT, $0-32
+	MOVQ f+0(FP), DI
+	MOVQ a+8(FP), AX
+	MOVQ b+16(FP), BX
+	MOVQ blocks+24(FP), R10
+
+midloop:
+	FORWARD4(AX, X2)
+	BACKWARD4(BX, X1)
+	FOLDSTORE(X1, X2)
+	ADDQ $32, AX
+	SUBQ $32, BX
+	ADDQ $32, DI
+	DECQ R10
+	JNZ  midloop
 	RET

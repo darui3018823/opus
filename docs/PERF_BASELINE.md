@@ -724,3 +724,51 @@ libopus time:
 
 SILK at complexity 1 is the one workload where libopus is faster. Run to
 run, results on this VM vary by about ±3–6%.
+
+## SIMD Kernels, Phase 7 (2026-12-25)
+
+Branch `claude/lucid-turing-wyhqw8` (on `7d34e5b`) covers what phase 6 left:
+the CELT analysis and band coding, SILK at low complexity and in the rate
+loop, and the synthesis of all decoder modes. Packets, final ranges and PCM
+are unchanged (3000 random codec cells, default and `purego`; 300 cells for
+arm64 under qemu).
+
+Total time of a fixed workload, 48 kHz, minimum of 5 interleaved runs pinned
+to one CPU of a shared Linux VM (Xeon of the Cascade Lake family, AVX2), Go
+1.27.5. The names are those of phase 6; the times are from another VM and
+workload, so compare only within a row:
+
+| Workload | base | branch | change |
+|---|---:|---:|---:|
+| encode celt/stereo/128k/c10 | 46.1 ms | 38.2 ms | −17.2% |
+| encode celt/stereo/64k/c10 | 33.8 ms | 28.1 ms | −16.9% |
+| encode celt/mono/64k/c10 | 23.9 ms | 19.5 ms | −18.5% |
+| encode celt/stereo/128k/c5 | 32.0 ms | 25.2 ms | −21.5% |
+| encode hybrid/mono/24k/c10 | 40.9 ms | 29.7 ms | −27.3% |
+| encode hybrid/stereo/36k/c10 | 37.6 ms | 27.8 ms | −26.1% |
+| encode silk/mono/12k/c10 | 64.4 ms | 39.9 ms | −38.0% |
+| encode silk/mono/12k/c5 | 46.5 ms | 34.3 ms | −26.2% |
+| encode silk/mono/12k/c1 | 31.8 ms | 20.2 ms | −36.5% |
+| encode silk/stereo/20k/c10 | 38.1 ms | 27.7 ms | −27.2% |
+| decode tv01 | 91.5 ms | 72.9 ms | −20.4% |
+| decode tv02 | 20.9 ms | 12.3 ms | −41.3% |
+| decode tv03 | 22.1 ms | 12.4 ms | −43.7% |
+| decode tv04 | 33.0 ms | 16.9 ms | −48.8% |
+| decode tv05 | 59.9 ms | 34.8 ms | −41.9% |
+| decode tv06 | 59.5 ms | 35.4 ms | −40.5% |
+| decode tv07 | 46.5 ms | 36.2 ms | −22.1% |
+| decode tv08 | 46.2 ms | 33.3 ms | −27.9% |
+| decode tv09 | 84.8 ms | 61.9 ms | −27.0% |
+| decode tv10 | 106.2 ms | 74.3 ms | −30.0% |
+| decode tv11 | 58.1 ms | 45.4 ms | −21.9% |
+| decode tv12 | 24.0 ms | 12.9 ms | −46.0% |
+
+Geometric mean: −25.9% for encoding, −35.0% for decoding, −31.0% over all.
+
+With `-tags purego` (4 runs) encoding takes 10% less time (CELT −5%, hybrid
+−9%, SILK −15%) and decoding 20% less; no row is slower. Allocations per
+operation are the same or lower in every `BenchmarkPerf*` workload.
+
+The comparison with libopus was not repeated. No arm64 timings are recorded;
+most kernels of this phase have no NEON version, so arm64 gains what the Go
+code gains.

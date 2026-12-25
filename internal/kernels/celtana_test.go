@@ -161,3 +161,41 @@ func checkFFTSmallStages(t *testing.T, r *rand.Rand, trial int) {
 		t.Fatalf("size %d groups %d: float %d is %v, want %v", size, groups, i, got[i], want[i])
 	}
 }
+
+func TestAbsSumEstimatesAreClose(t *testing.T) { runTrials(t, 97, 300, checkAbsSumEstimates) }
+
+func checkAbsSumEstimates(t *testing.T, r *rand.Rand, trial int) {
+	var rows [5][176]float32
+	n := r.Intn(23) * 8
+	if trial%8 == 0 {
+		n++
+	}
+	for i := range rows {
+		for j := range rows[i] {
+			rows[i][j] = float32(math.NaN()) // must not be read
+			if j < n {
+				rows[i][j] = float32(r.NormFloat64())
+			}
+		}
+	}
+	got, ok := AbsSumEstimates(&rows, n)
+	if ok && (n%8 != 0 || n == 0) {
+		t.Fatalf("n %d accepted", n)
+	}
+	if !ok {
+		return
+	}
+	for i := range rows {
+		var want float32
+		for _, v := range rows[i][:n] {
+			want += fabs32(v)
+		}
+		if !(fabs32(got[i]-want) <= want/(1<<15)) {
+			t.Fatalf("n %d row %d: got %v want about %v", n, i, got[i], want)
+		}
+	}
+	rows[2][r.Intn(n)] = float32(math.NaN())
+	if got, _ := AbsSumEstimates(&rows, n); got[2] == got[2] || got[1] != got[1] {
+		t.Fatalf("NaN in row 2: got %v", got)
+	}
+}

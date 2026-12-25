@@ -1,26 +1,34 @@
 package entcode
 
-import "fmt"
+import (
+	"encoding/binary"
+	"fmt"
+	"math/bits"
+)
 
 // Decoder is a range decoder bit-exact with libopus ec_dec (celt/entdec.c).
 //
-// libopus uses a TOP-DOWN convention:
-//   - rng: current range
-//   - dif: difference = (top of range) - (coded value)
-//   - rem: remainder from byte-unpacking (EC_CODE_EXTRA bits)
-//
-// The decoder reads bytes and combines them using the EC_CODE_EXTRA
-// (7-bit) overlap scheme from libopus.
+// libopus keeps dif, the difference between the top of the range and the
+// coded value, and appends one complemented byte of the packet to it for
+// every byte the renormalisation shifts out. Here dif is the upper half of a
+// 64-bit window whose lower half holds the next bits already, so
+// renormalising is one shift, and the packet is read four bytes at a time.
 type Decoder struct {
-	buf        []byte
-	pos        int    // forward range-coded read position in buf
-	endOffs    int    // raw-bit bytes consumed from the end of buf
-	endWindow  uint32 // raw-bit window, least-significant bits first
-	nendBits   uint   // number of valid bits in endWindow
-	rng        uint32 // current range
-	dif        uint32 // coded value complement (top-down)
-	rem        int    // remainder bits from previous byte read
-	nbitsTotal int    // bits consumed, tracked like libopus nbits_total (counts past buffer end)
+	buf []byte
+	// win holds dif in its upper 32 bits and the next ahead bits of the
+	// packet, complemented, below; the bits under those are zero. dif takes
+	// 7+8k bits of the packet, so ahead is 1 modulo 8.
+	win   uint64
+	ahead int
+	pos   int    // bytes of the packet in win so far (counts past the end)
+	rng   uint32 // current range
+	// tellBase is libopus's nbits_total without the bits in dif.
+	tellBase int
+
+	endWindow uint64 // raw-bit window, least-significant bits first
+	nendBits  uint   // number of valid bits in endWindow
+	endOffs   int    // bytes read from the end of buf (counts past the start)
+
 	// ext caches rng/ft from the last Decode, like libopus ec_dec.ext, so the
 	// following DecodeUpdate skips the second division. extRng and extFt tie
 	// the cache to the state it was computed from.
@@ -43,24 +51,29 @@ func NewDecoder(data []byte) *Decoder {
 // Init resets dec to decode data, like ec_dec_init, so a caller can keep a
 // Decoder value and reuse it across packets.
 func (dec *Decoder) Init(data []byte) {
-	*dec = Decoder{
-		buf: data,
-		rng: 1 << CodeExtra, // 128
+	// ec_dec_init takes 7 bits and renormalises until dif has 31 of the
+	// first four bytes' 32 bits; nbits_total is 33 then.
+	var first uint32
+	if len(data) >= 4 {
+		first = binary.BigEndian.Uint32(data)
+	} else {
+		for i, b := range data {
+			first |= uint32(b) << uint(24-8*i)
+		}
 	}
+	*dec = Decoder{
+		buf:      data,
+		win:      uint64(^first) << 31,
+		ahead:    1,
+		pos:      4,
+		rng:      CodeTop,
+		tellBase: 2,
+	}
+}
 
-	// Read first byte
-	firstByte := uint32(dec.readByte())
-
-	// dif = rng - 1 - (firstByte >> (EC_SYM_BITS - EC_CODE_EXTRA))
-	// = 127 - (firstByte >> 1)
-	dec.rem = int(firstByte)
-	dec.dif = dec.rng - 1 - (firstByte >> (SymBits - CodeExtra))
-
-	// libopus: nbits_total = EC_CODE_BITS+1 - ((EC_CODE_BITS-EC_CODE_EXTRA)/EC_SYM_BITS)*EC_SYM_BITS = 9
-	dec.nbitsTotal = CodeBits + 1 - ((CodeBits-CodeExtra)/SymBits)*SymBits
-
-	// Normalize to fill the range
-	dec.normalize()
+// nbitsTotal is libopus's nbits_total, which counts past the packet's end.
+func (dec *Decoder) nbitsTotal() int {
+	return dec.tellBase + 8*dec.pos - dec.ahead
 }
 
 // Tell returns the number of bits consumed so far.
@@ -68,7 +81,7 @@ func (dec *Decoder) Init(data []byte) {
 func (dec *Decoder) Tell() int {
 	// libopus ec_tell == nbits_total - ILOG(rng). Our historical convention is
 	// (ec_tell - 1); ECTell() restores the libopus value.
-	return dec.nbitsTotal - ILog(dec.rng) - 1
+	return dec.nbitsTotal() - ILog(dec.rng) - 1
 }
 
 // ECTell returns bits consumed using the libopus ec_tell convention
@@ -80,15 +93,15 @@ func (dec *Decoder) ECTell() int { return dec.Tell() + 1 }
 // range (nbits_total += bits - ec_tell). CELT uses this for frames carrying
 // the silence flag.
 func (dec *Decoder) SetTell(bits int) {
-	dec.nbitsTotal += bits - dec.ECTell()
+	dec.tellBase += bits - dec.ECTell()
 }
 
 // TellFrac returns bits consumed in 1/8-bit (Q3) resolution.
 // Bit-exact with ec_tell_frac in libopus (celt/entcode.c).
 func (dec *Decoder) TellFrac() int {
-	nbits := dec.nbitsTotal << 3
+	nbits := dec.nbitsTotal() << 3
 	l := ILog(dec.rng)
-	r := dec.rng >> uint(l-16)
+	r := dec.rng >> (uint(l-16) & 31)
 	// r is in [2^15, 2^16), so b is in [0, 7].
 	b := (r >> 12) - 8
 	if r > tellFracCorrection[b&7] {
@@ -104,13 +117,21 @@ func (dec *Decoder) Error() error {
 	return nil
 }
 
-// Debug accessors for testing
-func (dec *Decoder) GetDif() uint32    { return dec.dif }
-func (dec *Decoder) GetRng() uint32    { return dec.rng }
-func (dec *Decoder) GetRem() int       { return dec.rem }
-func (dec *Decoder) GetPos() int       { return dec.pos }
-func (dec *Decoder) GetEndOffs() int   { return dec.endOffs }
-func (dec *Decoder) GetNendBits() uint { return dec.nendBits }
+// Debug accessors for testing. They report the state libopus would have,
+// without what the windows hold in advance.
+func (dec *Decoder) GetDif() uint32 { return uint32(dec.win >> 32) }
+func (dec *Decoder) GetRng() uint32 { return dec.rng }
+func (dec *Decoder) GetRem() int {
+	if i := dec.pos - dec.ahead>>3 - 1; i < len(dec.buf) {
+		return int(dec.buf[i])
+	}
+	return 0
+}
+func (dec *Decoder) GetPos() int { return min(dec.pos-dec.ahead>>3, len(dec.buf)) }
+func (dec *Decoder) GetEndOffs() int {
+	return min(dec.endOffs-int(dec.nendBits>>3), len(dec.buf))
+}
+func (dec *Decoder) GetNendBits() uint { return dec.nendBits & 7 }
 
 // ShrinkStorage reduces the decoder's effective buffer length by n bytes,
 // matching libopus `dec->storage -= n`. Raw bits (DecodeBits) are read from the
@@ -125,45 +146,46 @@ func (dec *Decoder) ShrinkStorage(n int) {
 		n = len(dec.buf)
 	}
 	dec.buf = dec.buf[:len(dec.buf)-n]
+	// Return the bytes that were only read in advance: they may lie beyond
+	// the new end, where zeros follow.
+	dec.pos -= dec.ahead >> 3
+	dec.ahead &= 7
+	dec.win = dec.win >> (32 - 1) << (32 - 1)
+	dec.endOffs -= int(dec.nendBits >> 3)
+	dec.nendBits &= 7
+	dec.endWindow &= 1<<dec.nendBits - 1
 }
 
 // Storage returns the decoder's buffer length in bytes (ec_dec storage).
 func (dec *Decoder) Storage() int { return len(dec.buf) }
 
-// readByte reads one byte from the buffer, returning 0 past the end.
-func (dec *Decoder) readByte() byte {
-	if dec.pos < len(dec.buf) {
-		b := dec.buf[dec.pos]
-		dec.pos++
-		return b
-	}
-	return 0
+// normalize stores the state after a symbol, renormalised as by libopus's
+// ec_dec_normalize: the range moves up by whole bytes until it exceeds
+// CodeBot.
+// The caller has to refill the window if that leaves ahead negative; the two
+// are separate because only this part is small enough to be inlined.
+func (dec *Decoder) normalize(win uint64, rng uint32) {
+	// One byte while rng <= 2^23, i.e. while rng-1 has at most 23 bits.
+	sh := uint(31-bits.Len32(rng-1)) & 24
+	dec.rng = rng << sh
+	dec.win = win << sh
+	dec.ahead -= int(sh)
 }
 
-func (dec *Decoder) readByteFromEnd() byte {
-	if dec.endOffs < len(dec.buf) {
-		dec.endOffs++
-		return dec.buf[len(dec.buf)-dec.endOffs]
+// refill appends the next four bytes of the packet to win. ahead is
+// negative, -k: the lowest k bits of dif are missing as well.
+func (dec *Decoder) refill() {
+	var next uint32
+	if b := dec.buf; dec.pos+4 <= len(b) {
+		next = binary.BigEndian.Uint32(b[dec.pos:])
+	} else {
+		for i := 0; i < 4 && dec.pos+i < len(b); i++ {
+			next |= uint32(b[dec.pos+i]) << uint(24-8*i)
+		}
 	}
-	return 0
-}
-
-// normalize reads bytes while range is below threshold.
-// Matches ec_dec_normalize in libopus.
-func (dec *Decoder) normalize() {
-	for dec.rng != 0 && dec.rng <= CodeBot {
-		dec.nbitsTotal += SymBits
-		dec.rng <<= SymBits
-
-		// libopus: sym=rem; rem=readByte(); sym=(sym<<8|rem)>>1;
-		oldRem := dec.rem
-		newByte := int(dec.readByte())
-		dec.rem = newByte
-		sym := (oldRem<<SymBits | newByte) >> (SymBits - CodeExtra)
-
-		c := uint32(SymMax) &^ uint32(sym)
-		dec.dif = ((dec.dif << SymBits) + c) & (CodeTop - 1)
-	}
+	dec.win |= uint64(^next) << uint(-dec.ahead)
+	dec.pos += 4
+	dec.ahead += 32
 }
 
 // DecodeIcdf decodes a symbol from a descending ICDF table with ft = 1<<ftb.
@@ -175,46 +197,41 @@ func (dec *Decoder) normalize() {
 //	do { t = s; s = r * icdf[++ret]; } while (d < s);
 //	dif = d - s; rng = t - s; normalize();
 func (dec *Decoder) DecodeIcdf(icdf []uint8, ftb int) int {
-
-	r := dec.rng >> uint(ftb)
-	d := dec.dif
 	s := dec.rng
-	ret := -1
-
-	var t uint32
-	for {
-		t = s
-		ret++
-		s = r * uint32(icdf[ret])
+	r := s >> (uint(ftb) & 31)
+	d := uint32(dec.win >> 32)
+	for i, p := range icdf {
+		t := s
+		s = r * uint32(p)
 		if d >= s {
-			break
+			dec.normalize(dec.win-uint64(s)<<32, t-s)
+			if dec.ahead < 0 {
+				dec.refill()
+			}
+			return i
 		}
 	}
-
-	dec.dif = d - s
-	dec.rng = t - s
-	dec.normalize()
-	return ret
+	panic("entcode: icdf does not end with 0")
 }
 
 // DecodeIcdf2 is DecodeIcdf for the two-entry table {p0, 0}: it returns 0
 // or 1 and leaves the decoder in the same state. The symbol is selected with
 // masks instead of a branch, as such symbols (signs) are close to random.
 func (dec *Decoder) DecodeIcdf2(p0 uint8, ftb int) int {
-	r := dec.rng >> uint(ftb)
-	d := dec.dif
+	r := dec.rng >> (uint(ftb) & 31)
 	s1 := r * uint32(p0)
 	var one uint32
-	if d < s1 {
+	if uint32(dec.win>>32) < s1 {
 		one = 1
 	}
 	m := -one
 	// ret 0: t = rng, s = s1. ret 1: t = s1, s = 0.
 	t := dec.rng ^ ((dec.rng ^ s1) & m)
 	sv := s1 &^ m
-	dec.dif = d - sv
-	dec.rng = t - sv
-	dec.normalize()
+	dec.normalize(dec.win-uint64(sv)<<32, t-sv)
+	if dec.ahead < 0 {
+		dec.refill()
+	}
 	return int(one)
 }
 
@@ -229,17 +246,17 @@ func (dec *Decoder) DecodeIcdf2(p0 uint8, ftb int) int {
 //
 // Top-down decoder: dif < r => true, dif >= r => false.
 func (dec *Decoder) DecodeBitLogp(logp uint) bool {
-	r := dec.rng >> logp
-	d := dec.dif
-
-	val := d < r
-	if val {
-		dec.rng = r
-	} else {
-		dec.dif = d - r
-		dec.rng -= r
+	r := dec.rng >> (logp & 31)
+	win, rng := dec.win, r
+	val := uint32(win>>32) < r
+	if !val {
+		win -= uint64(r) << 32
+		rng = dec.rng - r
 	}
-	dec.normalize()
+	dec.normalize(win, rng)
+	if dec.ahead < 0 {
+		dec.refill()
+	}
 	return val
 }
 
@@ -251,14 +268,14 @@ func (dec *Decoder) Decode(ft uint32) uint32 {
 	if ft == 0 {
 		return 0
 	}
-	r := dec.rng / ft
+	r := divSmall(dec.rng, ft)
 	dec.ext, dec.extRng, dec.extFt = r, dec.rng, ft
 	if r == 0 {
 		// Range is smaller than the alphabet; return the last symbol as a
 		// safe fallback (DecodeUpdate will correct the state).
 		return ft - 1
 	}
-	s := dec.dif / r
+	s := dec.GetDif() / r
 	if s >= ft {
 		return 0
 	}
@@ -273,29 +290,15 @@ func (dec *Decoder) DecodeUpdate(fl, fh, ft uint32) {
 	if dec.extRng != dec.rng || dec.extFt != ft {
 		r = dec.rng / ft
 	}
-	dec.dif -= r * (ft - fh)
+	s := r * (ft - fh)
+	rng := dec.rng - s
 	if fl > 0 {
-		dec.rng = r * (fh - fl)
-	} else {
-		dec.rng -= r * (ft - fh)
+		rng = r * (fh - fl)
 	}
-	dec.normalize()
-}
-
-// DecodeBin is Decode for ft = 1<<bits, like ec_decode_bin: the scale is a
-// shift instead of a division.
-func (dec *Decoder) DecodeBin(bits uint) uint32 {
-	ft := uint32(1) << bits
-	r := dec.rng >> bits
-	dec.ext, dec.extRng, dec.extFt = r, dec.rng, ft
-	if r == 0 {
-		return ft - 1
+	dec.normalize(dec.win-uint64(s)<<32, rng)
+	if dec.ahead < 0 {
+		dec.refill()
 	}
-	s := dec.dif / r
-	if s >= ft {
-		return 0
-	}
-	return ft - 1 - s
 }
 
 // DecodeUint decodes a value in [0, ft) using ec_dec_uint scheme from libopus.
@@ -303,52 +306,61 @@ func (dec *Decoder) DecodeUint(ft uint32) uint32 {
 	if ft <= 1 {
 		return 0
 	}
-	ft1 := ft - 1
-	ftb := ILog(ft1)
-	if ftb > UintBits {
-		ftb -= UintBits
-		ft1 >>= uint(ftb)
-		s := dec.Decode(ft1 + 1)
-		dec.DecodeUpdate(s, s+1, ft1+1)
-		low := dec.DecodeBits(uint(ftb))
-		t := s<<uint(ftb) | low
-		if t > ft-1 {
-			// ec_dec_uint clamps to the largest value (it also sets its
-			// error flag, which this decoder does not track: libopus keeps
-			// decoding either way).
-			return ft - 1
-		}
-		return t
+	last := ft - 1
+	low := uint(0)
+	if ftb := ILog(last); ftb > UintBits {
+		low = uint(ftb - UintBits)
 	}
-	s := dec.Decode(ft)
-	dec.DecodeUpdate(s, s+1, ft)
-	return s
+	// Decode and DecodeUpdate of one symbol out of top+1 <= 256. below
+	// counts the symbols under it in dif, i.e. above it in the CDF.
+	top := last >> (low & 31)
+	r := divSmall(dec.rng, top+1)
+	below := min(dec.GetDif()/r, top)
+	s := top - below
+	rng := r
+	if s == 0 {
+		rng = dec.rng - r*below
+	}
+	dec.normalize(dec.win-uint64(r*below)<<32, rng)
+	if dec.ahead < 0 {
+		dec.refill()
+	}
+	if low == 0 {
+		return s
+	}
+	// ec_dec_uint clamps to the largest value (it also sets its error flag,
+	// which this decoder does not track: libopus keeps decoding either way).
+	return min(s<<(low&31)|dec.DecodeBits(low), last)
 }
 
-// DecodeBits decodes raw bits from the end of the packet, matching ec_dec_bits.
+// DecodeBits decodes nbits <= 32 raw bits from the end of the packet,
+// matching ec_dec_bits.
 func (dec *Decoder) DecodeBits(nbits uint) uint32 {
-	if nbits == 0 {
-		return 0
+	if dec.nendBits < nbits {
+		dec.refillEnd()
 	}
-	for dec.nendBits < nbits {
-		dec.endWindow |= uint32(dec.readByteFromEnd()) << dec.nendBits
-		dec.nendBits += SymBits
-	}
-	var mask uint32
-	if nbits >= 32 {
-		mask = ^uint32(0)
-	} else {
-		mask = (uint32(1) << nbits) - 1
-	}
-	ret := dec.endWindow & mask
-	if nbits >= 32 {
-		dec.endWindow = 0
-	} else {
-		dec.endWindow >>= nbits
-	}
+	nbits &= 63
+	ret := dec.endWindow & (1<<nbits - 1)
+	dec.endWindow >>= nbits
 	dec.nendBits -= nbits
-	dec.nbitsTotal += int(nbits) // libopus counts raw bits unconditionally (even past buffer end)
-	return ret
+	dec.tellBase += int(nbits) // counts past the packet's start, like libopus
+	return uint32(ret)
+}
+
+// refillEnd adds the next four bytes from the end of the packet to
+// endWindow, which holds fewer than 32 bits.
+func (dec *Decoder) refillEnd() {
+	var next uint32
+	if n := len(dec.buf) - dec.endOffs; n >= 4 {
+		next = binary.BigEndian.Uint32(dec.buf[n-4:])
+	} else {
+		for i := 0; i < n; i++ {
+			next |= uint32(dec.buf[n-1-i]) << uint(8*i)
+		}
+	}
+	dec.endWindow |= uint64(next) << (dec.nendBits & 63)
+	dec.nendBits += 32
+	dec.endOffs += 4
 }
 
 // DecodeUintTrace is a debug version of DecodeUint that prints intermediate steps.
@@ -364,12 +376,12 @@ func (dec *Decoder) DecodeUintTrace(ft uint32) uint32 {
 		ft1 >>= uint(ftb)
 		fmt.Printf("      [trace] large: ftb=%d ft1>>ftb=%d Decode(%d)\n", ftb, ft1, ft1+1)
 		fmt.Printf("      [trace] pre-Decode: rng=0x%08x dif=0x%08x pos=%d endOffs=%d nendBits=%d\n",
-			dec.rng, dec.dif, dec.pos, dec.endOffs, dec.nendBits)
+			dec.GetRng(), dec.GetDif(), dec.GetPos(), dec.GetEndOffs(), dec.GetNendBits())
 		s := dec.Decode(ft1 + 1)
 		fmt.Printf("      [trace] Decode returned s=%d\n", s)
 		fmt.Printf("      [trace] pre-DecodeUpdate: rng=0x%08x\n", dec.rng)
 		dec.DecodeUpdate(s, s+1, ft1+1)
-		fmt.Printf("      [trace] post-DecodeUpdate: rng=0x%08x pos=%d\n", dec.rng, dec.pos)
+		fmt.Printf("      [trace] post-DecodeUpdate: rng=0x%08x pos=%d\n", dec.GetRng(), dec.GetPos())
 		low := dec.DecodeBits(uint(ftb))
 		fmt.Printf("      [trace] DecodeBits(%d) returned low=%d, post-rng=0x%08x\n", ftb, low, dec.rng)
 		return s<<uint(ftb) | low
@@ -390,20 +402,20 @@ func (dec *Decoder) DecodeUintTrace(ft uint32) uint32 {
 // Top-down: true => dif in [0, rng-split), false => dif in [rng-split, rng)
 // rng - split = (rng >> 15) * prob
 func (dec *Decoder) DecodeBit(prob uint16) bool {
-	d := dec.dif
 	// rng - split = (rng >> 15) * prob = true-interval width in dif-space
 	trueWidth := (dec.rng >> 15) * uint32(prob)
 
-	bit := d < trueWidth
-	if bit {
-		// true: stay in [0, trueWidth), rng = trueWidth
-		dec.rng = trueWidth
-	} else {
+	win, rng := dec.win, trueWidth
+	bit := dec.GetDif() < trueWidth
+	if !bit {
 		// false: shift into [0, rng-trueWidth), rng = split = rng - trueWidth
-		dec.dif = d - trueWidth
-		dec.rng -= trueWidth
+		win -= uint64(trueWidth) << 32
+		rng = dec.rng - trueWidth
 	}
-	dec.normalize()
+	dec.normalize(win, rng)
+	if dec.ahead < 0 {
+		dec.refill()
+	}
 	return bit
 }
 
@@ -416,5 +428,5 @@ func (dec *Decoder) DecodeGetCumu(ft uint32) uint32 {
 
 // BytesLeft returns remaining unread bytes.
 func (dec *Decoder) BytesLeft() int {
-	return len(dec.buf) - dec.pos - dec.endOffs
+	return len(dec.buf) - dec.GetPos() - dec.GetEndOffs()
 }

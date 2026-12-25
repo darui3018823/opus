@@ -24,6 +24,24 @@ func InterleaveInt16(dst []float32, l, r []int16) {
 	}
 }
 
+// InterleavePCM16 sets dst[2i] = l[i] and dst[2i+1] = r[i] for i < len(l).
+func InterleavePCM16(dst, l, r []int16) {
+	r = r[:len(l)]
+	dst = dst[:2*len(l)]
+	for i := interleavePCM16Arch(dst, l, r); i < len(l); i++ {
+		o := dst[2*i : 2*i+2 : 2*i+2]
+		o[0], o[1] = l[i], r[i]
+	}
+}
+
+// AddFloat32 adds src[i] to dst[i] for i < len(src).
+func AddFloat32(dst, src []float32) {
+	dst = dst[:len(src)]
+	for i := addF32Arch(dst, src); i < len(src); i++ {
+		dst[i] += src[i]
+	}
+}
+
 // WithinUnit reports whether every sample of x is in [-1, 1]; a NaN is not.
 func WithinUnit(x []float32) bool {
 	done, ok := withinUnitArch(x)

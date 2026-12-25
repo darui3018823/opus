@@ -111,33 +111,34 @@ func (t *TonalityAnalysis) SetIntegerInput(v bool) { t.integerInput = v }
 // decimating all-pass pair that also returns the high-pass energy.
 func silkResamplerDown2HP(S *[3]float32, out []float32, in []float32, inLen int) float32 {
 	len2 := inLen / 2
+	in, out = in[:2*len2], out[:len2]
 	var hpEner float32
-	for k := 0; k < len2; k++ {
-		in32 := in[2*k]
+	s0, s1, s2 := S[0], S[1], S[2]
+	for k := range out {
+		if 2*k+1 >= len(in) {
+			break
+		}
+		even, odd := in[2*k], in[2*k+1]
 		// All-pass section for even input sample.
-		Y := in32 - S[0]
-		X := float32(float32(0.6074371) * Y)
-		out32 := S[0] + X
-		S[0] = in32 + X
-		out32HP := out32
-		in32 = in[2*k+1]
+		X := float32(float32(0.6074371) * (even - s0))
+		sum := s0 + X
+		s0 = even + X
 		// All-pass section for odd input sample, and add to output of
 		// previous section.
-		Y = in32 - S[1]
-		X = float32(float32(0.15063) * Y)
-		out32 = out32 + S[1]
+		X = float32(float32(0.15063) * (odd - s1))
+		out32 := sum + s1
 		out32 = out32 + X
-		S[1] = in32 + X
-
-		Y = -in32 - S[2]
-		X = float32(float32(0.15063) * Y)
-		out32HP = out32HP + S[2]
+		s1 = odd + X
+		// The high-pass output subtracts the odd section.
+		X = float32(float32(0.15063) * (-odd - s2))
+		out32HP := sum + s2
 		out32HP = out32HP + X
-		S[2] = -in32 + X
+		s2 = -odd + X
 
 		hpEner += float32(out32HP * out32HP)
 		out[k] = float32(float32(0.5) * out32)
 	}
+	S[0], S[1], S[2] = s0, s1, s2
 	return hpEner
 }
 
@@ -206,6 +207,14 @@ func isDigitalSilence32(pcm []float32, lsbDepth int) bool {
 	return true
 }
 
+// analysisFullWindow is analysisWindow followed by its mirror image.
+var analysisFullWindow = func() (w [480]float32) {
+	for i, v := range analysisWindow {
+		w[i], w[len(w)-1-i] = v, v
+	}
+	return w
+}()
+
 // tonalityAnalysis is tonality_analysis for one 20 ms (at the input rate)
 // chunk of x starting at offset.
 func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbDepth int) {
@@ -256,13 +265,8 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 	isSilence := isDigitalSilence32(t.inmem[:], lsbDepth)
 
 	re, im := &t.fftRe, &t.fftIm
-	for i := 0; i < N2; i++ {
-		w := analysisWindow[i]
-		re[i] = float32(w * t.inmem[i])
-		im[i] = float32(w * t.inmem[N2+i])
-		re[N-i-1] = float32(w * t.inmem[N-i-1])
-		im[N-i-1] = float32(w * t.inmem[N+N2-i-1])
-	}
+	kernels.Mul32(re[:], t.inmem[:N], analysisFullWindow[:])
+	kernels.Mul32(im[:], t.inmem[N2:][:N], analysisFullWindow[:])
 	copy(t.inmem[:240], t.inmem[analysisBufSize-240:])
 	remaining := length - (analysisBufSize - t.memFill)
 	t.hpEnerAccum = downmixAndResample(x, t.inmem[240:], &t.downmixState,
@@ -517,19 +521,18 @@ func (t *TonalityAnalysis) tonalityAnalysis(x []float64, length, offset, C, lsbD
 		t.lowECount += alphaE
 	}
 
-	for i := 0; i < 8; i++ {
-		var sum float32
-		for b := 0; b < 16; b++ {
-			sum += float32(analysisDCTTable[i*16+b] * logE[b])
-		}
-		BFCC[i] = sum
+	var edges [16]float32
+	for b := range edges {
+		edges[b] = t.highE[b] + t.lowE[b]
 	}
 	for i := 0; i < 8; i++ {
-		var sum float32
-		for b := 0; b < 16; b++ {
-			sum += float32(float32(analysisDCTTable[i*16+b]*float32(0.5)) * (t.highE[b] + t.lowE[b]))
+		row := analysisDCTTable[i*16:][:16]
+		var sum, mid float32
+		for b, d := range row {
+			sum += float32(d * logE[b])
+			mid += float32(float32(d*float32(0.5)) * edges[b])
 		}
-		midE[i] = sum
+		BFCC[i], midE[i] = sum, mid
 	}
 
 	frameStationarity /= analysisNBTBands

@@ -105,3 +105,19 @@ func BenchmarkIMDCTRotations(b *testing.B) {
 		}
 	})
 }
+
+func TestMDCTFoldMatchesReference(t *testing.T) { runTrials(t, 96, 400, checkMDCTFold) }
+
+func checkMDCTFold(t *testing.T, r *rand.Rand, trial int) {
+	ov := 4 * r.Intn(32)
+	n := ov + 4*r.Intn(40)
+	in, w := make([]float32, n+ov), make([]float32, ov)
+	fillFloat32(r, in, trial%4 == 3)
+	fillFloat32(r, w, false)
+	got, want := make([]float32, n+1), make([]float32, n+1)
+	MDCTFoldGeneric(want, in, w, n)
+	MDCTFold(got, in, w, n)
+	if i := sameSlices(got, want); i >= 0 {
+		t.Fatalf("n %d overlap %d: [%d] = %v, want %v", n, ov, i, got[i], want[i])
+	}
+}

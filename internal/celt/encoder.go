@@ -313,17 +313,19 @@ type Encoder struct {
 	// lsbDepth is OPUS_SET_LSB_DEPTH (24 for float input, 16 for int16),
 	// used by the dynalloc noise floor.
 	lsbDepth int
-	// analysisScratch is the float32 work buffer shared by tone_detect and
-	// transient_analysis (frame + overlap samples).
+	// analysisScratch is the float32 work buffer of transient_analysis and
+	// tone_detect (frame + overlap samples each).
 	analysisScratch []float32
 	// Pitch prefilter state (libopus st->prefilter_mem, prefilter_period /
 	// gain / tapset). e.overlap doubles as st->in_mem: the last overlap
 	// samples of the previous filtered frame. overlapMax is
 	// st->overlap_max, the peak of the previous frame's overlap region used
 	// by the input silence test.
+	// prefilterMem[c] is the start of prefilterPre[c], which has room for the
+	// frame behind it.
 	prefilterMem   [][]float32
-	window32       []float32 // the overlap window in float32 for the comb filter
 	prefilterPre   [][]float32
+	window32       []float32 // the overlap window in float32 for the comb filter
 	prefilterPitch []float32
 	// upsample is st->upsample (resampling_factor(Fs)): an input below 48 kHz
 	// reaches the 48 kHz mode zero-stuffed by this factor; the MDCT bins
@@ -431,10 +433,12 @@ func NewEncoder(frameSize, sampleRate, channels int, config *EncoderConfig) (*En
 		lsbDepth:     24,
 	}
 	e.prefilterMem = make([][]float32, channels)
+	e.prefilterPre = make([][]float32, channels)
 	e.window32 = celtWindow(overlap)
 	for c := 0; c < channels; c++ {
 		e.overlap[c] = make([]float32, overlap)
-		e.prefilterMem[c] = make([]float32, combFilterMaxPeriod)
+		e.prefilterPre[c] = make([]float32, combFilterMaxPeriod+frameSize)
+		e.prefilterMem[c] = e.prefilterPre[c][:combFilterMaxPeriod:combFilterMaxPeriod]
 	}
 
 	// oldBandE history is zeroed by libopus OPUS_RESET_STATE.
@@ -636,32 +640,20 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// time-domain signal both the transient detector and the forward MDCT read.
 	bufs := scratchRows(&e.frame.bufs, CC, frameSize+ov)
 	for c := 0; c < CC; c++ {
-		// celt_preemphasis (float build): x = CELT_SIG_SCALE * pcm,
-		// inp = x - m, m = coef0 * x, all in float32 with the 48 kHz mode's
-		// coef0 = 0.8500061035f. The state stays in a float32 local (the
-		// stored float64 holds a float32 value exactly).
-		buf := bufs[c]
 		// The analysis (tone / transient detectors) sees the raw pre-emphasised
 		// history; run_prefilter swaps in the filtered tail before the MDCT.
-		copy(buf[:ov], e.prefilterMem[c][combFilterMaxPeriod-ov:])
-		pe := buf[ov:][:frameSize]
-		mem := float32(e.preemphMem[c])
-		coef := float32(preemphCoef0)
-		if CC == 1 {
-			for i, s := range samples[:frameSize] {
-				x := float32(float32(s) * 32768)
-				pe[i] = x - mem
-				mem = float32(coef * x) // explicit rounding: no FMA into the next x - mem
-			}
-		} else {
-			src := samples[c : c+(frameSize-1)*CC+1]
-			for i := range pe {
-				x := float32(float32(src[i*CC]) * 32768)
-				pe[i] = x - mem
-				mem = float32(coef * x) // explicit rounding: no FMA into the next x - mem
-			}
-		}
-		e.preemphMem[c] = float64(mem)
+		copy(bufs[c][:ov], e.prefilterMem[c][combFilterMaxPeriod-ov:])
+	}
+	// celt_preemphasis (float build): x = CELT_SIG_SCALE * pcm, inp = x - m,
+	// m = coef0 * x, all in float32 with the 48 kHz mode's coef0 =
+	// 0.8500061035f (the stored float64 holds a float32 value exactly).
+	if CC == 1 {
+		mem := kernels.PreEmphasis(bufs[0][ov:][:frameSize], samples, float32(preemphCoef0), float32(e.preemphMem[0]))
+		e.preemphMem[0] = float64(mem)
+	} else {
+		mem := kernels.PreEmphasisStereo(bufs[0][ov:][:frameSize], bufs[1][ov:][:frameSize], samples,
+			float32(preemphCoef0), [2]float32{float32(e.preemphMem[0]), float32(e.preemphMem[1])})
+		e.preemphMem[0], e.preemphMem[1] = float64(mem[0]), float64(mem[1])
 	}
 	// libopus input silence test: the peak over the frame plus the previous
 	// frame's overlap region against one LSB of the declared input depth.
@@ -771,20 +763,34 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 
 	// tone_detect first: a dominant pure tone disables the transient detector
 	// near DC, biases dynalloc and gates tf_analysis and the prefilter.
-	if len(e.analysisScratch) < frameSize+ov {
-		e.analysisScratch = make([]float32, frameSize+ov)
+	n := frameSize + ov
+	if len(e.analysisScratch) < 2*n {
+		e.analysisScratch = make([]float32, 2*n)
 	}
-	toneFreq, toneishness := toneDetect(bufs, frameSize+ov, e.mode.SampleRate, e.analysisScratch)
+	toneIn := toneInput(bufs, n, e.analysisScratch[n:])
+	detectTransient := e.complexity >= 1 && !e.lfe
+	// Reduces the likelihood of energy instability on fricatives at low
+	// bitrate in hybrid mode.
+	allowWeakTransients := hybrid && effectiveBytes < 15 && e.silkSignalType != 2
+	// The transient detector's serial passes come first, as they gather the
+	// tone detector's serial sums on the way.
+	var passes transientPasses
+	var toneSums [len(kernels.ToneLags)]float32
+	toneSumsEnd := 0
+	if detectTransient {
+		if toneMaxDelayLog(e.mode.SampleRate) == toneMaxLog {
+			toneSumsEnd = n - 2<<toneMaxLog
+		}
+		toneSums = passes.run(bufs, n, allowWeakTransients, e.analysisScratch[:n], toneIn, toneSumsEnd)
+	}
+	toneFreq, toneishness := toneDetect(toneIn, e.mode.SampleRate, toneSums, toneSumsEnd)
 	isTransient := false
 	tfChan := 0
 	tfEstimate := 0.0
 	weakTransient := false
-	if e.complexity >= 1 && !e.lfe {
+	if detectTransient {
 		var tfEst32 float32
-		// Reduces the likelihood of energy instability on fricatives at low
-		// bitrate in hybrid mode.
-		allowWeakTransients := hybrid && effectiveBytes < 15 && e.silkSignalType != 2
-		isTransient, tfEst32, tfChan, weakTransient = transientAnalysis32(bufs, frameSize+ov, CC, allowWeakTransients, toneFreq, toneishness, e.analysisScratch)
+		isTransient, tfEst32, tfChan, weakTransient = transientAnalysis32(&passes, CC, allowWeakTransients, toneFreq, toneishness)
 		tfEstimate = float64(tfEst32)
 		if CC == 2 && ch == 1 {
 			tfChan = 0

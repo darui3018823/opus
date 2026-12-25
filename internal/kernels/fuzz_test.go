@@ -103,11 +103,14 @@ func runTrials(t *testing.T, seed int64, trials int, check kernelCheck) {
 }
 
 var floatChecks = []kernelCheck{
-	checkScale, checkHaar, checkStereoMerge, checkCountBelow, checkDownmixClamp,
+	checkScale, checkSum32, checkInput, checkEstimates, checkInputFilters, checkMDCTFold,
+	checkAbsSumEstimates, checkTransientForward, checkHaar, checkStereoMerge, checkCountBelow,
+	checkDownmixClamp, checkDeemphasis2, checkDeinterleave, checkExp2s, checkAddFloat32,
+	checkFIR24, checkIIR24,
 	checkPVQLoadAndPulses, checkFFTSmallStages, checkInt16Conversions,
 	checkLagProducts, checkLagProducts64, checkLPCResidual32,
 	checkMDCTRotations, checkTDACWindow, checkHalfBand2, checkFIRInPlace32,
-	checkMaxAbs64, checkLTPResidual32, checkBurgStep, checkGemmAccum,
+	checkMaxAbs64, checkAbsSumEstimate32, checkLTPResidual32, checkBurgStep, checkGemmAccum,
 	func(t *testing.T, r *rand.Rand, trial int) {
 		x := pvqTestVector(r, 1+r.Intn(PVQMaxN), trial%7)
 		checkPVQPlace(t, x, make([]int, len(x)), r.Intn(len(x)+4))
@@ -126,9 +129,11 @@ var floatChecks = []kernelCheck{
 }
 
 var fixedChecks = []kernelCheck{
-	checkDecimateFold, checkPolyQ16,
+	checkDecimateFold, checkPolyQ16, checkScaleQ16, checkLPCSynth, checkLTPSynth, checkSynthGain,
+	checkUp2HQ, checkSilkExcitation, checkStereoMSToLR,
 	func(t *testing.T, r *rand.Rand, _ int) { checkNLSFSearch(t, r.Intn) },
 	func(t *testing.T, r *rand.Rand, _ int) { checkNSQDelDec(t, r) },
+	func(t *testing.T, r *rand.Rand, _ int) { checkNSQPlain(t, r) },
 }
 
 func FuzzKernelsFloat(f *testing.F) {

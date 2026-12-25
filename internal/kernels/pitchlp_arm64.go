@@ -34,3 +34,5 @@ func firInPlace32Arch(x, coef []float32) int {
 func maxAbs64Arch(x []float64) (int, float32) { return 0, 0 }
 
 func energy64Arch(x []float64) (int, float32) { return 0, 0 }
+
+func absSum32Arch(x []float32) (int, float32) { return 0, 0 }

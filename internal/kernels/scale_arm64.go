@@ -25,3 +25,15 @@ func scaleInt32Arch(dst []float32, src []int32, g float32) int {
 	scaleInt32NEON(&dst[0], &src[0], g, blocks)
 	return blocks * 4
 }
+
+//go:noescape
+func sum32NEON(dst, a, b *float32, blocks int)
+
+func sum32Arch(dst, a, b []float32) int {
+	blocks := len(dst) / 8
+	if !useNEON || blocks == 0 {
+		return 0
+	}
+	sum32NEON(&dst[0], &a[0], &b[0], blocks)
+	return blocks * 8
+}

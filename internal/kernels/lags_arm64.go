@@ -46,3 +46,7 @@ func lpcResidual32Arch(dst, s, coef []float32) int {
 	lpcRes16NEON(&dst[0], &s[len(coef)], &coef[0], len(coef), blocks)
 	return blocks * 16
 }
+
+func transientForwardArch(t *TransientForward, a, b, tmpA, tmpB []float32, decay float32, x []float32, lagEnd int) int {
+	return 0
+}

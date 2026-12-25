@@ -323,10 +323,11 @@ type Encoder struct {
 	// by the input silence test.
 	// prefilterMem[c] is the start of prefilterPre[c], which has room for the
 	// frame behind it.
-	prefilterMem   [][]float32
-	prefilterPre   [][]float32
-	window32       []float32 // the overlap window in float32 for the comb filter
-	prefilterPitch []float32
+	prefilterMem       [][]float32
+	prefilterPre       [][]float32
+	window32           []float32 // the overlap window in float32 for the comb filter
+	prefilterPitch     []float32
+	pitchSearchScratch pitchSearchScratch
 	// upsample is st->upsample (resampling_factor(Fs)): an input below 48 kHz
 	// reaches the 48 kHz mode zero-stuffed by this factor; the MDCT bins
 	// above the input's Nyquist are cleared and the rest scaled by it.

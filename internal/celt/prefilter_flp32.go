@@ -182,37 +182,69 @@ func windowEnergies(y []float32, coarseLen, fineLen int) (coarse, fine float32) 
 	return coarse, fine
 }
 
+// pitchSearchScratch holds reusable working buffers for pitchSearch32Scratch.
+type pitchSearchScratch struct {
+	xLP4, yLP4, xcorr []float32
+}
+
 // pitchSearch32 is pitch_search: a coarse search at 4x decimation, a fine
 // search at 2x around the two best candidates and a pseudo-interpolation.
 func pitchSearch32(xLP []float32, y []float32, length, maxPitch int) int {
+	var sc pitchSearchScratch
+	return pitchSearch32Scratch(xLP, y, length, maxPitch, &sc)
+}
+
+func pitchSearch32Scratch(xLP []float32, y []float32, length, maxPitch int, sc *pitchSearchScratch) int {
 	lag := length + maxPitch
-	// Stack buffers cover the encoder (960 + 979) and PLC (1328 + 620) sizes.
-	var xLP4Arr, yLP4Arr, xcorrArr [512]float32
-	xLP4, yLP4, xcorr := xLP4Arr[:], yLP4Arr[:], xcorrArr[:]
-	if length>>2 > len(xLP4Arr) {
-		xLP4 = make([]float32, length>>2)
+	x4Len := length >> 2
+	y4Len := lag >> 2
+	xcLen := maxPitch >> 2
+	if cap(sc.xLP4) < x4Len {
+		sc.xLP4 = make([]float32, x4Len)
 	}
-	if lag>>2 > len(yLP4Arr) {
-		yLP4 = make([]float32, lag>>2)
+	if cap(sc.yLP4) < y4Len {
+		sc.yLP4 = make([]float32, y4Len)
 	}
-	if maxPitch>>1 > len(xcorrArr) {
-		xcorr = make([]float32, maxPitch>>1)
+	if cap(sc.xcorr) < xcLen {
+		sc.xcorr = make([]float32, xcLen)
 	}
-	xLP4, yLP4, xcorr = xLP4[:length>>2], yLP4[:lag>>2], xcorr[:maxPitch>>1]
+	xLP4, yLP4, xcorr := sc.xLP4[:x4Len], sc.yLP4[:y4Len], sc.xcorr[:xcLen]
 	// Downsample by 2 again.
-	for j := 0; j < length>>2; j++ {
-		xLP4[j] = xLP[2*j]
+	if x4Len > 0 {
+		_ = xLP[2*x4Len-2]
+		_ = xLP4[x4Len-1]
+		j := 0
+		for ; j+3 < x4Len; j += 4 {
+			xLP4[j] = xLP[2*j]
+			xLP4[j+1] = xLP[2*j+2]
+			xLP4[j+2] = xLP[2*j+4]
+			xLP4[j+3] = xLP[2*j+6]
+		}
+		for ; j < x4Len; j++ {
+			xLP4[j] = xLP[2*j]
+		}
 	}
-	for j := 0; j < lag>>2; j++ {
-		yLP4[j] = y[2*j]
+	if y4Len > 0 {
+		_ = y[2*y4Len-2]
+		_ = yLP4[y4Len-1]
+		j := 0
+		for ; j+3 < y4Len; j += 4 {
+			yLP4[j] = y[2*j]
+			yLP4[j+1] = y[2*j+2]
+			yLP4[j+2] = y[2*j+4]
+			yLP4[j+3] = y[2*j+6]
+		}
+		for ; j < y4Len; j++ {
+			yLP4[j] = y[2*j]
+		}
 	}
 	// length>>1 is at least 2*(length>>2), so the coarse window is a prefix.
-	SyyCoarse, SyyFine := windowEnergies(y, length>>2, length>>1)
+	SyyCoarse, SyyFine := windowEnergies(y, x4Len, length>>1)
 	// Coarse search with 4x decimation.
-	pitchXcorr32(xLP4, yLP4, xcorr, length>>2, maxPitch>>2)
+	pitchXcorr32(xLP4, yLP4, xcorr, x4Len, xcLen)
 	coarse := newBestPitches()
-	leaving := yLP4[:maxPitch>>2]
-	entering := yLP4[length>>2:][:len(leaving)]
+	leaving := yLP4[:xcLen]
+	entering := yLP4[x4Len:][:len(leaving)]
 	for i, v := range xcorr[:len(leaving)] {
 		if v > 0 {
 			coarse.consider(v, SyyCoarse, i)
@@ -240,7 +272,6 @@ func pitchSearch32(xLP []float32, y []float32, length, maxPitch int) int {
 		lags = append(lags, i)
 	}
 	kernels.LagProducts(xLP[:length>>1], y, lags, sums[:len(lags)])
-	clear(xcorr)
 	fine := newBestPitches()
 	at := 0
 	for k, i := range lags {
@@ -248,27 +279,39 @@ func pitchSearch32(xLP []float32, y []float32, length, maxPitch int) int {
 		if sum < -1 {
 			sum = -1
 		}
-		xcorr[i] = sum
+		sums[k] = sum
 		SyyFine = slideEnergy(SyyFine, y, length>>1, at, i)
 		at = i
 		if sum > 0 {
 			fine.consider(sum, SyyFine, i)
 		}
 	}
-	bestPitch := fine.lag
-	// Refine by pseudo-interpolation.
+	bestLag := fine.lag[0]
+	// Refine by pseudo-interpolation. lags is strictly ascending, so neighbors
+	// bestLag-1 and bestLag+1 (if evaluated) sit immediately adjacent in lags;
+	// unevaluated lags have correlation 0.
 	offset := 0
-	if bestPitch[0] > 0 && bestPitch[0] < (maxPitch>>1)-1 {
-		a := xcorr[bestPitch[0]-1]
-		b := xcorr[bestPitch[0]]
-		c := xcorr[bestPitch[0]+1]
+	if bestLag > 0 && bestLag < (maxPitch>>1)-1 {
+		var a, b, c float32
+		for k, i := range lags {
+			if i == bestLag {
+				b = sums[k]
+				if k > 0 && lags[k-1] == bestLag-1 {
+					a = sums[k-1]
+				}
+				if k+1 < len(lags) && lags[k+1] == bestLag+1 {
+					c = sums[k+1]
+				}
+				break
+			}
+		}
 		if (c - a) > float32(0.7)*(b-a) {
 			offset = 1
 		} else if (a - c) > float32(0.7)*(b-c) {
 			offset = -1
 		}
 	}
-	return 2*bestPitch[0] - offset
+	return 2*bestLag - offset
 }
 
 // computePitchGain32 is compute_pitch_gain (float build).
@@ -534,7 +577,7 @@ func (e *Encoder) runPrefilter(in [][]float32, N, overlap int, enabled bool, tfE
 		pitchDownsample32(pre, pitchBuf, (maxPeriod+N)>>1, CC)
 		// Don't search for the fir last 1.5 octave of the range because
 		// there's too many false-positives due to short-term correlation.
-		pitchIndex = pitchSearch32(pitchBuf[maxPeriod>>1:], pitchBuf, N, maxPeriod-3*minPeriod)
+		pitchIndex = pitchSearch32Scratch(pitchBuf[maxPeriod>>1:], pitchBuf, N, maxPeriod-3*minPeriod, &e.pitchSearchScratch)
 		pitchIndex = maxPeriod - pitchIndex
 		res0.searchIndex = pitchIndex
 		gain1, pitchIndex = removeDoubling32(pitchBuf, maxPeriod, minPeriod, N, pitchIndex, e.prefilterPeriod, e.prefilterGain)

@@ -70,3 +70,7 @@ func exp2Arch(dst, src []float32) int { return 0 }
 func fir24Arch(y, x []float32, num *[PLCOrder]float32) int { return 0 }
 
 func iir24Arch(x, z []float32, den *[PLCOrder]float32) bool { return false }
+
+func cwrsiArch(y []int32, k int, i uint32, rows *[CWRSIRowsLarge][CWRSIRowsSmall]uint32, wide *[CWRSIRowsSmall][CWRSIRowsLarge]uint32, quadMaxK int) (int, int, uint32, int32, bool) {
+	return 0, k, i, 0, false
+}

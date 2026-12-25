@@ -1,5 +1,7 @@
 package celt
 
+import "github.com/darui3018823/opus/internal/kernels"
+
 // The PVQ index coders need U(n,k) and U(n,k+1) of codebooks with at most
 // 2^32-1 vectors. There at most one of n and k+1 exceeds 15 and neither
 // reaches 256, so two tables hold everything, with one row per n: positions
@@ -86,59 +88,16 @@ func maskGE(a, b uint32) int32 {
 // U(n,k') <= i < U(n,k'+1). Signs are random, so they are computed without
 // a branch.
 func cwrsiRows(y []int32, k int, i uint32) int32 {
-	var yy int32
-	n := len(y)
-	pos := 0
-	for ; n >= pvqURowsSmall && k > 1; n-- {
-		row := &pvqURows[uint(n)%pvqURowsLarge]
-		p, q := row[uint(k)%pvqURowsSmall], row[uint(k+1)%pvqURowsSmall]
-		if i-p < q-p { // p <= i && i < q: likely with few pulses per bin
-			i -= p
-			y[pos] = 0
-			pos++
-			continue
-		}
-		neg := maskGE(i, q)
-		i -= q & uint32(neg)
-		d := int32(0)
-		for {
-			k--
-			d++
-			p = row[uint(k)%pvqURowsSmall]
-			if p <= i {
-				break
-			}
-		}
-		i -= p
-		y[pos] = (d ^ neg) - neg
-		yy += d * d
-		pos++
-	}
-	for ; n > 3 && k > 1; n-- {
-		if n == 4 && k <= pvqQuadMaxK {
-			e := pvqQuads[pvqQuadBase[k]+i]
-			y := y[pos:][:4]
-			y[0] = int32(e<<26) >> 26
-			y[1] = int32(e<<20) >> 26
-			y[2] = int32(e<<14) >> 26
-			y[3] = int32(e<<8) >> 26
-			return yy + int32(e>>24)
-		}
-		row := &pvqUWide[uint(n)%pvqURowsSmall]
-		q := row[uint(k+1)%pvqURowsLarge]
-		neg := maskGE(i, q)
-		i -= q & uint32(neg)
-		d := int32(0)
-		p := row[uint(k)%pvqURowsLarge]
-		for p > i {
-			k--
-			d++
-			p = row[uint(k)%pvqURowsLarge]
-		}
-		i -= p
-		y[pos] = (d ^ neg) - neg
-		yy += d * d
-		pos++
+	pos, k, i, yy := kernels.CWRSI(y, k, i, pvqURows, pvqUWide, pvqQuadMaxK)
+	n := len(y) - pos
+	if n == 4 && k > 1 && k <= pvqQuadMaxK {
+		e := pvqQuads[pvqQuadBase[k]+i]
+		y := y[pos:][:4]
+		y[0] = int32(e<<26) >> 26
+		y[1] = int32(e<<20) >> 26
+		y[2] = int32(e<<14) >> 26
+		y[3] = int32(e<<8) >> 26
+		return yy + int32(e>>24)
 	}
 	if n == 3 && k > 1 {
 		// U(3,k) = 2k^2-2k+1 for k > 0, so a square root finds the pulses

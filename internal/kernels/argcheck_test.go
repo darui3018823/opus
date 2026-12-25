@@ -242,3 +242,10 @@ func TestPLCFiltersCheckLengths(t *testing.T) {
 	mustPanic(t, "FIR24 history", func() { FIR24(make([]float32, 16), make([]float32, 39), &c) })
 	mustPanic(t, "IIR24 partial block", func() { IIR24(make([]float32, 6), &c, &h) })
 }
+
+func TestCWRSIChecksDimensions(t *testing.T) {
+	y := make([]int32, 32)
+	mustPanic(t, "CWRSI short y", func() { CWRSI(y[:1], 2, 0, testPVQRows, testPVQWide, 8) })
+	mustPanic(t, "CWRSI wide k", func() { CWRSI(y[:16], 15, 0, testPVQRows, testPVQWide, 8) })
+	mustPanic(t, "CWRSI huge k", func() { CWRSI(y[:4], 255, 0, testPVQRows, testPVQWide, 8) })
+}

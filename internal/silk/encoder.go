@@ -940,8 +940,14 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 	cb := getNLSFCB(e.lpcOrder)
 	var domainConfig []lpcInPreConfig
 	{
-		bootstrap := e.analyzeNLSF(signal, cb, signalType)
-		quantOffset = e.estimateQuantOffsetType(signal, bootstrap.lpcQ12, signalType, pitchLag, pitchGain)
+		// The two functions that take this short-term prediction read it only
+		// if the pitch analysis left no residual, which it does when its
+		// buffers are complete.
+		var bootstrapQ12 []int16
+		if len(e.pitchResidual) < len(e.pitchHist)+e.frameSize+ltpOrder {
+			bootstrapQ12 = e.analyzeNLSF(signal, cb, signalType).lpcQ12
+		}
+		quantOffset = e.estimateQuantOffsetType(signal, bootstrapQ12, signalType, pitchLag, pitchGain)
 		pitchLags := make([]int, e.nSubframes)
 		for sf := range pitchLags {
 			pitchLags[sf] = pitchLag
@@ -951,7 +957,7 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 		if signalType == SignalTypeVoiced {
 			pitchLags = e.reconstructCurrentPitchLags()
 			ltpSum := e.ltpSumLogGainQ7
-			_, _, ltpCoeffsQ14, ltpPredCodGain = e.selectLTPGainsVQWithGain(signal, bootstrap.lpcQ12, pitchLags)
+			_, _, ltpCoeffsQ14, ltpPredCodGain = e.selectLTPGainsVQWithGain(signal, bootstrapQ12, pitchLags)
 			e.ltpSumLogGainQ7 = ltpSum
 		} else {
 			// silk_find_pred_coefs_FLP: an unvoiced frame clears the

@@ -279,8 +279,10 @@ func (e *Encoder) silkNSQDelDec(
 		}
 
 		frameOffset := sf * subframeLen
-		e.silkNSQDelDecScaleStates(x16[frameOffset:frameOffset+subframeLen], xScQ10, sLTP, sLTPQ15,
-			sf, nStates, int32(ltpScaleQ14), gainsQ16, pitchL, signalType, decisionDelay)
+		if gainAdjQ16, changed := e.silkNSQScaleStates(x16[frameOffset:frameOffset+subframeLen], xScQ10, sLTP, sLTPQ15,
+			sf, int32(ltpScaleQ14), gainsQ16, pitchL, signalType, decisionDelay); changed {
+			d.Scale(gainAdjQ16)
+		}
 
 		e.silkNoiseShapeQuantizerDelDec(signalType, xScQ10, pulses, frameOffset,
 			e.nsq.xq, ltpMemLen+frameOffset, sLTPQ15, aQ12, bQ14[:],
@@ -748,73 +750,46 @@ func nsqQuantCandidates(rQ10, offsetQ10, lambdaQ10 int32) (q1Q10, q2Q10, rd1Q10,
 	return
 }
 
-func (e *Encoder) silkNSQDelDecScaleStates(
+// silkNSQScaleStates ports the part of silk_nsq_scale_states and
+// silk_nsq_del_dec_scale_states that they share: the input and the long-term
+// states. If the gain has changed, it returns the factor for the others. Of
+// sLTP_Q15, the last undecided samples are still in the delayed-decision
+// states.
+func (e *Encoder) silkNSQScaleStates(
 	x16 []int16,
 	xScQ10 []int32,
 	sLTP []int16,
 	sLTPQ15 []int32,
 	subfr int,
-	nStatesDelayedDecision int,
 	ltpScaleQ14 int32,
 	gainsQ16 [silkMaxNBSubframes]int32,
 	pitchL [silkMaxNBSubframes]int,
 	signalType int,
-	decisionDelay int,
-) {
-	lag := pitchL[subfr]
-	gain := gainsQ16[subfr]
-	if gain < 1 {
-		gain = 1
-	}
+	undecided int,
+) (gainAdjQ16 int32, changed bool) {
+	gain := max(gainsQ16[subfr], 1)
 	invGainQ31 := silkInverse32VarQ(gain, 47)
-	invGainQ26 := silkRShiftRound(int64(invGainQ31), 5)
-	for i := 0; i < len(x16) && i < len(xScQ10); i++ {
-		xScQ10[i] = silkSMULWW(int32(x16[i]), invGainQ26)
-	}
+	kernels.ScaleInt16Q16(xScQ10, x16, silkRShiftRound(int64(invGainQ31), 5))
+	ltpStart, ltpEnd := max(e.nsq.sLTPBufIdx-pitchL[subfr]-5/2, 0), e.nsq.sLTPBufIdx
+	// After rewhitening the LTP state is not scaled.
 	if e.nsq.rewhiteFlag {
 		if subfr == 0 {
+			// Do LTP downscaling
 			invGainQ31 = silkLSHIFT32(silkSMULWB(invGainQ31, int16(ltpScaleQ14)), 2)
 		}
-		for i := e.nsq.sLTPBufIdx - lag - 5/2; i < e.nsq.sLTPBufIdx; i++ {
-			if i >= 0 && i < len(sLTPQ15) && i < len(sLTP) {
-				sLTPQ15[i] = silkSMULWB(invGainQ31, sLTP[i])
-			}
-		}
+		kernels.ScaleInt16Q16(sLTPQ15[ltpStart:ltpEnd], sLTP[ltpStart:ltpEnd], invGainQ31)
 	}
-	if gainsQ16[subfr] != e.nsq.prevGainQ16 {
-		gainAdjQ16 := silkDIV32VarQ(e.nsq.prevGainQ16, gainsQ16[subfr], 16)
-		for i := e.nsq.sLTPShpBufIdx - silkLTPMemLengthMs*(e.sampleRate/1000); i < e.nsq.sLTPShpBufIdx; i++ {
-			if i >= 0 && i < len(e.nsq.sLTPShpQ14) {
-				e.nsq.sLTPShpQ14[i] = silkSMULWW(gainAdjQ16, e.nsq.sLTPShpQ14[i])
-			}
-		}
-		if signalType == SignalTypeVoiced && !e.nsq.rewhiteFlag {
-			for i := e.nsq.sLTPBufIdx - lag - 5/2; i < e.nsq.sLTPBufIdx-decisionDelay; i++ {
-				if i >= 0 && i < len(sLTPQ15) {
-					sLTPQ15[i] = silkSMULWW(gainAdjQ16, sLTPQ15[i])
-				}
-			}
-		}
-		d := &e.nsqDelDec
-		for k := range d.LFARQ14 {
-			d.LFARQ14[k] = silkSMULWW(gainAdjQ16, d.LFARQ14[k])
-			d.DiffQ14[k] = silkSMULWW(gainAdjQ16, d.DiffQ14[k])
-		}
-		nsqScaleLanes(gainAdjQ16, d.SLPCQ14[:silkMaxLPCOrder])
-		nsqScaleLanes(gainAdjQ16, d.SAR2Q14[:])
-		nsqScaleLanes(gainAdjQ16, d.PredQ15[:])
-		nsqScaleLanes(gainAdjQ16, d.ShapeQ14[:])
-		e.nsq.prevGainQ16 = gainsQ16[subfr]
+	if gainsQ16[subfr] == e.nsq.prevGainQ16 {
+		return 0, false
 	}
-}
-
-// nsqScaleLanes multiplies all rows by a gain in Q16.
-func nsqScaleLanes(gainQ16 int32, rows [][4]int32) {
-	for i := range rows {
-		r := &rows[i]
-		r[0], r[1] = silkSMULWW(gainQ16, r[0]), silkSMULWW(gainQ16, r[1])
-		r[2], r[3] = silkSMULWW(gainQ16, r[2]), silkSMULWW(gainQ16, r[3])
+	gainAdjQ16 = silkDIV32VarQ(e.nsq.prevGainQ16, gainsQ16[subfr], 16)
+	shpEnd := e.nsq.sLTPShpBufIdx
+	kernels.ScaleQ16(e.nsq.sLTPShpQ14[shpEnd-silkLTPMemLengthMs*(e.sampleRate/1000):shpEnd], gainAdjQ16)
+	if ltpEnd -= undecided; signalType == SignalTypeVoiced && !e.nsq.rewhiteFlag && ltpStart < ltpEnd {
+		kernels.ScaleQ16(sLTPQ15[ltpStart:ltpEnd], gainAdjQ16)
 	}
+	e.nsq.prevGainQ16 = gainsQ16[subfr]
+	return gainAdjQ16, true
 }
 
 func int16SliceToInt32(in []int16) []int32 {

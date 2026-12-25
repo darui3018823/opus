@@ -139,7 +139,6 @@ func (s *NSQPlain) Run(n int, c *NSQPlainCall) {
 }
 
 func (s *NSQPlain) runGeneric(n int, c *NSQPlainCall) {
-	mul := func(a, b int32) int32 { return int32((int64(a) * int64(b)) >> 16) }
 	// Coefficients in the order of the buffers
 	var a, ar [16]int32
 	for i, v := range c.AQ12 {
@@ -169,36 +168,36 @@ func (s *NSQPlain) runGeneric(n int, c *NSQPlainCall) {
 		w := (*[16]int32)(s.SLPC[i+nsqPlainPast-16:])
 		lpcPred := lpcHalf
 		if len(c.AQ12) > 10 {
-			lpcPred += mul(w[0], a[0]) + mul(w[1], a[1]) + mul(w[2], a[2]) +
-				mul(w[3], a[3]) + mul(w[4], a[4]) + mul(w[5], a[5])
+			lpcPred += smulww(w[0], a[0]) + smulww(w[1], a[1]) + smulww(w[2], a[2]) +
+				smulww(w[3], a[3]) + smulww(w[4], a[4]) + smulww(w[5], a[5])
 		}
-		lpcPred += mul(w[6], a[6]) + mul(w[7], a[7]) + mul(w[8], a[8]) + mul(w[9], a[9]) + mul(w[10], a[10]) +
-			mul(w[11], a[11]) + mul(w[12], a[12]) + mul(w[13], a[13]) + mul(w[14], a[14]) + mul(w[15], a[15])
+		lpcPred += smulww(w[6], a[6]) + smulww(w[7], a[7]) + smulww(w[8], a[8]) + smulww(w[9], a[9]) + smulww(w[10], a[10]) +
+			smulww(w[11], a[11]) + smulww(w[12], a[12]) + smulww(w[13], a[13]) + smulww(w[14], a[14]) + smulww(w[15], a[15])
 
 		w = (*[16]int32)(s.Diff[i+nsqPlainPast-16:])
 		nAR := arHalf
 		if len(c.ARQ13) > 14 {
-			nAR += mul(w[0], ar[0]) + mul(w[1], ar[1])
+			nAR += smulww(w[0], ar[0]) + smulww(w[1], ar[1])
 		}
 		if len(c.ARQ13) > 12 {
-			nAR += mul(w[2], ar[2]) + mul(w[3], ar[3])
+			nAR += smulww(w[2], ar[2]) + smulww(w[3], ar[3])
 		}
-		nAR += mul(w[4], ar[4]) + mul(w[5], ar[5]) + mul(w[6], ar[6]) + mul(w[7], ar[7]) + mul(w[8], ar[8]) +
-			mul(w[9], ar[9]) + mul(w[10], ar[10]) + mul(w[11], ar[11]) + mul(w[12], ar[12]) + mul(w[13], ar[13]) +
-			mul(w[14], ar[14]) + mul(w[15], ar[15])
-		nAR = nAR<<1 + mul(lfAR, tilt)
-		nLF := mul(lastShp, lfLo) + mul(lfAR, lfHi)
+		nAR += smulww(w[4], ar[4]) + smulww(w[5], ar[5]) + smulww(w[6], ar[6]) + smulww(w[7], ar[7]) + smulww(w[8], ar[8]) +
+			smulww(w[9], ar[9]) + smulww(w[10], ar[10]) + smulww(w[11], ar[11]) + smulww(w[12], ar[12]) + smulww(w[13], ar[13]) +
+			smulww(w[14], ar[14]) + smulww(w[15], ar[15])
+		nAR = nAR<<1 + smulww(lfAR, tilt)
+		nLF := smulww(lastShp, lfLo) + smulww(lfAR, lfHi)
 
 		var ltp int32 // LTP_pred_Q13
 		if predLag != nil {
 			p := (*[5]int32)(predLag[i:])
-			ltp = 2 + mul(p[4], int32(c.BQ14[0])) + mul(p[3], int32(c.BQ14[1])) + mul(p[2], int32(c.BQ14[2])) +
-				mul(p[1], int32(c.BQ14[3])) + mul(p[0], int32(c.BQ14[4]))
+			ltp = 2 + smulww(p[4], int32(c.BQ14[0])) + smulww(p[3], int32(c.BQ14[1])) + smulww(p[2], int32(c.BQ14[2])) +
+				smulww(p[1], int32(c.BQ14[3])) + smulww(p[0], int32(c.BQ14[4]))
 		}
 		t := lpcPred<<2 - nAR - nLF
 		if shpLag != nil {
 			p := (*[3]int32)(shpLag[i:])
-			nLTP := mul(addSat32(p[2], p[0]), harmLo) + mul(p[1], harmHi)
+			nLTP := smulww(addSat32(p[2], p[0]), harmLo) + smulww(p[1], harmHi)
 			t = int32((int64(ltp-nLTP<<1+t<<1) + 4) >> 3)
 		} else {
 			t = int32((int64(t) + 2) >> 2)
@@ -227,18 +226,22 @@ func (s *NSQPlain) runGeneric(n int, c *NSQPlainCall) {
 		s.Diff[i+nsqPlainPast] = diff
 		shp[i] = lastShp
 		pred[i] = exc << 1
-		out := (mul64(xqQ14, c.GainQ10)>>7 + 1) >> 1
+		out := (smulww(xqQ14, c.GainQ10)>>7 + 1) >> 1
 		xq[i] = int16(min(max(out, -1<<15), 1<<15-1))
 	}
 	s.Seed, s.LFAR = seed, lfAR
 }
-
-// mul64 is silk_SMULWW.
-func mul64(a, b int32) int32 { return int32((int64(a) * int64(b)) >> 16) }
 
 // Next moves the last 16 samples of the first n of SLPC and Diff to the
 // front, for the next subframe.
 func (s *NSQPlain) Next(n int) {
 	copy(s.SLPC[:nsqPlainPast], s.SLPC[n:n+nsqPlainPast])
 	copy(s.Diff[:nsqPlainPast], s.Diff[n:n+nsqPlainPast])
+}
+
+// Scale multiplies the states by a gain in Q16.
+func (s *NSQPlain) Scale(gain int32) {
+	s.LFAR = smulww(s.LFAR, gain)
+	ScaleQ16(s.SLPC[:nsqPlainPast], gain)
+	ScaleQ16(s.Diff[:nsqPlainPast], gain)
 }

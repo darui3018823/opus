@@ -98,8 +98,13 @@ func (e *Encoder) silkNSQPlain(
 		}
 
 		frameOffset := sf * subframeLen
-		e.silkNSQScaleStates(x16[frameOffset:frameOffset+subframeLen], q, sLTP, sLTPQ15,
-			sf, int32(ltpScaleQ14), gainsQ16, pitchL, signalType)
+		if gainAdjQ16, changed := e.silkNSQScaleStates(x16[frameOffset:frameOffset+subframeLen], q.X[:], sLTP, sLTPQ15,
+			sf, int32(ltpScaleQ14), gainsQ16, pitchL, signalType, 0); changed {
+			q.Scale(gainAdjQ16)
+			// The entries past the order need it; the others are replaced at
+			// the end of the frame.
+			kernels.ScaleQ16(e.nsq.sAR2Q14[:], gainAdjQ16)
+		}
 
 		q.Run(subframeLen, &kernels.NSQPlainCall{
 			Pulses:  pulses[frameOffset:],
@@ -137,72 +142,4 @@ func (e *Encoder) silkNSQPlain(
 	e.nsqSeed = seed
 	e.syncLegacyNSQState()
 	return pulses
-}
-
-// silkNSQScaleStates ports silk_nsq_scale_states.
-func (e *Encoder) silkNSQScaleStates(
-	x16 []int16,
-	q *kernels.NSQPlain,
-	sLTP []int16,
-	sLTPQ15 []int32,
-	subfr int,
-	ltpScaleQ14 int32,
-	gainsQ16 [silkMaxNBSubframes]int32,
-	pitchL [silkMaxNBSubframes]int,
-	signalType int,
-) {
-	lag := pitchL[subfr]
-	gain := gainsQ16[subfr]
-	if gain < 1 {
-		gain = 1
-	}
-	invGainQ31 := silkInverse32VarQ(gain, 47)
-	// Scale input
-	invGainQ26 := silkRShiftRound(int64(invGainQ31), 5)
-	for i := range min(len(x16), len(q.X)) {
-		q.X[i] = silkSMULWW(int32(x16[i]), invGainQ26)
-	}
-	// After rewhitening the LTP state is un-scaled, so scale with inv_gain_Q16
-	if e.nsq.rewhiteFlag {
-		if subfr == 0 {
-			// Do LTP downscaling
-			invGainQ31 = silkLSHIFT32(silkSMULWB(invGainQ31, int16(ltpScaleQ14)), 2)
-		}
-		for i := e.nsq.sLTPBufIdx - lag - 5/2; i < e.nsq.sLTPBufIdx; i++ {
-			if i >= 0 && i < len(sLTPQ15) && i < len(sLTP) {
-				sLTPQ15[i] = silkSMULWB(invGainQ31, sLTP[i])
-			}
-		}
-	}
-	// Adjust for changing gain
-	if gainsQ16[subfr] != e.nsq.prevGainQ16 {
-		gainAdjQ16 := silkDIV32VarQ(e.nsq.prevGainQ16, gainsQ16[subfr], 16)
-		// Scale long-term shaping state
-		for i := e.nsq.sLTPShpBufIdx - silkLTPMemLengthMs*(e.sampleRate/1000); i < e.nsq.sLTPShpBufIdx; i++ {
-			if i >= 0 && i < len(e.nsq.sLTPShpQ14) {
-				e.nsq.sLTPShpQ14[i] = silkSMULWW(gainAdjQ16, e.nsq.sLTPShpQ14[i])
-			}
-		}
-		// Scale long-term prediction state
-		if signalType == SignalTypeVoiced && !e.nsq.rewhiteFlag {
-			for i := e.nsq.sLTPBufIdx - lag - 5/2; i < e.nsq.sLTPBufIdx; i++ {
-				if i >= 0 && i < len(sLTPQ15) {
-					sLTPQ15[i] = silkSMULWW(gainAdjQ16, sLTPQ15[i])
-				}
-			}
-		}
-		q.LFAR = silkSMULWW(gainAdjQ16, q.LFAR)
-		// Scale short-term prediction and shaping states
-		past := len(q.SLPC) - len(q.X)
-		for i := range past {
-			q.SLPC[i] = silkSMULWW(gainAdjQ16, q.SLPC[i])
-			q.Diff[i] = silkSMULWW(gainAdjQ16, q.Diff[i])
-		}
-		// For the entries past the order; the others are replaced at the end.
-		for i := range e.nsq.sAR2Q14 {
-			e.nsq.sAR2Q14[i] = silkSMULWW(gainAdjQ16, e.nsq.sAR2Q14[i])
-		}
-		// Save inverse gain
-		e.nsq.prevGainQ16 = gainsQ16[subfr]
-	}
 }

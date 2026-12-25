@@ -126,7 +126,7 @@ var floatChecks = []kernelCheck{
 }
 
 var fixedChecks = []kernelCheck{
-	checkDecimateFold, checkPolyQ16,
+	checkDecimateFold, checkPolyQ16, checkScaleQ16,
 	func(t *testing.T, r *rand.Rand, _ int) { checkNLSFSearch(t, r.Intn) },
 	func(t *testing.T, r *rand.Rand, _ int) { checkNSQDelDec(t, r) },
 	func(t *testing.T, r *rand.Rand, _ int) { checkNSQPlain(t, r) },

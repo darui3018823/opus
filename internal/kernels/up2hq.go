@@ -23,6 +23,23 @@ func Up2HQ(dst, in []int16, s *[6]int32) {
 	up2HQGeneric(dst[2*done:], in[done:], s)
 }
 
+// Up2HQ2 runs Up2HQ on two independent channels of equal length at once,
+// matching separate calls Up2HQ(dst0, in0, s0) and Up2HQ(dst1, in1, s1).
+func Up2HQ2(dst0, dst1, in0, in1 []int16, s0, s1 *[6]int32) {
+	n := len(in0)
+	if len(in1) < n || len(dst0) < 2*n || len(dst1) < 2*n {
+		panic("kernels: Up2HQ2 short buffer")
+	}
+	in1 = in1[:n]
+	dst0 = dst0[:2*n]
+	dst1 = dst1[:2*n]
+	done := up2HQ2Arch(dst0, dst1, in0, in1, s0, s1)
+	if done < n {
+		up2HQGeneric(dst0[2*done:], in0[done:], s0)
+		up2HQGeneric(dst1[2*done:], in1[done:], s1)
+	}
+}
+
 func up2HQGeneric(dst, in []int16, s *[6]int32) {
 	s0, s1, s2 := int64(s[0]), int64(s[1]), int64(s[2])
 	s3, s4, s5 := int64(s[3]), int64(s[4]), int64(s[5])

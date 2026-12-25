@@ -4969,9 +4969,10 @@ func (d *Decoder) resampleSILKPlanes(pcm []int16, nFrames, pktChannels int, ster
 		// Internal stereo: L through channel 0, R through channel 1, per frame.
 		for f := 0; f < nFrames; f++ {
 			frame := pcm[2*f*frameLen : 2*(f+1)*frameLen]
-			outL = rs0.ProcessAppend(outL, frame[:frameLen])
 			if rs1 != nil {
-				outR = rs1.ProcessAppend(outR, frame[frameLen:])
+				outL, outR = silk.ProcessAppendStereo(rs0, rs1, outL, outR, frame[:frameLen], frame[frameLen:])
+			} else {
+				outL = rs0.ProcessAppend(outL, frame[:frameLen])
 			}
 		}
 		if len(outR) != len(outL) {

@@ -79,3 +79,95 @@ up2loop:
 	VPEXTRD   $2, X3, 20(R8)
 	VZEROUPPER
 	RET
+
+// SECTION2 runs one all-pass section on two stereo channels (4 lanes in YMM).
+#define SECTION2(x, s, c, out) \
+	VPSUBD  s, x, Y8     \
+	VPMULDQ c, Y8, Y8    \
+	VPSRLQ  $16, Y8, Y8  \
+	VPADDD  Y8, s, out   \
+	VPADDD  Y8, x, s
+
+// SAMPLE2 upsamples lane sel of Y0 on both channels in parallel.
+#define SAMPLE2(sel, out) \
+	VPSHUFD  $sel, Y0, Y9       \
+	SECTION2(Y9, Y1, Y4, Y10)   \
+	SECTION2(Y10, Y2, Y5, Y11)  \
+	SECTION2(Y11, Y3, Y6, out)
+
+// func up2HQ2AVX2(dst0, dst1, in0, in1 *int16, s0, s1 *[6]int32, n int)
+TEXT ·up2HQ2AVX2(SB), NOSPLIT, $0-56
+	MOVQ          dst0+0(FP), DI
+	MOVQ          dst1+8(FP), R8
+	MOVQ          in0+16(FP), SI
+	MOVQ          in1+24(FP), R9
+	MOVQ          s0+32(FP), R10
+	MOVQ          s1+40(FP), R11
+	MOVQ          n+48(FP), CX
+	VBROADCASTI128 up2HQC0<>(SB), Y4
+	VBROADCASTI128 up2HQC1<>(SB), Y5
+	VBROADCASTI128 up2HQC2<>(SB), Y6
+	VBROADCASTI128 up2HQRound<>(SB), Y7
+
+	// Pack s0 into low 128 bits and s1 into high 128 bits of Y1, Y2, Y3.
+	VMOVDQU      0(R10), X0
+	VMOVDQU      8(R10), X12
+	VPSHUFD      $0xCC, X0, X1
+	VPSHUFD      $0xD8, X1, X1
+	VSHUFPS      $0xA5, X12, X0, X2
+	VPSHUFD      $0xF0, X12, X3
+
+	VMOVDQU      0(R11), X0
+	VMOVDQU      8(R11), X12
+	VPSHUFD      $0xCC, X0, X13
+	VPSHUFD      $0xD8, X13, X13
+	VSHUFPS      $0xA5, X12, X0, X14
+	VPSHUFD      $0xF0, X12, X15
+
+	VINSERTI128  $1, X13, Y1, Y1
+	VINSERTI128  $1, X14, Y2, Y2
+	VINSERTI128  $1, X15, Y3, Y3
+
+up2loop2:
+	VPMOVSXWD    (SI), X0
+	VPMOVSXWD    (R9), X8
+	VINSERTI128  $1, X8, Y0, Y0
+	VPSLLD       $10, Y0, Y0
+	SAMPLE2(0x00, Y12)
+	SAMPLE2(0x55, Y13)
+	SAMPLE2(0xAA, Y14)
+	SAMPLE2(0xFF, Y15)
+	VSHUFPS      $0x88, Y13, Y12, Y12
+	VSHUFPS      $0x88, Y15, Y14, Y14
+	VPADDD       Y7, Y12, Y12
+	VPADDD       Y7, Y14, Y14
+	VPSRAD       $10, Y12, Y12
+	VPSRAD       $10, Y14, Y14
+	VPACKSSDW    Y14, Y12, Y12
+	VMOVDQU      X12, (DI)
+	VEXTRACTI128 $1, Y12, (R8)
+	ADDQ         $8, SI
+	ADDQ         $8, R9
+	ADDQ         $16, DI
+	ADDQ         $16, R8
+	SUBQ         $4, CX
+	JNE          up2loop2
+
+	VMOVD        X1, 0(R10)
+	VPEXTRD      $2, X1, 12(R10)
+	VMOVD        X2, 4(R10)
+	VPEXTRD      $2, X2, 16(R10)
+	VMOVD        X3, 8(R10)
+	VPEXTRD      $2, X3, 20(R10)
+
+	VEXTRACTI128 $1, Y1, X1
+	VEXTRACTI128 $1, Y2, X2
+	VEXTRACTI128 $1, Y3, X3
+	VMOVD        X1, 0(R11)
+	VPEXTRD      $2, X1, 12(R11)
+	VMOVD        X2, 4(R11)
+	VPEXTRD      $2, X2, 16(R11)
+	VMOVD        X3, 8(R11)
+	VPEXTRD      $2, X3, 20(R11)
+	VZEROUPPER
+	RET

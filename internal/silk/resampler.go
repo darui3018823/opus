@@ -350,6 +350,88 @@ func (s *Resampler) iirFIR(out []int16, in []int16) []int16 {
 	return out
 }
 
+// ProcessAppendStereo resamples two stereo channels through s0 and s1 at once,
+// matching separate calls s0.ProcessAppend(dst0, in0) and s1.ProcessAppend(dst1, in1)
+// while running their Up2HQ all-pass chains side by side.
+func ProcessAppendStereo(s0, s1 *Resampler, dst0, dst1, in0, in1 []int16) ([]int16, []int16) {
+	if s0 == nil || s1 == nil || len(in0) != len(in1) || len(in0) < s0.fsInKHz ||
+		s0.fsInKHz != s1.fsInKHz || s0.inputDelay != s1.inputDelay ||
+		s0.resamplerFunction != s1.resamplerFunction ||
+		s0.batchSize != s1.batchSize || s0.invRatioQ16 != s1.invRatioQ16 ||
+		(s0.resamplerFunction != useResamplerUp2HQ && s0.resamplerFunction != useResamplerIIRFIR) {
+		return s0.ProcessAppend(dst0, in0), s1.ProcessAppend(dst1, in1)
+	}
+
+	inLen := len(in0)
+	nSamples := s0.fsInKHz - s0.inputDelay
+	copy(s0.delayBuf[s0.inputDelay:s0.fsInKHz], in0[:nSamples])
+	copy(s1.delayBuf[s1.inputDelay:s1.fsInKHz], in1[:nSamples])
+	secondEnd := inLen - s0.inputDelay
+
+	out0, out1 := dst0, dst1
+	switch s0.resamplerFunction {
+	case useResamplerUp2HQ:
+		out0, out1 = up2HQStereo(s0, s1, out0, out1, s0.delayBuf[:s0.fsInKHz], s1.delayBuf[:s1.fsInKHz])
+		out0, out1 = up2HQStereo(s0, s1, out0, out1, in0[nSamples:secondEnd], in1[nSamples:secondEnd])
+	case useResamplerIIRFIR:
+		out0, out1 = iirFIRStereo(s0, s1, out0, out1, s0.delayBuf[:s0.fsInKHz], s1.delayBuf[:s1.fsInKHz])
+		out0, out1 = iirFIRStereo(s0, s1, out0, out1, in0[nSamples:secondEnd], in1[nSamples:secondEnd])
+	}
+
+	copy(s0.delayBuf[:s0.inputDelay], in0[inLen-s0.inputDelay:inLen])
+	copy(s1.delayBuf[:s1.inputDelay], in1[inLen-s1.inputDelay:inLen])
+	return out0, out1
+}
+
+func up2HQStereo(s0, s1 *Resampler, out0, out1, in0, in1 []int16) ([]int16, []int16) {
+	n0, n1 := len(out0), len(out1)
+	k := 2 * len(in0)
+	out0 = slices.Grow(out0, k)[:n0+k]
+	out1 = slices.Grow(out1, k)[:n1+k]
+	kernels.Up2HQ2(out0[n0:n0+k], out1[n1:n1+k], in0, in1, &s0.sIIR, &s1.sIIR)
+	return out0, out1
+}
+
+func iirFIRStereo(s0, s1 *Resampler, out0, out1, in0, in1 []int16) ([]int16, []int16) {
+	inLen := len(in0)
+	need := 2*s0.batchSize + resamplerOrderFIR12
+	if len(s0.iirBuf) != need {
+		s0.iirBuf = make([]int16, need)
+	}
+	if len(s1.iirBuf) != need || (need > 0 && &s0.iirBuf[0] == &s1.iirBuf[0]) {
+		s1.iirBuf = make([]int16, need)
+	}
+	buf0, buf1 := s0.iirBuf, s1.iirBuf
+	copy(buf0[:resamplerOrderFIR12], s0.sFIR16[:resamplerOrderFIR12])
+	copy(buf1[:resamplerOrderFIR12], s1.sFIR16[:resamplerOrderFIR12])
+
+	idxInc := s0.invRatioQ16
+	nSamplesIn := 0
+	inOff := 0
+	for {
+		nSamplesIn = inLen
+		if nSamplesIn > s0.batchSize {
+			nSamplesIn = s0.batchSize
+		}
+		kernels.Up2HQ2(buf0[resamplerOrderFIR12:], buf1[resamplerOrderFIR12:],
+			in0[inOff:inOff+nSamplesIn], in1[inOff:inOff+nSamplesIn], &s0.sIIR, &s1.sIIR)
+		maxIndexQ16 := int32(nSamplesIn) << (16 + 1)
+		out0 = iirFIRInterpol(out0, buf0, maxIndexQ16, idxInc)
+		out1 = iirFIRInterpol(out1, buf1, maxIndexQ16, idxInc)
+		inOff += nSamplesIn
+		inLen -= nSamplesIn
+		if inLen > 0 {
+			copy(buf0[:resamplerOrderFIR12], buf0[nSamplesIn<<1:nSamplesIn<<1+resamplerOrderFIR12])
+			copy(buf1[:resamplerOrderFIR12], buf1[nSamplesIn<<1:nSamplesIn<<1+resamplerOrderFIR12])
+		} else {
+			break
+		}
+	}
+	copy(s0.sFIR16[:resamplerOrderFIR12], buf0[nSamplesIn<<1:nSamplesIn<<1+resamplerOrderFIR12])
+	copy(s1.sFIR16[:resamplerOrderFIR12], buf1[nSamplesIn<<1:nSamplesIn<<1+resamplerOrderFIR12])
+	return out0, out1
+}
+
 // silkResamplerFIR8Table lays silkResamplerFracFIR12 out per phase in
 // buffer order: taps 0-3 from row t, taps 4-7 from row 11-t reversed.
 var silkResamplerFIR8Table = func() (t kernels.FIR8Table) {

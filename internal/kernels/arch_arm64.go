@@ -53,6 +53,8 @@ func gainToInt16Arch(dst []int16, src []int32, gainQ10 int32) int { return 0 }
 
 func up2HQArch(dst, in []int16, s *[6]int32) int { return 0 }
 
+func up2HQ2Arch(dst0, dst1, in0, in1 []int16, s0, s1 *[6]int32) int { return 0 }
+
 func silkExcitationArch(exc []int32, pulses []int16, offsetQ14 int32, seed *int32) int { return 0 }
 
 func stereoMSToLRArch(left, right, mid, side []int16, predQ13, deltaQ13 *[2]int32) int { return 0 }

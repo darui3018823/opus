@@ -212,6 +212,7 @@ func (d *Decoder) prefilterAndFoldCarry(c int) {
 // concealed frame, from the noise-based PLC (after a long loss, for hybrid
 // frames and until two packets arrived) or the pitch-based extrapolation.
 func (d *Decoder) decodeLoss() []float32 {
+	d.twins = false
 	N := d.mode.FrameSize
 	C := d.mode.Channels
 	lm := d.mode.LM

@@ -89,3 +89,21 @@ func BenchmarkDeemphasis2(b *testing.B) {
 		})
 	}
 }
+
+func TestEqualBits(t *testing.T) {
+	nan, zero := float32(math.NaN()), float32(0)
+	for _, c := range []struct {
+		a, b []float32
+		want bool
+	}{
+		{nil, []float32{}, true},
+		{[]float32{1, nan}, []float32{1, nan}, true},
+		{[]float32{1, zero}, []float32{1, float32(math.Copysign(0, -1))}, false},
+		{[]float32{1, 2}, []float32{1, 3}, false},
+		{[]float32{1, 2}, []float32{1}, false},
+	} {
+		if got := EqualBits(c.a, c.b); got != c.want {
+			t.Errorf("EqualBits(%v, %v) = %v", c.a, c.b, got)
+		}
+	}
+}

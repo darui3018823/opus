@@ -99,6 +99,9 @@ type Decoder struct {
 	// Post-filter and synthesis memory (one per channel)
 	postFilter []*PostFilter
 	preemphMem []float32
+	// twins is set while both post-filters are known to be equal. Whatever
+	// changes one of them outside a decoded mono frame must clear it.
+	twins bool
 
 	// lastFinalRange is the range coder rng after the last Decode call.
 	lastFinalRange uint32
@@ -474,7 +477,17 @@ func (d *Decoder) decodeCELTRange(dec *entcode.Decoder, totalBytes, start, end i
 		pfGain = 0
 		pfTapset = 0
 	}
+	// The two outputs of a mono stream differ only by what an earlier stereo
+	// frame or a loss has left in their synthesis memories. Once these are
+	// the same, so is everything computed from them.
+	twins := ch == 1 && cc == 2 && !d.prefilterAndFold && d.synthesisStageHook == nil &&
+		(d.twins || d.postFilter[0].equal(d.postFilter[1]))
+	d.twins = twins
 	for c := 0; c < cc; c++ {
+		if c == 1 && twins {
+			d.postFilter[1].follow(d.postFilter[0], frameSize)
+			break
+		}
 		if d.prefilterAndFold {
 			d.prefilterAndFoldCarry(c)
 		}
@@ -648,6 +661,7 @@ func (d *Decoder) CopyStateFrom(src *Decoder) {
 	}
 	copy(d.backgroundLogE, src.backgroundLogE)
 
+	d.twins = false
 	for c := range d.postFilter {
 		sc := c
 		if sc >= len(src.postFilter) {
@@ -1085,6 +1099,7 @@ func (d *Decoder) Reset() {
 	}
 
 	// Reset the post-filters and the synthesis memory
+	d.twins = false
 	for _, pf := range d.postFilter {
 		pf.Reset()
 	}

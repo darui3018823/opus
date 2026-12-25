@@ -1,0 +1,206 @@
+//go:build arm64 && go1.27 && !purego
+
+#include "textflag.h"
+
+DATA up2HQCoefsNEON<>+0(SB)/4, $1746
+DATA up2HQCoefsNEON<>+4(SB)/4, $6854
+DATA up2HQCoefsNEON<>+8(SB)/4, $1746
+DATA up2HQCoefsNEON<>+12(SB)/4, $6854
+DATA up2HQCoefsNEON<>+16(SB)/4, $14986
+DATA up2HQCoefsNEON<>+20(SB)/4, $25769
+DATA up2HQCoefsNEON<>+24(SB)/4, $14986
+DATA up2HQCoefsNEON<>+28(SB)/4, $25769
+DATA up2HQCoefsNEON<>+32(SB)/4, $39083
+DATA up2HQCoefsNEON<>+36(SB)/4, $55542
+DATA up2HQCoefsNEON<>+40(SB)/4, $39083
+DATA up2HQCoefsNEON<>+44(SB)/4, $55542
+GLOBL up2HQCoefsNEON<>(SB), RODATA|NOPTR, $48
+
+// func up2HQNEON(dst, in *int16, n int, s *[6]int32)
+// Runs the even and odd 3-section all-pass chains in parallel in V.S2.
+TEXT ·up2HQNEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD in+8(FP), R1
+	MOVD n+16(FP), R2
+	MOVD s+24(FP), R3
+
+	MOVD $up2HQCoefsNEON<>(SB), R4
+	VLD1 (R4), [V10.S4, V11.S4, V12.S4]
+
+	// Load state: V0=[s0,s3], V1=[s1,s4], V2=[s2,s5].
+	MOVW 0(R3), R5
+	MOVW 12(R3), R6
+	VMOV R5, V0.S[0]
+	VMOV R6, V0.S[1]
+	MOVW 4(R3), R5
+	MOVW 16(R3), R6
+	VMOV R5, V1.S[0]
+	VMOV R6, V1.S[1]
+	MOVW 8(R3), R5
+	MOVW 20(R3), R6
+	VMOV R5, V2.S[0]
+	VMOV R6, V2.S[1]
+
+loop:
+	MOVH.P 2(R1), R5
+	LSL    $10, R5, R5
+	VDUP   R5, V3.S2
+
+	// Section 0
+	VSUB   V0.S2, V3.S2, V4.S2
+	VSMULL V10.S2, V4.S2, V5.D2
+	VSHRN  $16, V5.D2, V4.S2
+	VADD   V4.S2, V0.S2, V6.S2
+	VADD   V4.S2, V3.S2, V0.S2
+
+	// Section 1
+	VSUB   V1.S2, V6.S2, V4.S2
+	VSMULL V11.S2, V4.S2, V5.D2
+	VSHRN  $16, V5.D2, V4.S2
+	VADD   V4.S2, V1.S2, V7.S2
+	VADD   V4.S2, V6.S2, V1.S2
+
+	// Section 2
+	VSUB   V2.S2, V7.S2, V4.S2
+	VSMULL V12.S2, V4.S2, V5.D2
+	VSHRN  $16, V5.D2, V4.S2
+	VADD   V4.S2, V2.S2, V6.S2
+	VADD   V4.S2, V7.S2, V2.S2
+
+	VSRSHR $10, V6.S2, V6.S2
+	VSQXTN V6.S4, V6.H4
+	VMOV   V6.S[0], R6
+	MOVW.P R6, 4(R0)
+
+	SUBS $1, R2
+	BNE  loop
+
+	VMOV V0.S[0], R5
+	VMOV V0.S[1], R6
+	MOVW R5, 0(R3)
+	MOVW R6, 12(R3)
+	VMOV V1.S[0], R5
+	VMOV V1.S[1], R6
+	MOVW R5, 4(R3)
+	MOVW R6, 16(R3)
+	VMOV V2.S[0], R5
+	VMOV V2.S[1], R6
+	MOVW R5, 8(R3)
+	MOVW R6, 20(R3)
+	RET
+
+// func up2HQ2NEON(dst0, dst1, in0, in1 *int16, n int, s0, s1 *[6]int32)
+// Runs both channels (4 all-pass chains: [L_even, L_odd, R_even, R_odd]) in V.S4.
+TEXT ·up2HQ2NEON(SB), NOSPLIT, $0-56
+	MOVD dst0+0(FP), R0
+	MOVD dst1+8(FP), R1
+	MOVD in0+16(FP), R2
+	MOVD in1+24(FP), R3
+	MOVD n+32(FP), R4
+	MOVD s0+40(FP), R5
+	MOVD s1+48(FP), R6
+
+	MOVD $up2HQCoefsNEON<>(SB), R7
+	VLD1 (R7), [V10.S4, V11.S4, V12.S4]
+
+	// Load state: V0=[s0[0],s0[3],s1[0],s1[3]], V1=[s0[1],s0[4],s1[1],s1[4]], V2=[s0[2],s0[5],s1[2],s1[5]].
+	MOVW 0(R5), R8
+	MOVW 12(R5), R9
+	MOVW 0(R6), R10
+	MOVW 12(R6), R11
+	VMOV R8, V0.S[0]
+	VMOV R9, V0.S[1]
+	VMOV R10, V0.S[2]
+	VMOV R11, V0.S[3]
+
+	MOVW 4(R5), R8
+	MOVW 16(R5), R9
+	MOVW 4(R6), R10
+	MOVW 16(R6), R11
+	VMOV R8, V1.S[0]
+	VMOV R9, V1.S[1]
+	VMOV R10, V1.S[2]
+	VMOV R11, V1.S[3]
+
+	MOVW 8(R5), R8
+	MOVW 20(R5), R9
+	MOVW 8(R6), R10
+	MOVW 20(R6), R11
+	VMOV R8, V2.S[0]
+	VMOV R9, V2.S[1]
+	VMOV R10, V2.S[2]
+	VMOV R11, V2.S[3]
+
+loop2:
+	MOVH.P 2(R2), R8
+	MOVH.P 2(R3), R9
+	LSL    $10, R8, R8
+	LSL    $10, R9, R9
+	VDUP   R8, V3.S4
+	VDUP   R9, V13.S4
+	VZIP1  V13.D2, V3.D2, V3.D2
+
+	// Section 0
+	VSUB    V0.S4, V3.S4, V4.S4
+	VSMULL  V10.S2, V4.S2, V5.D2
+	VSMULL2 V10.S4, V4.S4, V8.D2
+	VSHRN   $16, V5.D2, V4.S2
+	VSHRN2  $16, V8.D2, V4.S4
+	VADD    V4.S4, V0.S4, V6.S4
+	VADD    V4.S4, V3.S4, V0.S4
+
+	// Section 1
+	VSUB    V1.S4, V6.S4, V4.S4
+	VSMULL  V11.S2, V4.S2, V5.D2
+	VSMULL2 V11.S4, V4.S4, V8.D2
+	VSHRN   $16, V5.D2, V4.S2
+	VSHRN2  $16, V8.D2, V4.S4
+	VADD    V4.S4, V1.S4, V7.S4
+	VADD    V4.S4, V6.S4, V1.S4
+
+	// Section 2
+	VSUB    V2.S4, V7.S4, V4.S4
+	VSMULL  V12.S2, V4.S2, V5.D2
+	VSMULL2 V12.S4, V4.S4, V8.D2
+	VSHRN   $16, V5.D2, V4.S2
+	VSHRN2  $16, V8.D2, V4.S4
+	VADD    V4.S4, V2.S4, V6.S4
+	VADD    V4.S4, V7.S4, V2.S4
+
+	VSRSHR $10, V6.S4, V6.S4
+	VSQXTN V6.S4, V6.H4
+	VMOV   V6.S[0], R8
+	VMOV   V6.S[1], R9
+	MOVW.P R8, 4(R0)
+	MOVW.P R9, 4(R1)
+
+	SUBS $1, R4
+	BNE  loop2
+
+	VMOV V0.S[0], R8
+	VMOV V0.S[1], R9
+	VMOV V0.S[2], R10
+	VMOV V0.S[3], R11
+	MOVW R8, 0(R5)
+	MOVW R9, 12(R5)
+	MOVW R10, 0(R6)
+	MOVW R11, 12(R6)
+
+	VMOV V1.S[0], R8
+	VMOV V1.S[1], R9
+	VMOV V1.S[2], R10
+	VMOV V1.S[3], R11
+	MOVW R8, 4(R5)
+	MOVW R9, 16(R5)
+	MOVW R10, 4(R6)
+	MOVW R11, 16(R6)
+
+	VMOV V2.S[0], R8
+	VMOV V2.S[1], R9
+	VMOV V2.S[2], R10
+	VMOV V2.S[3], R11
+	MOVW R8, 8(R5)
+	MOVW R9, 20(R5)
+	MOVW R10, 8(R6)
+	MOVW R11, 20(R6)
+	RET

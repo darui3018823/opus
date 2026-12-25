@@ -182,7 +182,7 @@ func expRotationAdjacent(X []float32, c, s float32) {
 // expRotationAdjacent2 is expRotationAdjacent on two vectors of the same
 // length. Their rotations are independent, so running both side by side
 // takes little longer than one.
-func expRotationAdjacent2(X, Y []float32, c, s float32) {
+func expRotationAdjacent2(X, Y []float32, cx, sx, cy, sy float32) {
 	n := len(X)
 	if n < 2 {
 		return
@@ -191,19 +191,19 @@ func expRotationAdjacent2(X, Y []float32, c, s float32) {
 	x1, y1 := X[0], Y[0]
 	for i := 1; i < len(X); i++ {
 		x2, y2 := X[i], Y[i]
-		X[i-1] = float32(c*x1) - float32(s*x2)
-		Y[i-1] = float32(c*y1) - float32(s*y2)
-		x1 = float32(c*x2) + float32(s*x1)
-		y1 = float32(c*y2) + float32(s*y1)
+		X[i-1] = float32(cx*x1) - float32(sx*x2)
+		Y[i-1] = float32(cy*y1) - float32(sy*y2)
+		x1 = float32(cx*x2) + float32(sx*x1)
+		y1 = float32(cy*y2) + float32(sy*y1)
 	}
 	X[n-1], Y[n-1] = x1, y1
 	x2, y2 := X[n-2], Y[n-2]
 	for i := n - 2; i > 0; i-- {
 		x1, y1 := X[i-1], Y[i-1]
-		X[i] = float32(c*x2) + float32(s*x1)
-		Y[i] = float32(c*y2) + float32(s*y1)
-		x2 = float32(c*x1) - float32(s*x2)
-		y2 = float32(c*y1) - float32(s*y2)
+		X[i] = float32(cx*x2) + float32(sx*x1)
+		Y[i] = float32(cy*y2) + float32(sy*y1)
+		x2 = float32(cx*x1) - float32(sx*x2)
+		y2 = float32(cy*y1) - float32(sy*y2)
 	}
 	X[0], Y[0] = x2, y2
 }
@@ -272,7 +272,7 @@ func expRotation(X []float32, length, dir, stride, k, spread int, rc *rotationCa
 	}
 	i := 0
 	for ; i+2 <= stride; i += 2 {
-		expRotationAdjacent2(X[i*ln:(i+1)*ln], X[(i+1)*ln:(i+2)*ln], c, s)
+		expRotationAdjacent2(X[i*ln:(i+1)*ln], X[(i+1)*ln:(i+2)*ln], c, s, c, s)
 	}
 	if i < stride {
 		expRotationAdjacent(X[i*ln:(i+1)*ln], c, s)
@@ -300,6 +300,52 @@ func extractCollapseMask(iy []int32, n, b int) uint {
 		}
 	}
 	return mask
+}
+
+// rotationQueue holds inverse rotations of whole vectors until another one of
+// the same length arrives, to do both side by side: in one alone every
+// operation waits for the one before. The vectors must not be read before
+// flush.
+type rotationQueue struct {
+	x [4][]float32
+	c [4]float32
+	s [4]float32
+	n int
+}
+
+// add is expRotation(X, len(X), -1, 1, k, spread, rc), done by the next flush
+// at the latest.
+func (q *rotationQueue) add(X []float32, k, spread int, rc *rotationCache) {
+	if 2*k >= len(X) || spread == spreadNone {
+		return
+	}
+	spreadFactor := [3]int{15, 10, 5}
+	p := rc.lookup(len(X), 1, spreadFactor[spread-1]*k)
+	c, s := p.c, p.s
+	if p.stride2 != 0 {
+		expRotation1(X, int(p.stride2), s, c)
+	}
+	for i := range q.x[:q.n] {
+		if Y := q.x[i]; len(Y) == len(X) {
+			expRotationAdjacent2(X, Y, c, s, q.c[i], q.s[i])
+			q.n--
+			q.x[i], q.c[i], q.s[i] = q.x[q.n], q.c[q.n], q.s[q.n]
+			return
+		}
+	}
+	if q.n == len(q.x) {
+		expRotationAdjacent(X, c, s)
+		return
+	}
+	q.x[q.n], q.c[q.n], q.s[q.n] = X, c, s
+	q.n++
+}
+
+func (q *rotationQueue) flush() {
+	for i, X := range q.x[:q.n] {
+		expRotationAdjacent(X, q.c[i], q.s[i])
+	}
+	q.n = 0
 }
 
 func renormaliseVector(X []float32, n int, gain float64) {
@@ -408,6 +454,10 @@ type bandCtx struct {
 	// mid and side, 2n and 2n+1 for the halves of n.
 	memo *thetaMemo
 	node int
+	// rot holds inverse rotations of the resynthesis. joint makes quantBand
+	// stop after the partitions and leave them there.
+	rot   rotationQueue
+	joint bool
 }
 
 // thetaMemo keeps what the first pass of the theta RDO has derived from the
@@ -912,6 +962,9 @@ func quantBand(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int
 	if n == 1 {
 		return quantBandN1(ctx, X, nil, lowbandOut)
 	}
+	if ctx.joint {
+		return quantPartition(ctx, X, n, b, B, lowband, lm, gain, fill)
+	}
 
 	if tfChange > 0 {
 		recombine = tfChange
@@ -958,6 +1011,7 @@ func quantBand(ctx *bandCtx, X []float32, n, b, B int, lowband []float32, lm int
 	if !ctx.resynth {
 		return cm
 	}
+	ctx.rot.flush()
 	if B0 > 1 {
 		interleaveHadamard(X, nB>>uint(recombine), B0<<uint(recombine), longBlocks)
 	}
@@ -1067,6 +1121,10 @@ func quantBandStereo(ctx *bandCtx, X, Y []float32, n, b, B int, lowband []float3
 		sbits := b - mbits
 		ctx.remainingBits -= qalloc
 		rebalance := ctx.remainingBits
+		// quant_band has nothing to reorder in a long block. Without it the
+		// inverse rotations of mid and side can go together.
+		long := B == 1 && ctx.tfChange == 0
+		ctx.joint = long
 		if mbits >= sbits {
 			ctx.node = 2
 			cm = quantBand(ctx, X, n, mbits, B, lowband, lm, lowbandOut, 1.0, lowbandScratch, fill)
@@ -1074,8 +1132,13 @@ func quantBandStereo(ctx *bandCtx, X, Y []float32, n, b, B int, lowband []float3
 			if rebalance > 3<<bitres && itheta != 0 {
 				sbits += rebalance - (3 << bitres)
 			}
-			ctx.node = 3
-			cm |= quantBand(ctx, Y, n, sbits, B, nil, lm, nil, side, nil, fill>>uint(B))
+			if itheta == 0 {
+				// No side: Y gets neither bits nor a fold.
+				clear(Y[:n])
+			} else {
+				ctx.node = 3
+				cm |= quantBand(ctx, Y, n, sbits, B, nil, lm, nil, side, nil, fill>>uint(B))
+			}
 		} else {
 			ctx.node = 3
 			cm = quantBand(ctx, Y, n, sbits, B, nil, lm, nil, side, nil, fill>>uint(B))
@@ -1085,6 +1148,14 @@ func quantBandStereo(ctx *bandCtx, X, Y []float32, n, b, B int, lowband []float3
 			}
 			ctx.node = 2
 			cm |= quantBand(ctx, X, n, mbits, B, lowband, lm, lowbandOut, 1.0, lowbandScratch, fill)
+		}
+		ctx.joint = false
+		if long && ctx.resynth {
+			cm &= 1
+			ctx.rot.flush()
+			if lowbandOut != nil {
+				kernels.Scale(lowbandOut[:n], X[:n], float32(math.Sqrt(float64(n))))
+			}
 		}
 	}
 

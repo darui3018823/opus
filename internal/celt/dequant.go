@@ -23,6 +23,10 @@ type bandDecoder struct {
 	remainingBits int
 	seed          uint32
 	disableInv    bool
+	// rot holds inverse rotations. joint makes decodeBand stop after the
+	// partitions and leave them there.
+	rot   rotationQueue
+	joint bool
 }
 
 // decodeBand is quant_band: it decodes one channel of a band into X, scaled
@@ -39,6 +43,13 @@ func decodeBand(ctx *bandDecoder, X []float32, b, B int, lowband []float32, lm i
 			out[0] = X[0]
 		}
 		return 1
+	}
+
+	if ctx.joint {
+		if lowband != nil {
+			lowband = lowband[:n]
+		}
+		return decodePartition(ctx, X, b, B, lowband, lm, gain, fill)
 	}
 
 	longBlocks := boolToInt(B == 1)
@@ -76,6 +87,7 @@ func decodeBand(ctx *bandDecoder, X []float32, b, B int, lowband []float32, lm i
 		deinterleaveHadamard(lowband, nB>>recombine, B<<recombine, longBlocks)
 	}
 	cm := decodePartition(ctx, X, b, B, lowband, lm, gain, fill)
+	ctx.rot.flush()
 	if B > 1 {
 		interleaveHadamard(X, nB>>recombine, B<<recombine, longBlocks)
 	}
@@ -195,6 +207,10 @@ func decodeBandStereo(ctx *bandDecoder, X, Y []float32, b, B int, lowband []floa
 		mbits := min(max((b-delta)/2, 0), b)
 		sbits := b - mbits
 		rebalance := ctx.remainingBits
+		// quant_band has nothing to reorder in a long block. Without it the
+		// rotations of mid and side can go together.
+		long := B == 1 && ctx.tfChange == 0
+		ctx.joint = long
 		if mbits >= sbits {
 			cm = decodeBand(ctx, X, mbits, B, lowband, lm, out, 1, scratch, fill)
 			rebalance = mbits - (rebalance - ctx.remainingBits)
@@ -214,6 +230,14 @@ func decodeBandStereo(ctx *bandDecoder, X, Y []float32, b, B int, lowband []floa
 				mbits += rebalance - (3 << bitres)
 			}
 			cm |= decodeBand(ctx, X, mbits, B, lowband, lm, out, 1, scratch, fill)
+		}
+		ctx.joint = false
+		if long {
+			cm &= 1
+			ctx.rot.flush()
+			if out != nil {
+				kernels.Scale(out, X, float32(math.Sqrt(float64(n))))
+			}
 		}
 		if itheta == 0 {
 			// stereo_merge with the energies xp = side = 0.
@@ -258,15 +282,20 @@ func decodePulses(iy []int32, dec *entcode.Decoder, k int) int32 {
 }
 
 // algUnquant is libopus alg_unquant: it decodes a vector of k pulses and
-// writes the normalised, rotated spectrum to X. qs provides the pulse
-// vector's storage.
-func algUnquant(X []float32, k, spread, b int, dec *entcode.Decoder, gain float32, qs *quantAllBandsScratch) uint {
+// writes the normalised, rotated spectrum to X. The rotation may still be in
+// ctx.rot when it returns.
+func algUnquant(ctx *bandDecoder, X []float32, k, b int, gain float32) uint {
+	qs := ctx.qs
 	n := len(X)
 	iy := qs.iy[:n]
-	yy := decodePulses(iy, dec, k)
+	yy := decodePulses(iy, ctx.dec, k)
 	normaliseResidual(iy, X, yy, gain)
-	expRotation(X, n, -1, b, k, spread, &qs.rot)
-	return extractCollapseMask(iy, n, b)
+	if b > 1 {
+		expRotation(X, n, -1, b, k, ctx.spread, &qs.rot)
+		return extractCollapseMask(iy, n, b)
+	}
+	ctx.rot.add(X, k, ctx.spread, &qs.rot)
+	return 1
 }
 
 // decodePartition is quant_partition: it splits X while it has more bits than
@@ -375,7 +404,7 @@ func decodePartition(ctx *bandDecoder, X []float32, b, B int, lowband []float32,
 		ctx.remainingBits -= currBits
 	}
 	if q != 0 {
-		return algUnquant(X, getPulses(q), ctx.spread, B, ctx.dec, gain, ctx.qs)
+		return algUnquant(ctx, X, getPulses(q), B, gain)
 	}
 	cm, seed := foldBand(X, B, lowband, gain, fill, ctx.seed)
 	ctx.seed = seed

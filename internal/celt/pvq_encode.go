@@ -155,7 +155,8 @@ func opPVQSearchScratch(X []float32, iy []int32, k, n int, s *kernels.PVQSearch)
 // range-codes it. With resynth it then reconstructs X exactly as the decoder
 // will (normalise_residual + inverse rotation), so that subsequent bands fold
 // off the identical normalised spectrum, and returns the band collapse mask;
-// without, X is left rotated and the mask is zero.
+// without, X is left rotated and the mask is zero. The inverse rotation may
+// still be in ctx.rot when it returns.
 //
 // In the second pass of the theta RDO, a partition that has as many pulses
 // as in the first has the same pulse vector too.
@@ -190,6 +191,10 @@ func algQuant(ctx *bandCtx, X []float32, n, k, b int, gain float64) uint {
 		return 0
 	}
 	normaliseResidual(iy, X[:n], yy, float32(gain))
-	expRotation(X, n, -1, b, k, ctx.spread, &qs.rot)
-	return extractCollapseMask(iy, n, b)
+	if b > 1 {
+		expRotation(X, n, -1, b, k, ctx.spread, &qs.rot)
+		return extractCollapseMask(iy, n, b)
+	}
+	ctx.rot.add(X[:n], k, ctx.spread, &qs.rot)
+	return 1
 }

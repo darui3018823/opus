@@ -32,6 +32,25 @@ const (
 	UintBits = 8
 )
 
+// recipTable[d] is ceil(2^64/d) for 2 <= d < len(recipTable).
+var recipTable = func() (t [520]uint64) {
+	for d := 2; d < len(t); d++ {
+		t[d] = ^uint64(0)/uint64(d) + 1
+	}
+	return t
+}()
+
+// divSmall is n / d. For the alphabet sizes of CELT's uniform and stereo
+// angle symbols it multiplies by the reciprocal instead: with 64 fraction
+// bits, ceil(2^64/d) gives the exact quotient for all 32-bit n and d.
+func divSmall(n, d uint32) uint32 {
+	if d-2 < uint32(len(recipTable)-2) {
+		hi, _ := bits.Mul64(uint64(n), recipTable[d])
+		return uint32(hi)
+	}
+	return n / d
+}
+
 // Log2Ceiling computes ceil(log2(n)).
 func Log2Ceiling(n int) int {
 	if n <= 1 {

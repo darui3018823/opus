@@ -275,3 +275,36 @@ func TestDivSmall(t *testing.T) {
 		check(^uint32(0))
 	}
 }
+
+func TestLaplaceTableMatchesReference(t *testing.T) {
+	r := rand.New(rand.NewSource(77))
+	for trial := 0; trial < 500; trial++ {
+		fs := uint32(1+r.Intn(254)) << 7
+		decay := r.Intn(256) << 6
+		tb := NewLaplaceTable(fs, decay)
+
+		data := make([]byte, 64)
+		r.Read(data)
+		gotDec, wantDec := NewDecoder(data), NewDecoder(data)
+		for step := 0; step < 30; step++ {
+			g := gotDec.DecodeLaplaceTable(&tb)
+			w := wantDec.DecodeLaplace(fs, decay)
+			if g != w || gotDec.GetRng() != wantDec.GetRng() || gotDec.GetDif() != wantDec.GetDif() ||
+				gotDec.ECTell() != wantDec.ECTell() {
+				t.Fatalf("decode trial %d step %d (fs=%d decay=%d): got %d want %d", trial, step, fs, decay, g, w)
+			}
+		}
+
+		// Test EncodeLaplaceTable across small, boundary, large, and negative values.
+		gotEnc, wantEnc := NewEncoder(128), NewEncoder(128)
+		for _, v := range []int{0, 1, -1, 2, -2, 5, -5, 15, -15, 25, -25, 40, -40, 200, -200} {
+			gv, wv := v, v
+			gotEnc.EncodeLaplaceTable(&gv, &tb)
+			wantEnc.EncodeLaplace(&wv, fs, decay)
+			if gv != wv || gotEnc.GetRng() != wantEnc.GetRng() || gotEnc.GetVal() != wantEnc.GetVal() ||
+				gotEnc.ECTell() != wantEnc.ECTell() {
+				t.Fatalf("encode trial %d v=%d (fs=%d decay=%d): got %d want %d", trial, v, fs, decay, gv, wv)
+			}
+		}
+	}
+}

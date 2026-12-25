@@ -139,3 +139,125 @@ func (dec *Decoder) DecodeLaplace(fs uint32, decay int) int {
 	}
 	return val
 }
+
+// LaplaceTable holds the precomputed cumulative frequency boundaries for a
+// fixed (fs0, decay) Laplace model, avoiding per-band decay multiplications
+// in coarse energy coding.
+type LaplaceTable struct {
+	rev    [30]uint16 // rev[k] = 32768 - fl[k] for 0 <= k <= last
+	lastFs uint16     // decoder fs at k == last
+	last   uint16     // largest precomputed magnitude level
+	fs0    uint32     // original zero-symbol frequency
+	decay  int        // original decay parameter
+}
+
+// NewLaplaceTable precomputes the LaplaceTable for (fs0, decay).
+func NewLaplaceTable(fs0 uint32, decay int) (t LaplaceTable) {
+	const ft = 1 << 15
+	t.fs0 = fs0
+	t.decay = decay
+	t.rev[0] = ft
+	fl := fs0
+	fs := laplaceGetFreq1(fs0, decay) + laplaceMinp
+	k := 1
+	t.rev[1] = uint16(ft - fl)
+	for fs > laplaceMinp && fl+2*fs <= ft && k < len(t.rev)-1 {
+		fl += 2 * fs
+		fs = uint32(int64(2*fs-2*laplaceMinp)*int64(decay))>>15 + laplaceMinp
+		k++
+		t.rev[k] = uint16(ft - fl)
+	}
+	t.lastFs = uint16(fs)
+	t.last = uint16(k)
+	return t
+}
+
+// EncodeLaplaceTable is EncodeLaplace using a precomputed LaplaceTable.
+func (enc *Encoder) EncodeLaplaceTable(value *int, t *LaplaceTable) {
+	const ft = 1 << 15
+	val := *value
+	if val == 0 {
+		enc.EncodeBin(0, ft-uint32(t.rev[1]), 15)
+		return
+	}
+	var s int
+	if val < 0 {
+		s = -1
+	}
+	absVal := (val + s) ^ s
+	last := int(t.last)
+	var fl, fs uint32
+	if absVal < last {
+		revVal := uint32(t.rev[absVal])
+		fl = ft - revVal
+		fs = (revVal - uint32(t.rev[absVal+1])) >> 1
+		if s == 0 {
+			fl += fs
+		}
+		enc.EncodeBin(fl, fl+fs, 15)
+		return
+	}
+	if absVal == last && t.lastFs > laplaceMinp {
+		fl = ft - uint32(t.rev[last])
+		fs = uint32(t.lastFs)
+		if s == 0 {
+			fl += fs
+		}
+		enc.EncodeBin(fl, fl+fs, 15)
+		return
+	}
+	enc.EncodeLaplace(value, t.fs0, t.decay)
+}
+
+// DecodeLaplaceTable is DecodeLaplace using a precomputed LaplaceTable.
+// It requires the table to cover the model's full non-tail range (true for all
+// Opus eProbModel entries); otherwise it falls back to DecodeLaplace.
+func (dec *Decoder) DecodeLaplaceTable(t *LaplaceTable) int {
+	const ft = 1 << 15
+	r := dec.rng >> 15
+	dif := dec.GetDif()
+	rev1 := uint32(t.rev[1])
+	if dif >= r*rev1 {
+		s := r * rev1
+		dec.normalize(dec.win-uint64(s)<<32, dec.rng-s)
+		if dec.ahead < 0 {
+			dec.refill()
+		}
+		return 0
+	}
+	val := 1
+	last := int(t.last)
+	for val < last && dif < r*uint32(t.rev[val+1]) {
+		val++
+	}
+	revVal := uint32(t.rev[val])
+	fl := ft - revVal
+	var fs uint32
+	if val < last {
+		fs = (revVal - uint32(t.rev[val+1])) >> 1
+	} else {
+		fs = uint32(t.lastFs)
+		if fs > laplaceMinp && fl+2*fs <= ft {
+			// Table hit its fixed capacity on an extreme non-Opus decay.
+			return dec.DecodeLaplace(t.fs0, t.decay)
+		}
+		if fs <= laplaceMinp {
+			fm := ft - 1 - min(dif/r, ft-1)
+			di := int(fm-fl) >> (laplaceLogMinp + 1)
+			val += di
+			fl += uint32(2*di) * laplaceMinp
+		}
+	}
+	if hi := fl + fs; hi > ft || dif >= r*(ft-hi) {
+		val = -val
+	} else {
+		fl += fs
+	}
+	hi := min(fl+fs, ft)
+	s := r * (ft - hi)
+	dec.normalize(dec.win-uint64(s)<<32, r*(hi-fl))
+	if dec.ahead < 0 {
+		dec.refill()
+	}
+	return val
+}

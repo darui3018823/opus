@@ -65,6 +65,18 @@ var eProbModel = [4][2][42]uint8{
 	},
 }
 
+var eProbTables = func() (t [4][2][21]entcode.LaplaceTable) {
+	for lm := range eProbModel {
+		for intra := range eProbModel[lm] {
+			m := &eProbModel[lm][intra]
+			for b := range t[lm][intra] {
+				t[lm][intra][b] = entcode.NewLaplaceTable(uint32(m[2*b])<<7, int(m[2*b+1])<<6)
+			}
+		}
+	}
+	return t
+}()
+
 // smallEnergyIcdf is used when the bit budget is very tight (2–14 bits
 // remaining). Matches small_energy_icdf in libopus celt/quant_bands.c.
 // ec_enc_icdf(enc, 2*qi^-(qi<0), small_energy_icdf, 2) → ftb=2, ft=4.
@@ -295,7 +307,7 @@ func unquantizeCoarseEnergyInto(
 	if intra {
 		intraIdx = 1
 	}
-	probModel := eProbModel[lm][intraIdx]
+	probTables := &eProbTables[lm][intraIdx]
 
 	coef := float32(predCoef[lm])
 	beta := float32(betaCoef[lm])
@@ -320,12 +332,7 @@ func unquantizeCoarseEnergyInto(
 	}
 
 	for i := start; i < end; i++ {
-		pi := 2 * i
-		if pi > 40 {
-			pi = 40
-		}
-		fs := uint32(probModel[pi]) << 7
-		decay := int(probModel[pi+1]) << 6
+		tb := &probTables[min(i, 20)]
 
 		for c := 0; c < channels; c++ {
 			// Inter-frame prediction — matches libopus unquant_coarse_energy:
@@ -343,7 +350,7 @@ func unquantizeCoarseEnergyInto(
 
 			var qi int
 			if bitsNow >= 15 {
-				qi = dec.DecodeLaplace(fs, decay)
+				qi = dec.DecodeLaplaceTable(tb)
 			} else if bitsNow >= 2 {
 				sym := dec.DecodeIcdf(smallEnergyIcdf, 2)
 				qi = (sym >> 1) ^ -(sym & 1)

@@ -47,6 +47,16 @@ func TestSplitBitsMatchPulseCache(t *testing.T) {
 	}
 }
 
+func TestInvSqrtTable(t *testing.T) {
+	for yy := 1; yy < len(invSqrtTable); yy++ {
+		if want := float32(1) / float32(math.Sqrt(float64(yy))); invSqrtTable[yy] != want {
+			t.Fatalf("1/sqrt(%d) = %v, want %v", yy, invSqrtTable[yy], want)
+		}
+	}
+}
+
+// TestDecodeAllBandsIgnoresOldScratch decodes random packets with the fold
+// buffers full of NaN: nothing left there by an earlier frame may be read.
 func TestDecodeAllBandsIgnoresOldScratch(t *testing.T) {
 	r := rand.New(rand.NewSource(5))
 	nan := float32(math.NaN())

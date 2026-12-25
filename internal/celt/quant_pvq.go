@@ -114,10 +114,24 @@ func cacheSlice(lm, band int) []uint8 {
 
 // ---- vq.c (float) ----
 
+// invSqrtTable[yy] is 1/sqrt(yy) in float32 arithmetic, for the energies of
+// most pulse vectors.
+var invSqrtTable = func() (t [1024]float32) {
+	for yy := 1; yy < len(t); yy++ {
+		t[yy] = 1 / float32(math.Sqrt(float64(yy)))
+	}
+	return
+}()
+
 // normaliseResidual writes the pulse vector iy, whose energy is ryy > 0, to X
 // with norm gain.
 func normaliseResidual(iy []int32, X []float32, ryy int32, gain float32) {
-	g := 1 / float32(math.Sqrt(float64(float32(ryy))))
+	var g float32
+	if uint(ryy) < uint(len(invSqrtTable)) {
+		g = invSqrtTable[ryy]
+	} else {
+		g = 1 / float32(math.Sqrt(float64(float32(ryy))))
+	}
 	kernels.ScaleInt32(X, iy, g*gain)
 }
 

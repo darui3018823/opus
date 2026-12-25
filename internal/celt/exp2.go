@@ -3,6 +3,8 @@ package celt
 import (
 	"math"
 	"math/big"
+
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 const celtExp2Precision = 256
@@ -18,50 +20,27 @@ var celtLn2 = func() *big.Float {
 	return v
 }()
 
-// exp2Frac[i] is 2**(i/64).
-var exp2Frac = func() (t [64]float64) {
-	for i := range t {
-		t[i] = math.Exp2(float64(i) / 64)
-	}
-	return t
-}()
-
 // celtExp2RoundedFloat32 returns correctly rounded float32 2**x. This
 // mirrors the float result produced by libopus' celt_exp2_db while avoiding a
-// platform-libm dependency in the Pure Go decoder.
-//
-// The common path splits x into k/64 + r and evaluates 2**r as a polynomial
-// in float64. Its relative error is below 2**-50, so the float32 rounding is
-// decided unless the discarded 29 bits lie within 64 units of the halfway
-// point; those arguments, and results outside the normal float32 range, take
-// celtExp2Slow.
+// platform-libm dependency in the Pure Go decoder. Arguments that
+// kernels.Exp2 leaves undecided take celtExp2Slow.
 func celtExp2RoundedFloat32(x float32) float32 {
-	if !(x > -120 && x < 120) {
-		return celtExp2Slow(x)
+	if y, ok := kernels.Exp2(x); ok {
+		return y
 	}
-	const (
-		c1 = math.Ln2
-		c2 = c1 * c1 / 2
-		c3 = c2 * c1 / 3
-		c4 = c3 * c1 / 4
-		c5 = c4 * c1 / 5
-	)
-	// Biased by 128 the argument is positive, so the conversion truncates
-	// downwards and r is in [0, 1/64).
-	x64 := float64(x) + 128
-	k := uint(x64 * 64)
-	r := x64 - float64(float64(k)*(1.0/64))
-	p := c4 + float64(r*c5)
-	p = c3 + float64(r*p)
-	p = c2 + float64(r*p)
-	p = c1 + float64(r*p)
-	t := exp2Frac[k%64]
-	y := t + float64(t*float64(r*p))
-	bits := math.Float64bits(y)
-	if low := bits & (1<<29 - 1); low-(1<<28-64) <= 128 {
-		return celtExp2Slow(x)
+	return celtExp2Slow(x)
+}
+
+// celtExp2s sets every x[i] to celtExp2RoundedFloat32(x[i]).
+func celtExp2s(x []float32) {
+	for {
+		x = x[kernels.Exp2s(x, x):]
+		if len(x) == 0 {
+			return
+		}
+		x[0] = celtExp2Slow(x[0])
+		x = x[1:]
 	}
-	return float32(math.Float64frombits(bits + uint64(k/64)<<52 - 128<<52))
 }
 
 // celtExp2Slow is celtExp2RoundedFloat32 through math.Exp2. If its double

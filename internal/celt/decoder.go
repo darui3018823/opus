@@ -533,10 +533,14 @@ func (d *Decoder) denormaliseBands(quantLogE []float64, start, end int) {
 	lm := d.mode.LM
 	for c := 0; c < d.codedChannels(); c++ {
 		X := d.spectrum(c)
+		var gains [NumBands48000]float32
 		for i := start; i < end; i++ {
-			g := celtExp2RoundedFloat32(min(32, float32(quantLogE[c*numBands+i]+EMean(i))))
+			gains[i] = min(32, float32(quantLogE[c*numBands+i]+EMean(i)))
+		}
+		celtExp2s(gains[start:end])
+		for i := start; i < end; i++ {
 			// Floor of the band energy g*g at 1e-20.
-			g = max(g, 1e-10)
+			g := max(gains[i], 1e-10)
 			band := X[int(EBands48000[i])<<lm : int(EBands48000[i+1])<<lm]
 			kernels.Scale(band, band, g)
 		}

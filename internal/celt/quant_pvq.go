@@ -1288,6 +1288,20 @@ func zeroedFloat32(buf *[]float32, n int) []float32 {
 	return *buf
 }
 
+// innerProds4 returns the inner products x·x0, y·y0, x·x1 and y·y1. In each
+// sum every addition waits for the one before, so they run side by side.
+func innerProds4(x, y, x0, y0, x1, y1 []float32) (p [4]float32) {
+	y, x0, y0, x1, y1 = y[:len(x)], x0[:len(x)], y0[:len(x)], x1[:len(x)], y1[:len(x)]
+	var a, b, c, d float32
+	for i, v := range x {
+		a += float32(v * x0[i])
+		b += float32(y[i] * y0[i])
+		c += float32(v * x1[i])
+		d += float32(y[i] * y1[i])
+	}
+	return [4]float32{a, b, c, d}
+}
+
 func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 	start, end int, X, Y []float32,
 	collapseMasks []byte, pulses []int, shortBlocks bool, spread int,
@@ -1465,7 +1479,6 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 				// first and lose the tie.
 				if ctx.thetaRounded {
 					cmDown := xcm
-					dist0 := float32(w[0]*innerProd32(xSave, Xband, N)) + float32(w[1]*innerProd32(ySave, Yband, N))
 					// Save first result.
 					encSave2 := enc.CloneInto(&qs.encSave2)
 					ctxSave2 := *ctx
@@ -1489,7 +1502,10 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 					ctx.thetaRound = 1
 					ctx.memo, ctx.node = memo, 1
 					xcm = quantBandStereo(ctx, Xband, Yband, N, b, B, lb, lm, out, lowbandScratch, cm)
-					dist1 := float32(w[0]*innerProd32(xSave, Xband, N)) + float32(w[1]*innerProd32(ySave, Yband, N))
+					// Compare how well both match the band.
+					p := innerProds4(xSave, ySave, xSave2, ySave2, Xband, Yband)
+					dist0 := float32(w[0]*p[0]) + float32(w[1]*p[1])
+					dist1 := float32(w[0]*p[2]) + float32(w[1]*p[3])
 					if dist0 >= dist1 {
 						xcm = cmDown
 						enc.Restore(encSave2)

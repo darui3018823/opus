@@ -1203,20 +1203,6 @@ func specialHybridFolding(norm, norm2 []float32, start, M int, dualStereo bool, 
 	}
 }
 
-// QuantAllBands — decoder-only port of bands.c quant_all_bands.
-// X (and Y for stereo) hold the interleaved normalised MDCT coefficients,
-// length M*eBands[numBands] per channel. pulses[] are the per-band Q3 PVQ
-// budgets from computeAllocation; balance is its returned leftover.
-// Returns the updated fold seed (the range value to store as st->rng).
-func QuantAllBands(dec *entcode.Decoder, start, end int, X, Y []float32,
-	collapseMasks []byte, pulses []int, shortBlocks bool, spread int,
-	dualStereo bool, intensity int, tfRes []int, totalBitsQ3, balance, lm, codedBands int,
-	seed uint32, disableInv bool) uint32 {
-	return quantAllBandsImpl(false, nil, dec, nil, start, end, X, Y,
-		collapseMasks, pulses, shortBlocks, spread, dualStereo, intensity, tfRes,
-		totalBitsQ3, balance, lm, codedBands, seed, disableInv, 0, nil, nil)
-}
-
 // quantAllBandsEncodeTrace is QuantAllBandsEncode that also appends
 // ec_tell_frac after each coded band to *bandTells when it is non-nil (the
 // oracle's [CELT_ENC_QAB] dump). The trace is per call, so encoders running

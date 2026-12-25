@@ -120,3 +120,47 @@ stereo:
 	JNE         stereo
 	VZEROUPPER
 	RET
+
+DATA rowAbs<>+0(SB)/4, $0x7FFFFFFF
+GLOBL rowAbs<>(SB), RODATA|NOPTR, $4
+
+// func absSumRowsAVX(rows *[5][176]float32, blocks int, sums *[5]float32)
+TEXT ·absSumRowsAVX(SB), NOSPLIT, $0-24
+	MOVQ         rows+0(FP), SI
+	MOVQ         blocks+8(FP), CX
+	MOVQ         sums+16(FP), DI
+	VBROADCASTSS rowAbs<>(SB), Y15
+	VXORPS       Y0, Y0, Y0
+	VXORPS       Y1, Y1, Y1
+	VXORPS       Y2, Y2, Y2
+	VXORPS       Y3, Y3, Y3
+	VXORPS       Y4, Y4, Y4
+
+rowloop:
+	VANDPS 0(SI), Y15, Y5
+	VANDPS 704(SI), Y15, Y6
+	VANDPS 1408(SI), Y15, Y7
+	VANDPS 2112(SI), Y15, Y8
+	VANDPS 2816(SI), Y15, Y9
+	VADDPS Y5, Y0, Y0
+	VADDPS Y6, Y1, Y1
+	VADDPS Y7, Y2, Y2
+	VADDPS Y8, Y3, Y3
+	VADDPS Y9, Y4, Y4
+	ADDQ   $32, SI
+	DECQ   CX
+	JNZ    rowloop
+
+	VHADDPS      Y1, Y0, Y0
+	VHADDPS      Y3, Y2, Y2
+	VHADDPS      Y2, Y0, Y0
+	VEXTRACTF128 $1, Y0, X1
+	VADDPS       X1, X0, X0
+	VMOVUPS      X0, (DI)
+	VEXTRACTF128 $1, Y4, X5
+	VADDPS       X5, X4, X4
+	VHADDPS      X4, X4, X4
+	VHADDPS      X4, X4, X4
+	VMOVSS       X4, 16(DI)
+	VZEROUPPER
+	RET

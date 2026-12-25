@@ -32,3 +32,14 @@ func downmixClampArch(dst []float32, src []float64, stereo bool) int {
 	}
 	return blocks * 8
 }
+
+//go:noescape
+func absSumRowsAVX(rows *[5][176]float32, blocks int, sums *[5]float32)
+
+func absSumRowsArch(rows *[5][176]float32, blocks int, sums *[5]float32) bool {
+	if !useAVX {
+		return false
+	}
+	absSumRowsAVX(rows, blocks, sums)
+	return true
+}

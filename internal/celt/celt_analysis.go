@@ -502,18 +502,13 @@ func tfBandMetric32(lv *[tfMaxLevels][maxPVQN]float32, x []float32, N, lm int, i
 		prev = dst
 		n++
 	}
-	var sums [tfMaxLevels]float32
-	l1Sums(lv, n, N, &sums)
-	bestL1 := float32(0)
-	bestLevel := 0
-	for s := 0; s < n; s++ {
-		l1 := sums[s]
-		L1 := l1 + float32(float32(float32(bArg[s])*bias)*l1)
-		if s == 0 || L1 < bestL1 {
-			bestL1 = L1
-			bestLevel = level[s]
-		}
+	sums, estimated := kernels.AbsSumEstimates(lv, N)
+	best, sure := bestTFLevel(&sums, &bArg, n, bias)
+	if !estimated || !sure {
+		l1Sums(lv, n, N, &sums)
+		best, _ = bestTFLevel(&sums, &bArg, n, bias)
 	}
+	bestLevel := level[best]
 	var m int
 	if isTransient {
 		m = 2 * bestLevel
@@ -524,6 +519,30 @@ func tfBandMetric32(lv *[tfMaxLevels][maxPVQN]float32, x []float32, N, lm int, i
 		m--
 	}
 	return m
+}
+
+// bestTFLevel applies l1_metric's bias to the first n sums and returns the
+// first slot with the smallest result. sure means that it stays the smallest
+// if every sum changes by up to 2^-14 of itself: serial and estimated sums of
+// up to maxPVQN terms differ by less than maxPVQN*2^-23 < 2^-15 of the sum,
+// and the bias's roundings add a few 2^-24.
+func bestTFLevel(sums *[tfMaxLevels]float32, bArg *[tfMaxLevels]int, n int, bias float32) (best int, sure bool) {
+	var l1 [tfMaxLevels]float32
+	for s := 0; s < n; s++ {
+		l1[s] = sums[s] + float32(float32(float32(bArg[s])*bias)*sums[s])
+		if l1[s] < l1[best] {
+			best = s
+		}
+	}
+	limit := l1[best] * (1 + 1.0/4096)
+	sure = true
+	for s := 0; s < n; s++ {
+		// A NaN makes the result unsure, and so does a zero minimum.
+		if s != best && !(l1[s] > limit) {
+			sure = false
+		}
+	}
+	return best, sure
 }
 
 // l1Sums sets sums[s] to the float32 sum of |lv[s][j]| for j < N, added in

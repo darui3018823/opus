@@ -88,9 +88,7 @@ type Encoder struct {
 	// variableHPSmth1Q15 is silk_encoder_state.variable_HP_smth1_Q15, the
 	// smoothed log2 cutoff the Opus-layer high-pass follows.
 	variableHPSmth1Q15  int32
-	prevEnergy          float64   // Previous frame energy for smoothing
 	prevLPC             []float64 // Previous LPC coefficients
-	prevNLSF            []float64 // Previous NLSF
 	prevNLSFQ15         []int16   // Previous quantized NLSF in Q15 (matches decoder prevNLSFQ15; used for interpolation search)
 	prevPitchLag        int       // Previous pitch lag
 	prevLagIndex        int       // Previous entropy-coded pitch lag index
@@ -164,7 +162,7 @@ type Encoder struct {
 	// most recently coded frame.
 	apiSampleRate int
 	encInputDelay []float64
-	lastXBuf      []float32
+	lastXBuf      []float64
 	// Stage traces (frame_trace.go): pendingTrace is filled by the NSQ call,
 	// lastTrace is the final (non-LBRR) frame's trace.
 	pendingTrace FrameTrace
@@ -369,13 +367,6 @@ func NewEncoderWithFrameMs(sampleRate, channels, frameMs int) (*Encoder, error) 
 		nSubframes = 2
 	}
 
-	prevNLSF := make([]float64, lpcOrder)
-	prevNLSFQ15 := make([]int16, lpcOrder)
-	for i := range prevNLSF {
-		prevNLSF[i] = math.Pi * float64(i+1) / float64(lpcOrder+1)
-		prevNLSFQ15[i] = int16((float64(i+1) / float64(lpcOrder+1)) * 32768.0)
-	}
-
 	enc := &Encoder{
 		sampleRate:       sampleRate,
 		frameSize:        frameSize,
@@ -389,9 +380,7 @@ func NewEncoderWithFrameMs(sampleRate, channels, frameMs int) (*Encoder, error) 
 		speechActivity:   1.0,
 		speechActivityQ8: 0,
 		inputQuality:     1.0,
-		prevEnergy:       1.0,
 		prevLPC:          make([]float64, lpcOrder),
-		prevNLSF:         prevNLSF,
 		prevPitchLag:     100,
 		prevLagIndex:     0,
 		prevSignalType:   SignalTypeUnvoiced,
@@ -1072,7 +1061,6 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 		}
 	}
 
-	e.prevNLSF = nlsfQ15ToRadians(nlsf.nlsfQ15)
 	if len(e.prevNLSFQ15) == len(nlsf.nlsfQ15) {
 		copy(e.prevNLSFQ15, nlsf.nlsfQ15)
 	} else {
@@ -1081,7 +1069,6 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 	if len(gainIndices) > 0 {
 		e.prevGainIdx = gainIndices[len(gainIndices)-1]
 	}
-	e.prevEnergy = computeEnergy(signal)
 	e.prevSignalType = signalType
 	e.lastQuantOffsetType = quantOffset
 	if signalType == SignalTypeVoiced && len(pitchLags) > 0 {
@@ -1120,13 +1107,7 @@ func (e *Encoder) pushInputFrame(input []float64) []float64 {
 	e.pitchHist = e.xBuf[:ltpMem]
 	copy(e.xBuf[ltpMem+la:], input[:e.frameSize])
 	e.addAntiDenormalOffsets()
-	if cap(e.lastXBuf) < len(e.xBuf) {
-		e.lastXBuf = make([]float32, len(e.xBuf))
-	}
-	e.lastXBuf = e.lastXBuf[:len(e.xBuf)]
-	for i, v := range e.xBuf {
-		e.lastXBuf[i] = float32(v * 32768)
-	}
+	e.lastXBuf = append(e.lastXBuf[:0], e.xBuf...)
 	return e.xBuf[ltpMem : ltpMem+e.frameSize]
 }
 
@@ -2259,14 +2240,6 @@ func lpcResidualEnergy(signal []float64, lpcQ12 []int16) float64 {
 	return energy / float64(len(signal))
 }
 
-func nlsfQ15ToRadians(nlsfQ15 []int16) []float64 {
-	out := make([]float64, len(nlsfQ15))
-	for i, v := range nlsfQ15 {
-		out[i] = float64(v) / 32768.0 * math.Pi
-	}
-	return out
-}
-
 func (e *Encoder) encodeNLSF(enc *entcode.Encoder, cb *nlsfCBParams, signalType int, analysis nlsfAnalysis) {
 	cb1Idx := clampInt(analysis.cb1Idx, 0, cb.nEntries-1)
 	offset := (signalType >> 1) * cb.nEntries
@@ -2927,7 +2900,6 @@ func (e *Encoder) resetForSideReactivation() {
 	for i := range e.prevNLSFQ15 {
 		e.prevNLSFQ15[i] = 0
 	}
-	e.prevNLSF = nlsfQ15ToRadians(e.prevNLSFQ15)
 	e.prevPitchLag = 100
 	e.prevGainQ16 = 65536
 	e.prevSignalType = SignalTypeInactive
@@ -2961,12 +2933,8 @@ func (e *Encoder) Reset() {
 	}
 	e.inputQualityBandQ15 = [silkVADNBands]int{}
 	e.variableHPSmth1Q15 = variableHPSmth1Initial()
-	e.prevEnergy = 1.0
 	for i := range e.prevLPC {
 		e.prevLPC[i] = 0
-	}
-	for i := range e.prevNLSF {
-		e.prevNLSF[i] = math.Pi * float64(i+1) / float64(e.lpcOrder+1)
 	}
 	if len(e.prevNLSFQ15) != e.lpcOrder {
 		e.prevNLSFQ15 = make([]int16, e.lpcOrder)

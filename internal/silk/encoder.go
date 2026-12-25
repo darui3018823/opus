@@ -2494,9 +2494,14 @@ func (e *Encoder) closedLoopNSQWithRateScale(
 		rateScale = 1
 	}
 
-	x16 := scratchSlice(&e.frameScratch.nsqX16, e.frameSize)
-	for i := 0; i < e.frameSize && i < len(signal); i++ {
-		x16[i] = clamp16(int32(math.Round(signal[i] * 32768.0)))
+	// The rate loop comes back with the same signal and shaping.
+	again := e.nsqReuse != nil && e.nsqReuse.on && e.nsqReuse.haveInput
+	x16 := e.frameScratch.nsqX16
+	if !again {
+		x16 = scratchSlice(&e.frameScratch.nsqX16, e.frameSize)
+		for i := 0; i < e.frameSize && i < len(signal); i++ {
+			x16[i] = clamp16(int32(math.Round(signal[i] * 32768.0)))
+		}
 	}
 
 	var gainsQ16 [silkMaxNBSubframes]int32
@@ -2525,12 +2530,18 @@ func (e *Encoder) closedLoopNSQWithRateScale(
 
 	pitchGain := estimatePitchGainFromLTP(ltpCoeffsQ14)
 	var shape silkNoiseShapeAnalysis
-	if e.haveShape32 {
+	if again {
+		shape = e.nsqReuse.shape
+		shape.Lambda_Q10 = silkFloat2Int(f32(e.lambda32 * 1024))
+	} else if e.haveShape32 {
 		// wrappers_FLP.c conversions of the float32 noise_shape_analysis_FLP
 		// outputs: AR_Q13, LF_shp_Q14, Tilt_Q14, HarmShapeGain_Q14, Lambda_Q10
 		// and everything else the quantiser reads, so the float64 analysis
 		// is not needed.
 		e.applyShape32(&shape, signalType, quantOffset)
+		if e.nsqReuse != nil && e.nsqReuse.on {
+			e.nsqReuse.haveInput, e.nsqReuse.shape = true, shape
+		}
 	} else {
 		shape = e.analyzeNoiseShapeFLP(signal, lpcQ12, signalType, quantOffset, pitchLags, pitchGain, e.speechActivity)
 	}

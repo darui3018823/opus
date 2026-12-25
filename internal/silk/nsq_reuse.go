@@ -19,6 +19,11 @@ type nsqReuse struct {
 	on    bool
 	saved [silkMaxNBSubframes - 1][nsqReuseWays]nsqCheckpoint
 	next  [silkMaxNBSubframes - 1]int
+
+	// haveInput is set once frameScratch.nsqX16 and shape are those of the
+	// frame. Only Lambda_Q10 in shape changes.
+	haveInput bool
+	shape     silkNoiseShapeAnalysis
 }
 
 // nsqCheckpoint is the state after some subframes, and what they depended on.
@@ -45,7 +50,7 @@ func (e *Encoder) startNSQReuse() {
 		e.nsqReuse = new(nsqReuse)
 	}
 	r := e.nsqReuse
-	r.on = true
+	r.on, r.haveInput = true, false
 	for sf := range r.saved {
 		for way := range r.saved[sf] {
 			r.saved[sf][way].valid = false

@@ -40,11 +40,26 @@ func pvqURowsCover(n, k int) bool {
 	return min(n, k+1) < pvqURowsSmall && max(n, k+1) < pvqURowsLarge
 }
 
-// pvqV is min(V(n,k), 2^32-1), the size of the (n,k) codebook.
+// pvqV is min(V(n,k), 2^32-1), the size of the (n,k) codebook. The dense
+// table serves every CELT codebook, so a decode does not call celtPVQU on
+// each band.
 func pvqV(n, k int) uint32 {
 	if uint(k) <= pvqURowsMaxK && uint(n) < pvqURowsLarge {
 		row := &pvqURows[n]
 		return uint32(min(uint64(row[k])+uint64(row[k+1]), cwrsMax))
+	}
+	if uint(n) < pvqURowsSmall && uint(k) < pvqURowsLarge-1 {
+		row := &pvqUWide[n]
+		return uint32(min(uint64(row[k])+uint64(row[k+1]), cwrsMax))
+	}
+	if uint(n) < pvqUTableSmall && uint(k) < pvqUTableLarge-1 {
+		var a, b uint32
+		if n <= k {
+			a, b = pvqUTable[n][k], pvqUTable[n][k+1]
+		} else {
+			a, b = pvqUTable[k][n], pvqUTable[k+1][n]
+		}
+		return uint32(min(uint64(a)+uint64(b), cwrsMax))
 	}
 	return uint32(cwrsV(n, k))
 }

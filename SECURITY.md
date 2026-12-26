@@ -7,9 +7,9 @@ The following versions of this project are currently supported with security upd
 | Version | Supported | Notes |
 |---------|-----------|-------|
 | latest (`main`) | ✅ Full support | Active development branch |
-| `v1.8.x` | ✅ Security fixes | Current stable release line |
-| `v1.7.x` | ✅ Security fixes | Previous stable release line |
-| `< v1.7.0` | ❌ Not supported | Upgrade to the current stable release |
+| `v1.10.x` | ✅ Security fixes | Current stable release line |
+| `v1.9.x` | ✅ Security fixes | Previous stable release line |
+| `< v1.9.0` | ❌ Not supported | Upgrade to the current stable release |
 
 ---
 

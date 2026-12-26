@@ -4,8 +4,8 @@ package opus
 
 // Public module version generated from VERSION.
 const (
-	Version      = "1.9.1"
+	Version      = "1.10.0"
 	VersionMajor = 1
-	VersionMinor = 9
-	VersionPatch = 1
+	VersionMinor = 10
+	VersionPatch = 0
 )

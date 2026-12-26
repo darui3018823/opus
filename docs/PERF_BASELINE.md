@@ -862,3 +862,51 @@ across runs, so no end-to-end percentage is claimed. Verification:
 amd64/arm64), Go 1.24.11 builds, and the FMA scans all pass. No
 `qemu-aarch64` was available; the arm64 path of the new code is the
 generic-Go fallback.
+
+## v1.10.0 Against v1.9.1 and libopus (2026-12-27)
+
+i7-11700, Windows 11, Go 1.27.4, code at `e2a1dc7`.
+
+Real audio: a 60 s excerpt from the middle of four 48 kHz stereo tracks (a
+J-POP song and a talk, both decoded from Opus, and two lossless rock tracks),
+unconstrained VBR, complexity 10, 20 ms frames, int16 input. Whole-process
+wall time including file I/O, median of five runs in rotating order, geometric
+mean over the tracks. libopus 1.6.1 is `opus_demo` built with gcc 16.1 -O2,
+as plain C and with its SSE to AVX2 kernels:
+
+| Task (times real time) | v1.9.1 | v1.10.0 | libopus plain C | libopus SIMD | v1.10.0 / v1.9.1 |
+|---|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 94x | 275x | 130x | 167x | 2.92 |
+| encode 64 kb/s | 91x | 250x | 120x | 153x | 2.76 |
+| encode 128 kb/s | 72x | 187x | 96x | 126x | 2.58 |
+| decode 64 kb/s | 385x | 684x | 439x | 464x | 1.78 |
+
+Every v1.10.0 packet matched v1.9.1 and plain-C libopus (12 cells of about
+3,000 packets), and the decoded PCM matched v1.9.1. All tracks are CELT at 64 and
+128 kb/s; at 16 kb/s the talk is all hybrid. No packet was SILK-only, so see
+the table below for SILK.
+
+Single runs varied by 4% to 15% in most cells and by up to 80% in a few, so
+small differences mean little. On two of the tracks, `GOMAXPROCS=1` gave the
+same speed, this codec used 31% to 39% fewer CPU cycles than the SIMD
+libopus, and building libopus with `-O3` made it at most 6% faster. Other
+CPUs, compilers and libopus builds can rank differently.
+
+Synthetic benchmarks (`go test -bench`, per 20 ms frame, eight interleaved
+rounds against v1.9.1): time -61% in the geometric mean over 22 rows, each
+with p <= 0.01.
+
+| Benchmark | v1.9.1 | v1.10.0 | time | allocs/op |
+|---|---:|---:|---:|---:|
+| encode celt/stereo/128k | 180.0 µs | 67.8 µs | -62% | 13 to 9 |
+| encode silk/mono/12k | 405.1 µs | 182.4 µs | -55% | 88 to 4 |
+| encode hybrid/stereo/36k | 750.2 µs | 287.1 µs | -62% | 137 to 3 |
+| encode silk/stereo/12k, complexity 10 | 772.1 µs | 221.5 µs | -71% | 93 to 4 |
+| encode 5.1 | 680.9 µs | 282.7 µs | -58% | 53 to 49 |
+| decode celt/stereo | 53.6 µs | 26.9 µs | -50% | 0 |
+| decode silk/stereo | 44.8 µs | 15.6 µs | -65% | 0 |
+| decode hybrid/stereo | 77.6 µs | 32.7 µs | -58% | 0 |
+| decode 5.1 | 117.4 µs | 54.2 µs | -54% | 8 |
+| DecodePLC | 218.5 µs | 79.3 µs | -64% | 1 to 4 |
+
+ARM64 speed was not measured.

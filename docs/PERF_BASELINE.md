@@ -828,3 +828,37 @@ Geometric mean over `0ae1e94`: −3.36% for `BenchmarkPerfDefault`, −6.05% for
 for `BenchmarkDecodeOfficialVectors`, and −5.62% overall (22 rows). No native
 arm64 hardware timings are recorded; all 26 new NEON kernels were verified
 bit-exact under `qemu-aarch64`.
+
+## SIMD Kernels, Phase 9 (2026-12-27)
+
+Three follow-up commits on `dev` (`37a58f3`..`095f2ad`, base `ce99508`)
+target CELT PVQ decode and block ordering without changing packets, final
+ranges or decoded PCM:
+
+- `37a58f3`: `pvqV` reads the dense PVQ codebook-size tables
+  (`pvqURows`, `pvqUWide`, `pvqUTable`) before the recursive fallback.
+- `797fe12`: `cwrsiRows` unpacks `n == 4, k <= 8` bands directly from
+  `pvqQuads` and skips the `kernels.CWRSI` call for small bands.
+- `095f2ad`: adds `kernels.Interleave` (SSE2 on amd64 for stride 2 and
+  strides divisible by 4; generic loop elsewhere) and uses it with
+  `kernels.Deinterleave` in `deinterleaveHadamard`/`interleaveHadamard`
+  when `hadamard == 0`.
+
+Kernel benchmark (`BenchmarkInterleave`/`BenchmarkDeinterleave`, min of 3
+runs, `-cpu=1`, 960 samples, i7-11700):
+
+| stride | Interleave SSE2 | Interleave generic | Deinterleave SSE2 | Deinterleave generic |
+|---:|---:|---:|---:|---:|
+| 2 | 105.2 ns | 1532 ns | 134.2 ns | 563.6 ns |
+| 4 | 143.4 ns | 1103 ns | 145.1 ns | 607.1 ns |
+| 8 | 176.5 ns | 1024 ns | 127.9 ns | 1207 ns |
+
+End-to-end interleaved A/B of `BenchmarkPerfDefault` and
+`BenchmarkDecodeOfficialVectors` on the shared Windows host could not
+resolve the small expected gains: identical binaries differed by 1-5%
+across runs, so no end-to-end percentage is claimed. Verification:
+`go test -count=1 ./...`, `-tags purego`, race subset, 10 s fuzzing of
+`FuzzKernelsFloat`/`FuzzKernelsFixed`, `go vet` (default/`purego`,
+amd64/arm64), Go 1.24.11 builds, and the FMA scans all pass. No
+`qemu-aarch64` was available; the arm64 path of the new code is the
+generic-Go fallback.

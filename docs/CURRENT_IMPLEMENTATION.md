@@ -1,6 +1,6 @@
 # Current Implementation Snapshot
 
-Last reviewed: 2026-12-26 (`internal/kernels`, performance; the rest 2026-10-09)
+Last reviewed: 2026-12-27 (`internal/kernels`, performance; the rest 2026-10-09)
 
 This document describes what the code currently implements. It is intentionally
 more conservative than the roadmap and README marketing text: when this file
@@ -836,6 +836,12 @@ or the build. On amd64 (without the `purego` tag):
   `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis.
 - CELT decoder and output: `Haar`, `StereoMerge`, `Scale`, `ScaleInt32`,
   `TDACWindow`, `Int16ToFloat32`, `InterleaveInt16` and `WithinUnit`.
+- PVQ band order and codebook search: `Deinterleave` (amd64 SSE2 and arm64
+  NEON) and `Interleave` (amd64 SSE2 for stride 2 and strides divisible
+  by 4; generic loop on arm64 and other builds) transpose rows of a block,
+  and `CWRSI` (amd64 SSE2 and arm64 NEON) searches a codebook row. The
+  `internal/celt` decoder reads `pvqV` from the dense PVQ tables and
+  unpacks small quad bands without a kernel call.
 - `MaxAbs64` and `EnergyEstimate64` serve the input checks, `DotEstimate32`
   and `StereoAbsEstimate` the CELT encoder's decisions. The last bits of the
   three estimates depend on the build; callers only use them to rule out
@@ -1799,6 +1805,17 @@ Behavior changes from the audit fixes that callers can observe:
   allocs/op), adds `Up2HQ2` and `CWRSI` kernels, and brings 26 phase-7/8
   kernels to FMA-free ARM64 NEON. Records: phases 7 and 8 in
   `.claude/specs/simd-kernels-v2.md` and `docs/PERF_BASELINE.md`.
+- Performance follow-ups after phase 8 (`37a58f3`..`095f2ad`, 2026-12-27):
+  `pvqV` checks the dense PVQ codebook-size tables before the recursive
+  fallback, `cwrsiRows` unpacks `n == 4` bands with `k <= 8` directly from
+  `pvqQuads` without calling the PVQ kernel, and
+  `deinterleaveHadamard`/`interleaveHadamard` use
+  `kernels.Deinterleave`/`kernels.Interleave` when `hadamard == 0`.
+  Packets, final ranges and decoded PCM are unchanged. Kernel benchmarks
+  show `Interleave` 5-15x faster than its reference loop; end-to-end A/B on
+  the shared Windows host could not resolve the small gains above noise.
+  Records: phase 9 in `.claude/specs/simd-kernels-v2.md` and
+  `docs/PERF_BASELINE.md`.
 
 ## Practical Use Today
 

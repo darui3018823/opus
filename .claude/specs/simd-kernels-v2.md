@@ -3,7 +3,7 @@
 - **Objective:** speed up the hottest inner loops with vector instructions
   while every packet, final range and decoded sample stays bit-identical to
   the scalar build on every architecture.
-- **Status (last updated 2026-12-25, phase 7):** phase 1 is implemented on
+- **Status (last updated 2026-12-27, phase 9):** phase 1 is implemented on
   `perf/simd-pitch-xcorr` (PR #42): the `internal/kernels` package with
   three amd64 kernels, its tests, and the CI guards. The first part of
   phase 2 (warped AR noise shaping and short-term prediction across
@@ -17,7 +17,8 @@
   merged. Phase 6 (the rest of the encoder, and float32 synthesis in the
   decoder) was developed on `claude/happy-curie-vvk427` and is on `dev`.
   Phase 7 (CELT analysis and band coding, plain SILK quantizer, decoder
-  synthesis) is on `claude/lucid-turing-wyhqw8`.
+  synthesis) is on `claude/lucid-turing-wyhqw8`. Phases 8 and 9 are
+  merged on `dev`.
 - **Inputs:** the four 2026-11-22 performance audits (ARCH-03 in
   [the Gemini high audit](../memory/audits/2026-11-22-perf-memory-optimization-audit.md)),
   CPU profiles of `BenchmarkPerfDefault` and `BenchmarkDecodeOfficialVectors`
@@ -654,6 +655,67 @@ kernels (removing every stub from `internal/kernels/arch_arm64.go`):
 - Go 1.24.11 compatibility: `GOTOOLCHAIN=go1.24.11 CGO_ENABLED=0 go build ./...`
   clean for both `amd64` and `arm64`.
 - 5-round interleaved A/B against `0ae1e94` recorded in `docs/PERF_BASELINE.md`.
+
+## Phase 9 (2026-12-27): PVQ decode and block-order follow-ups
+
+Commits `37a58f3`..`095f2ad` on `dev` (base `ce99508`) are three small
+follow-ups from the post-phase-8 decode profile. Packets, final ranges and
+decoded PCM are unchanged:
+
+- **Dense PVQ codebook-size lookup (`37a58f3`):** `pvqV` now checks
+  `pvqURows`, `pvqUWide` and `pvqUTable` before falling back to the
+  recursive `cwrsV`, covering every CELT codebook without per-band row
+  calculations. `TestPVQVMatchesCwrsV` checks the dense paths against the
+  recursive definition across the CELT range.
+- **Skip the PVQ kernel for small bands (`797fe12`):** `cwrsiRows` unpacks
+  `n == 4, k <= 8` bands directly from `pvqQuads` without calling
+  `kernels.CWRSI`; `k <= 1` and other small cases avoid the call too. The
+  extracted `unpackQuad` helper is shared with the post-kernel path.
+- **`Interleave` kernel for block order (`095f2ad`):** `kernels.Interleave`
+  is the inverse of `Deinterleave`, with SSE2 implementations on amd64
+  for stride 2 (`interleave2SSE`) and strides divisible by 4
+  (`interleave4SSE`), and a generic loop elsewhere. `deinterleaveHadamard`
+  and `interleaveHadamard` now call `kernels.Deinterleave` and
+  `kernels.Interleave` when `hadamard == 0` (the Hadamard paths keep
+  `reorder`). The kernel has argument-check, reference-comparison and
+  fuzz coverage.
+
+Profile after the changes (`BenchmarkDecodeOfficialVectors`,
+`dec10_new.prof`): `cwrsiSSE2` 5.28% flat, `kernels.CWRSI` 7.57%
+cumulative, `cwrsiRows` 8.72% cumulative, `algUnquant` 21.10%
+cumulative.
+
+### Tried and dropped in phase 9
+
+- **Lowering `deemphMin` below 480:** a temporary benchmark showed the
+  segmented AVX `Deemphasis2` is not faster than the generic loop for
+  `n = 120, 240, 360` on this host (only wins at `n >= 480`), so the
+  threshold stays.
+- **Extending `pvqQuadMaxK` beyond 8:** `k <= 12` is about 266 KB and
+  `k <= 16` about 800 KB of table; rejected because the cache cost likely
+  outweighs the saved small-band unpack.
+
+### Verification of phase 9
+
+- `go test -count=1 ./...` and `go test -count=1 -tags purego ./...`: pass.
+- `go test -count=1 -race ./internal/kernels/ ./internal/entcode/
+  ./internal/celt/ ./internal/silk/` and root `-race` regression tests:
+  pass.
+- 10 s each of `FuzzKernelsFloat` and `FuzzKernelsFixed`: pass.
+- `go vet` (default and `purego`, `amd64` and `arm64`), Go 1.24.11 builds
+  (`amd64`, `linux/arm64`), and `GOOS=linux GOARCH=arm64 CGO_ENABLED=0
+  go build ./...`: clean.
+- FMA scans: no FMA in repository arm64 build output and none in `*.s`.
+- No `qemu-aarch64` was available on this host. The new code is either
+  pure Go or amd64-specific (`Interleave` SSE2, whose fallback is the
+  generic reference), so the amd64 and `purego` test matrices cover the
+  arm64 fallback.
+- End-to-end interleaved A/B on the shared Windows host could not resolve
+  the small expected gains (identical binaries varied by 1-5% between
+  runs). Kernel-level benchmark (`BenchmarkInterleave`/
+  `BenchmarkDeinterleave`, min of 3 runs, `-cpu=1`) shows `Interleave`
+  10-15x faster than generic at stride 2 and 5-7x at strides 4 and 8.
+  No end-to-end percentage is claimed.
 
 ## Not planned
 

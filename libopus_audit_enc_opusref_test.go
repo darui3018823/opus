@@ -25,7 +25,7 @@ import (
 )
 
 func auditOraclePath() string {
-	return filepath.Join(os.TempDir(), "opusoracle_audit", "enc_oracle.exe")
+	return filepath.Join(".oracle", "opusoracle_audit", "enc_oracle.exe")
 }
 
 type aStep struct {

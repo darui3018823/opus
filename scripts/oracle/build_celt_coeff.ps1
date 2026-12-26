@@ -1,11 +1,12 @@
 param(
-    [string]$Output = (Join-Path ([System.IO.Path]::GetTempPath()) 'opus_celt_coeff_oracle.exe')
+    [string]$Output = (Join-Path $PSScriptRoot '../../.oracle/celt_coeff/opus_celt_coeff_oracle.exe')
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $celt = Join-Path $repo 'libopus/celt'
-$generated = Join-Path ([System.IO.Path]::GetTempPath()) 'opus_celt_decoder_coeff_instr.c'
+New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot '../../.oracle/celt_coeff') | Out-Null
+$generated = Join-Path $PSScriptRoot '../../.oracle/celt_coeff/opus_celt_decoder_coeff_instr.c'
 $source = Get-Content (Join-Path $celt 'celt_decoder.c') -Raw
 
 $helper = @'
@@ -165,7 +166,7 @@ $source = [regex]::Replace($source, $deemphasisPattern,
     '$1' + "`r`n   " + 'oracle_dump_pcm(pcm, CC, N);', 1)
 Set-Content -LiteralPath $generated -Value $source
 
-$generatedBands = Join-Path ([System.IO.Path]::GetTempPath()) 'opus_celt_bands_coeff_instr.c'
+$generatedBands = Join-Path $PSScriptRoot '../../.oracle/celt_coeff/opus_celt_bands_coeff_instr.c'
 $bandsSource = Get-Content (Join-Path $celt 'bands.c') -Raw
 $bandsHelper = @'
 
@@ -228,7 +229,7 @@ $bandsSource = $bandsSource.Replace($denormGainMarker,
     $denormGainMarker + "`r`n" + $denormGainTrace)
 Set-Content -LiteralPath $generatedBands -Value $bandsSource
 
-$generatedVQ = Join-Path ([System.IO.Path]::GetTempPath()) 'opus_celt_vq_coeff_instr.c'
+$generatedVQ = Join-Path $PSScriptRoot '../../.oracle/celt_coeff/opus_celt_vq_coeff_instr.c'
 $vqSource = Get-Content (Join-Path $celt 'vq.c') -Raw
 $vqHelper = @'
 
@@ -309,7 +310,7 @@ $vqSuffix = $vqSuffix.Replace($rotationMarker, $rotationMarker + "`r`n" +
 $vqSource = $vqPrefix + $vqSuffix
 Set-Content -LiteralPath $generatedVQ -Value $vqSource
 
-$generatedCWRS = Join-Path ([System.IO.Path]::GetTempPath()) 'opus_celt_cwrs_coeff_instr.c'
+$generatedCWRS = Join-Path $PSScriptRoot '../../.oracle/celt_coeff/opus_celt_cwrs_coeff_instr.c'
 $cwrsSource = Get-Content (Join-Path $celt 'cwrs.c') -Raw
 $cwrsInclude = '#include "os_support.h"'
 if (-not $cwrsSource.Contains($cwrsInclude)) { throw "cwrs include marker not found" }

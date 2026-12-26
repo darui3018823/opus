@@ -14,7 +14,9 @@ import (
 	opus "github.com/darui3018823/opus"
 )
 
-func oraclePath() string { return filepath.Join(os.TempDir(), "opusdecaudit", "dec_oracle.exe") }
+func oraclePath() string {
+	return filepath.Join("..", "..", "..", ".oracle", "opusdecaudit", "dec_oracle.exe")
+}
 
 const (
 	fmtI16 = 0

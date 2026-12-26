@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$bld = Join-Path ([System.IO.Path]::GetTempPath()) "opusdecaudit"
+$bld = Join-Path $PSScriptRoot "../../../.oracle/opusdecaudit"
 New-Item -ItemType Directory -Force $bld | Out-Null
 $srcDir = (Resolve-Path (Join-Path $PSScriptRoot "../../../libopus")).Path
 $celt = "$srcDir/celt"; $silk = "$srcDir/silk"; $opusSrc = "$srcDir/src"

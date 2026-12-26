@@ -217,9 +217,9 @@ Go 側トレースと diff する。これが今回の全進捗を支えた。
 
 - 計装済みソースとビルドスクリプトは **`scripts/oracle/`** に永続保存済み:
   `oracle.c`（自作main）, `celt_decoder_instr.c`, `bands_instr.c`, `cwrs_instr.c`, `build.ps1`。
-- 再ビルド: `pwsh scripts/oracle/build.ps1` → `$env:TEMP\opusoracle\oracle.exe`
+- 再ビルド: `pwsh scripts/oracle/build.ps1` → `.oracle\opusoracle\oracle.exe`
   （opus-1.5.2 ソースが無ければ自動 DL。gcc/curl/tar 必要。**-DCUSTOM_MODES は付けない**＝静的モード使用）。
-- 実行: `& $env:TEMP\opusoracle\oracle.exe <testvectorNN.bit> <pktIndex>`
+- 実行: `& .oracle\opusoracle\oracle.exe <testvectorNN.bit> <pktIndex>`
   → stderr に `[stage] tell tellf rng` / `QB band.. -> tellf rng` / `DP n=.. k=.. V=.. tellf a->b` / `RESULT finalrng==expected`。
 - 重要: libopus 1.5.x と 1.6.x で CELT decode 経路と全テーブルは凍結＝ground truth として等価。
 - 詳細はメモリ `[[opus-libopus-instrumented-oracle]]`（`opus_libopus_oracle.md`）。

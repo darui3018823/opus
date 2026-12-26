@@ -3,8 +3,8 @@
 # its own directory so the shared oracle is untouched.
 #
 #   pwsh scripts/oracle/build_encoder_audit.ps1
-#   <os temp dir>/opusoracle_audit/enc_oracle.exe --script-enc <rate> <channels> <app> <pcm.f32> <script>
-#   <os temp dir>/opusoracle_audit/enc_oracle.exe --script-ms <rate> <channels> <family> <app> <pcm.f32> <script>
+#   .oracle/opusoracle_audit/enc_oracle.exe --script-enc <rate> <channels> <app> <pcm.f32> <script>
+#   .oracle/opusoracle_audit/enc_oracle.exe --script-ms <rate> <channels> <family> <app> <pcm.f32> <script>
 #
 # The script modes encode raw float32 PCM under a control script (frame
 # encodes, CTL changes, reset, lookahead, traces, output buffer size) and
@@ -16,8 +16,8 @@
 param([string]$Source = "")
 
 $ErrorActionPreference = 'Stop'
-# The oracle lands where the Go tests look for it (os.TempDir()/opusoracle).
-$bld = Join-Path ([System.IO.Path]::GetTempPath()) "opusoracle_audit"
+# The oracle lands where the Go tests look for it (.oracle/ in the repository, ignored by git).
+$bld = Join-Path $PSScriptRoot "../../.oracle/opusoracle_audit"
 New-Item -ItemType Directory -Force $bld | Out-Null
 
 $srcDir = if ($Source -ne "") { (Resolve-Path $Source).Path } else { (Resolve-Path (Join-Path $PSScriptRoot "../../libopus")).Path }

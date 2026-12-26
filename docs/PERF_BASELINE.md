@@ -772,3 +772,59 @@ operation are the same or lower in every `BenchmarkPerf*` workload.
 The comparison with libopus was not repeated. No arm64 timings are recorded;
 most kernels of this phase have no NEON version, so arm64 gains what the Go
 code gains.
+
+## SIMD Kernels & Allocation Cleanup, Phase 8 (2026-12-26)
+
+Commits `5aaafea`..`4ed4241` on `dev` (base `0ae1e94`, the merge of PR #57)
+target the remaining post-phase-7 hotspots on amd64, eliminate per-frame heap
+allocations in the SILK/hybrid encoder, and bring 26 phase-7/8 kernels to
+FMA-free ARM64 NEON. Packets, final ranges, and decoded PCM are bit-identical
+to `0ae1e94` across default amd64, `-tags purego`, and arm64 (verified under
+`qemu-aarch64`).
+
+Median of 5 interleaved runs (`-cpu=1`, `-benchtime=400ms` for encode with
+`-benchmem`, `-benchtime=300ms` for official vectors) on a shared Linux VM
+(`Intel(R) Xeon(R) CPU @ 2.00GHz`, AVX2), Go 1.27.4, comparing `0ae1e94`
+(`base`) against `4ed4241` (`dev`):
+
+### Encode (`BenchmarkPerfDefault` and `BenchmarkPerfDefaultComplexity10`)
+
+| Workload | base | dev | time Δ | allocs (base → dev) |
+|---|---:|---:|---:|---:|
+| `encode/celt/mono/96k` | 86.0 µs | 84.6 µs | −1.62% | 1088 B / 8 → 1088 B / 8 |
+| `encode/celt/stereo/128k` | 118.6 µs | 118.7 µs | +0.11% | 1592 B / 9 → 1593 B / 9 |
+| `encode/hybrid/mono/24k` | 191.5 µs | 183.7 µs | −4.08% | 2587 B / 32 → 128 B / 3 |
+| `encode/hybrid/stereo/36k` | 550.9 µs | 505.2 µs | −8.30% | 22434 B / 87 → 418 B / 3 |
+| `encode/silk/mono/12k` | 323.8 µs | 315.2 µs | −2.67% | 3684 B / 58 → 194 B / 4 |
+| `encode/silk/stereo/12k` | 349.1 µs | 337.4 µs | −3.36% | 3656 B / 57 → 210 B / 4 |
+| `c10 encode/hybrid/mono/24k` | 239.9 µs | 225.5 µs | −6.00% | 2623 B / 32 → 167 B / 3 |
+| `c10 encode/hybrid/stereo/36k` | 627.4 µs | 594.1 µs | −5.30% | 22581 B / 88 → 533 B / 3 |
+| `c10 encode/silk/mono/12k` | 384.8 µs | 354.4 µs | −7.90% | 3648 B / 56 → 231 B / 4 |
+| `c10 encode/silk/stereo/12k` | 430.9 µs | 409.5 µs | −4.95% | 3777 B / 58 → 272 B / 4 |
+
+### Decode (`BenchmarkDecodeOfficialVectors`)
+
+| Vector | base | dev | change |
+|---|---:|---:|---:|
+| `tv01` | 130.9 ms | 122.3 ms | −6.53% |
+| `tv02` | 21.7 ms | 17.7 ms | −18.42% |
+| `tv03` | 20.8 ms | 18.0 ms | −13.39% |
+| `tv04` | 28.1 ms | 24.5 ms | −12.66% |
+| `tv05` | 59.2 ms | 53.1 ms | −10.30% |
+| `tv06` | 59.2 ms | 55.5 ms | −6.24% |
+| `tv07` | 61.0 ms | 60.7 ms | −0.35% |
+| `tv08` | 57.9 ms | 57.2 ms | −1.15% |
+| `tv09` | 106.7 ms | 111.2 ms | +4.26%* |
+| `tv10` | 128.4 ms | 124.6 ms | −2.94% |
+| `tv11` | 78.7 ms | 76.6 ms | −2.70% |
+| `tv12` | 22.1 ms | 20.7 ms | −6.32% |
+
+\* Shared-VM jitter: an 8-round interleaved follow-up on `tv07`–`tv09` measured
+`tv09` min 106.3 ms → 105.3 ms (−0.91%, median +1.58%), `tv08` min −2.56%, and
+`tv07` min −1.57%.
+
+Geometric mean over `0ae1e94`: −3.36% for `BenchmarkPerfDefault`, −6.05% for
+`BenchmarkPerfDefaultComplexity10` (−4.44% across all 10 encode rows), −6.60%
+for `BenchmarkDecodeOfficialVectors`, and −5.62% overall (22 rows). No native
+arm64 hardware timings are recorded; all 26 new NEON kernels were verified
+bit-exact under `qemu-aarch64`.

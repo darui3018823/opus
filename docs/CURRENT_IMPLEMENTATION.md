@@ -1,6 +1,6 @@
 # Current Implementation Snapshot
 
-Last reviewed: 2026-12-25 (`internal/kernels`; the rest 2026-10-09)
+Last reviewed: 2026-12-26 (`internal/kernels`, performance; the rest 2026-10-09)
 
 This document describes what the code currently implements. It is intentionally
 more conservative than the roadmap and README marketing text: when this file
@@ -1792,8 +1792,12 @@ Behavior changes from the audit fixes that callers can observe:
   `ErrPacketTooLarge`; `Head.Validate` rejects family 2 and 3 channel counts
   that are not an Ambisonics layout.
 - Performance after v1.9.1, without any change of packets, final ranges or
-  PCM: on a Linux VM with AVX2, encoding takes 26% and decoding 35% less time
-  than at `7d34e5b` (geometric means). Records: phase 7 in
+  PCM: on a Linux VM with AVX2, phase 7 reduced encoding time by 26% and
+  decoding by 35% over `7d34e5b` (geometric means); phase 8 (`5aaafea`..`4ed4241`)
+  adds a further −4.4% encode / −6.6% official-vector decode on amd64, removes
+  per-frame SILK/hybrid encoder heap allocations (hybrid stereo 87 → 3
+  allocs/op), adds `Up2HQ2` and `CWRSI` kernels, and brings 26 phase-7/8
+  kernels to FMA-free ARM64 NEON. Records: phases 7 and 8 in
   `.claude/specs/simd-kernels-v2.md` and `docs/PERF_BASELINE.md`.
 
 ## Practical Use Today

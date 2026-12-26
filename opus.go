@@ -4902,6 +4902,7 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 			d.lastPitch = info.dec.Pitch() * 48 / rateKHz
 			d.silkPitch48 = d.lastPitch
 			d.prevSilkInternalCh = pktChannels
+			d.silkPrimaryOwner[ri] = int8(ci + 1)
 			return nil, false, fmt.Errorf("%w: %w", ErrInternalError, celt.ErrRangeOverrun)
 		}
 	}

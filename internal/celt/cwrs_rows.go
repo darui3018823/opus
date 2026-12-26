@@ -93,6 +93,17 @@ func maskGE(a, b uint32) int32 {
 	return ^int32((int64(a) - int64(b)) >> 63)
 }
 
+// unpackQuad writes the (4,k) vector with index i from pvqQuads into y and
+// returns its energy.
+func unpackQuad(y []int32, k int, i uint32) int32 {
+	e := pvqQuads[pvqQuadBase[k]+i]
+	y[0] = int32(e<<26) >> 26
+	y[1] = int32(e<<20) >> 26
+	y[2] = int32(e<<14) >> 26
+	y[3] = int32(e<<8) >> 26
+	return int32(e >> 24)
+}
+
 // cwrsiRows decodes index i of the (len(y),k) codebook into y, as libopus
 // cwrsi does, and returns the energy of the vector. It needs len(y) >= 2 and
 // pvqURowsCover.
@@ -103,16 +114,20 @@ func maskGE(a, b uint32) int32 {
 // U(n,k') <= i < U(n,k'+1). Signs are random, so they are computed without
 // a branch.
 func cwrsiRows(y []int32, k int, i uint32) int32 {
-	pos, k, i, yy := kernels.CWRSI(y, k, i, pvqURows, pvqUWide, pvqQuadMaxK)
-	n := len(y) - pos
+	n := len(y)
+	var pos int
+	var yy int32
+	if n >= 4 {
+		if n == 4 && k > 1 && k <= pvqQuadMaxK {
+			return unpackQuad(y[:4], k, i)
+		}
+		if k > 1 && (n > 4 || k > pvqQuadMaxK) {
+			pos, k, i, yy = kernels.CWRSI(y, k, i, pvqURows, pvqUWide, pvqQuadMaxK)
+			n -= pos
+		}
+	}
 	if n == 4 && k > 1 && k <= pvqQuadMaxK {
-		e := pvqQuads[pvqQuadBase[k]+i]
-		y := y[pos:][:4]
-		y[0] = int32(e<<26) >> 26
-		y[1] = int32(e<<20) >> 26
-		y[2] = int32(e<<14) >> 26
-		y[3] = int32(e<<8) >> 26
-		return yy + int32(e>>24)
+		return yy + unpackQuad(y[pos:][:4], k, i)
 	}
 	if n == 3 && k > 1 {
 		// U(3,k) = 2k^2-2k+1 for k > 0, so a square root finds the pulses

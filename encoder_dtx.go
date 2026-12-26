@@ -84,10 +84,13 @@ func (e *Encoder) trackPeakSignalEnergy(pcm []float64, isSilence bool, analysis 
 	// MAX32(a, b) is (a > b ? a : b): a NaN frame energy replaces the
 	// peak, which the next frame's energy then replaces in turn.
 	decayed := float32(float32(0.999) * e.peakSignalEnergy)
-	// An estimate clearly below the decayed peak settles the comparison.
-	if n := len(pcm); n > 0 && kernels.EnergyEstimate64(pcm)/float32(n) < 0.99*decayed {
-		e.peakSignalEnergy = decayed
-		return
+	// An estimate clearly below the decayed peak settles the comparison, but
+	// not near the float32 limit, where the exact sum may be infinite.
+	if n := len(pcm); n > 0 {
+		if sum := kernels.EnergyEstimate64(pcm); sum < 1e38 && sum/float32(n) < 0.99*decayed {
+			e.peakSignalEnergy = decayed
+			return
+		}
 	}
 	if en := frameEnergy(pcm); !(decayed > en) {
 		decayed = en

@@ -235,6 +235,9 @@ func TestDeinterleaveChecksLengths(t *testing.T) {
 	mustPanic(t, "short dst", func() { Deinterleave(make([]float32, 31), x, 4) })
 	mustPanic(t, "partial row", func() { Deinterleave(x, x[:31], 4) })
 	mustPanic(t, "no stride", func() { Deinterleave(x, x, 0) })
+	mustPanic(t, "Interleave short dst", func() { Interleave(make([]float32, 31), x, 4) })
+	mustPanic(t, "Interleave partial row", func() { Interleave(x, x[:31], 4) })
+	mustPanic(t, "Interleave no stride", func() { Interleave(x, x, 0) })
 }
 
 func TestPLCFiltersCheckLengths(t *testing.T) {

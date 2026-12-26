@@ -423,12 +423,22 @@ func getBlockOrder(n0, stride, hadamard int) *blockOrder {
 // deinterleaveHadamard is libopus deinterleave_hadamard from src to dst,
 // which must not overlap: it sorts the coefficients by block.
 func deinterleaveHadamard(dst, src []float32, n0, stride, hadamard int) {
+	if hadamard == 0 {
+		n := n0 * stride
+		kernels.Deinterleave(dst[:n], src[:n], stride)
+		return
+	}
 	reorder(dst, src, getBlockOrder(n0, stride, hadamard).split)
 }
 
 // interleaveHadamard is libopus interleave_hadamard, the inverse of
 // deinterleaveHadamard.
 func interleaveHadamard(dst, src []float32, n0, stride, hadamard int) {
+	if hadamard == 0 {
+		n := n0 * stride
+		kernels.Interleave(dst[:n], src[:n], stride)
+		return
+	}
 	reorder(dst, src, getBlockOrder(n0, stride, hadamard).merge)
 }
 

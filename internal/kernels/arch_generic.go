@@ -194,3 +194,5 @@ func iir24Arch(x, z []float32, den *[PLCOrder]float32) bool { return false }
 func cwrsiArch(y []int32, k int, i uint32, rows *[CWRSIRowsLarge][CWRSIRowsSmall]uint32, wide *[CWRSIRowsSmall][CWRSIRowsLarge]uint32, quadMaxK int) (int, int, uint32, int32, bool) {
 	return 0, k, i, 0, false
 }
+
+func interleaveArch(dst, src []float32, stride, n int) int { return 0 }

@@ -35,3 +35,5 @@ func deinterleaveArch(dst, src []float32, stride, n int) int {
 	}
 	return blocks * 4
 }
+
+func interleaveArch(dst, src []float32, stride, n int) int { return 0 }

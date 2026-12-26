@@ -3,7 +3,7 @@
 #include "textflag.h"
 
 // FAR_NEON adds smulwb(s[i-3-q], taps[2+q..5+q]) into V0.S4.
-// R19 holds &s[i-3-q], R20 holds &taps32[2+q].
+// taps[j] is at 8+4*j(RSP).
 #define FAR_NEON(sOff, tapOff) \
 	MOVW    sOff(R0), R8       \
 	VDUP    R8, V1.S4          \
@@ -16,14 +16,15 @@
 	VADD    V3.S4, V0.S4, V0.S4
 
 // func lpcSynthNEON(s, res *int32, a *[16]int16, order, blocks int) int
-TEXT ·lpcSynthNEON(SB), NOSPLIT, $80-48
+TEXT ·lpcSynthNEON(SB), NOSPLIT, $88-48
 	MOVD s+0(FP), R0
 	MOVD res+8(FP), R1
 	MOVD a+16(FP), R2
 	MOVD order+24(FP), R3
 	MOVD blocks+32(FP), R4
 
-	// Widen a[0..15] into int32 at 0(SP)..60(SP) and zero 64(SP)..76(SP).
+	// Widen a[0..15] into int32 at 8(RSP)..68(RSP) and zero 72(RSP)..84(RSP).
+	// 0(RSP) holds the saved LR, which tracebacks read.
 	VLD1   (R2), [V0.H8, V1.H8]
 	VSXTL  V0.H4, V2.S4
 	VSXTL2 V0.H8, V3.S4
@@ -31,6 +32,7 @@ TEXT ·lpcSynthNEON(SB), NOSPLIT, $80-48
 	VSXTL2 V1.H8, V5.S4
 	VEOR   V6.B16, V6.B16, V6.B16
 	MOVD   RSP, R8
+	ADD    $8, R8
 	VST1.P [V2.S4, V3.S4, V4.S4, V5.S4], 64(R8)
 	VST1   [V6.S4], (R8)
 
@@ -66,22 +68,22 @@ synthblock:
 	VMOV V7.B16, V0.B16
 	CMP  $10, R3
 	BLE  synthrows8
-	FAR_NEON(-64, 60) // q=13: s[-16], taps[15..18]
-	FAR_NEON(-60, 56) // q=12: s[-15], taps[14..17]
-	FAR_NEON(-56, 52) // q=11: s[-14], taps[13..16]
-	FAR_NEON(-52, 48) // q=10: s[-13], taps[12..15]
-	FAR_NEON(-48, 44) // q=9:  s[-12], taps[11..14]
-	FAR_NEON(-44, 40) // q=8:  s[-11], taps[10..13]
+	FAR_NEON(-64, 68) // q=13: s[-16], taps[15..18]
+	FAR_NEON(-60, 64) // q=12: s[-15], taps[14..17]
+	FAR_NEON(-56, 60) // q=11: s[-14], taps[13..16]
+	FAR_NEON(-52, 56) // q=10: s[-13], taps[12..15]
+	FAR_NEON(-48, 52) // q=9:  s[-12], taps[11..14]
+	FAR_NEON(-44, 48) // q=8:  s[-11], taps[10..13]
 
 synthrows8:
-	FAR_NEON(-40, 36) // q=7:  s[-10], taps[9..12]
-	FAR_NEON(-36, 32) // q=6:  s[-9],  taps[8..11]
-	FAR_NEON(-32, 28) // q=5:  s[-8],  taps[7..10]
-	FAR_NEON(-28, 24) // q=4:  s[-7],  taps[6..9]
-	FAR_NEON(-24, 20) // q=3:  s[-6],  taps[5..8]
-	FAR_NEON(-20, 16) // q=2:  s[-5],  taps[4..7]
-	FAR_NEON(-16, 12) // q=1:  s[-4],  taps[3..6]
-	FAR_NEON(-12, 8)  // q=0:  s[-3],  taps[2..5]
+	FAR_NEON(-40, 44) // q=7:  s[-10], taps[9..12]
+	FAR_NEON(-36, 40) // q=6:  s[-9],  taps[8..11]
+	FAR_NEON(-32, 36) // q=5:  s[-8],  taps[7..10]
+	FAR_NEON(-28, 32) // q=4:  s[-7],  taps[6..9]
+	FAR_NEON(-24, 28) // q=3:  s[-6],  taps[5..8]
+	FAR_NEON(-20, 24) // q=2:  s[-5],  taps[4..7]
+	FAR_NEON(-16, 20) // q=1:  s[-4],  taps[3..6]
+	FAR_NEON(-12, 16) // q=0:  s[-3],  taps[2..5]
 
 	// Guard: |far| <= 1<<26 and |res| <= 1<<30.
 	VLD1  (R1), [V5.S4]

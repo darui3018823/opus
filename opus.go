@@ -437,6 +437,8 @@ func (e *Encoder) rebuildSILKEncoder(silkRate int) error {
 	if e.silkEncoder != nil {
 		silkEnc.SetRateMode(e.silkEncoder.RateMode())
 		silkEnc.SetTrellisNSQ(e.silkEncoder.TrellisNSQ())
+		// Also in the middle of a packet: every later frame still resets.
+		silkEnc.SetReducedDependency(e.silkEncoder.ReducedDependency())
 	}
 	var resamplers []*silk.Resampler
 	if silkRate != e.sampleRate {

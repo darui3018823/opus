@@ -2480,6 +2480,9 @@ func (e *Encoder) LastStreamSNRVBR() bool {
 // after a reset.
 func (e *Encoder) SetReducedDependency(on bool) { e.reducedDependency = on }
 
+// ReducedDependency reports the SetReducedDependency setting.
+func (e *Encoder) ReducedDependency() bool { return e.reducedDependency }
+
 // SetHybridMode marks subsequent frames as the SILK low band of a hybrid packet
 // (see hybridMode). The hybrid encoder sets it before encoding and clears it
 // after so the same SILK encoder instance can also serve SILK-only packets.

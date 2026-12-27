@@ -1963,69 +1963,7 @@ func silkBWExpander32(ar []int32, order int, chirpQ16 int32) {
 // inverse prediction gain in Q30, or zero when the LPC filter is unstable or
 // exceeds SILK's maximum prediction-power gain.
 func silkLPCInversePredGainQ12(aQ12 []int16, order int) int32 {
-	const (
-		qa            = 24
-		aLimitQ24     = int32(16773022) // round(0.99975 * 2^24)
-		minInvGainQ30 = int32(107374)   // round((1 / 1e4) * 2^30)
-	)
-	if order <= 0 || order > len(aQ12) {
-		return 0
-	}
-	var aQABuf [silkMaxLPCOrder]int32
-	aQA := aQABuf[:order]
-	dcResp := int32(0)
-	for k := 0; k < order; k++ {
-		dcResp += int32(aQ12[k])
-		aQA[k] = int32(aQ12[k]) << (qa - 12)
-	}
-	if dcResp >= 4096 {
-		return 0
-	}
-
-	invGainQ30 := int32(1 << 30)
-	for k := order - 1; k > 0; k-- {
-		if aQA[k] > aLimitQ24 || aQA[k] < -aLimitQ24 {
-			return 0
-		}
-		rcQ31 := -(aQA[k] << (31 - qa))
-		rcMult1Q30 := int32(1<<30) - silkSMMUL(rcQ31, rcQ31)
-		invGainQ30 = silkSMMUL(invGainQ30, rcMult1Q30) << 2
-		if invGainQ30 < minInvGainQ30 {
-			return 0
-		}
-
-		mult2Q := 32 - silkCLZ32(silkAbs32(rcMult1Q30))
-		rcMult2 := silkInverse32VarQ(rcMult1Q30, mult2Q+30)
-		// rcMult1Q30 is at least 1<<18 here, so mult2Q is above 1 and both
-		// rounding shifts have the general form of silk_RSHIFT_ROUND64.
-		sh := uint(mult2Q-1) & 63
-		rc, mult := int64(rcQ31), int64(rcMult2)
-		lo, hi := aQA[:(k+1)>>1], aQA[k>>1:k]
-		hi = hi[:len(lo)]
-		for n, tmp1 := range lo {
-			m := len(lo) - 1 - n
-			tmp2 := hi[m]
-			v1 := int64(silkSUBSAT32(tmp1, int32((int64(tmp2)*rc>>30+1)>>1))) * mult
-			v1 = (v1>>sh + 1) >> 1
-			v2 := int64(silkSUBSAT32(tmp2, int32((int64(tmp1)*rc>>30+1)>>1))) * mult
-			v2 = (v2>>sh + 1) >> 1
-			if v1 != int64(int32(v1)) || v2 != int64(int32(v2)) {
-				return 0
-			}
-			lo[n] = int32(v1)
-			hi[m] = int32(v2)
-		}
-	}
-	if aQA[0] > aLimitQ24 || aQA[0] < -aLimitQ24 {
-		return 0
-	}
-	rcQ31 := -(aQA[0] << (31 - qa))
-	rcMult1Q30 := int32(1<<30) - silkSMMUL(rcQ31, rcQ31)
-	invGainQ30 = silkSMMUL(invGainQ30, rcMult1Q30) << 2
-	if invGainQ30 < minInvGainQ30 {
-		return 0
-	}
-	return invGainQ30
+	return kernels.LPCInversePredGainQ12(aQ12, order)
 }
 
 func silkSMULWW(a, b int32) int32 {

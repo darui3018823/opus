@@ -288,3 +288,32 @@ func TestProjectionDecoderRejectsMoreChannelsThanCodedChannels(t *testing.T) {
 		t.Fatalf("error=%v", err)
 	}
 }
+
+func TestProjectionEncoderRejectsNegativeFrameSize(t *testing.T) {
+	enc, err := NewProjectionEncoder(48000, 4, MappingFamilyProjection, ApplicationAudio)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, frameSize := range []int{-1, -960, math.MinInt} {
+		for _, tc := range []struct {
+			name string
+			call func() error
+		}{
+			{"Encode", func() error { _, err := enc.Encode(nil, frameSize); return err }},
+			{"Encode24", func() error { _, err := enc.Encode24(nil, frameSize); return err }},
+			{"EncodeFloat32", func() error { _, err := enc.EncodeFloat32(nil, frameSize); return err }},
+			{"EncodeFloat", func() error { _, err := enc.EncodeFloat(nil, frameSize); return err }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("frameSize=%d panicked: %v", frameSize, r)
+					}
+				}()
+				if err := tc.call(); !errors.Is(err, ErrBadArg) {
+					t.Fatalf("frameSize=%d err=%v, want ErrBadArg", frameSize, err)
+				}
+			})
+		}
+	}
+}

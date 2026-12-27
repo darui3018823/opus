@@ -266,8 +266,19 @@ func (e *ProjectionEncoder) ExpertFrameDuration() ExpertFrameDuration {
 	return e.multistream.ExpertFrameDuration()
 }
 
+func (e *ProjectionEncoder) selectEncodeFrameSize(frameSize int) (int, error) {
+	if len(e.multistream.encoders) == 0 {
+		return 0, fmt.Errorf("%w: no projection streams", ErrInvalidState)
+	}
+	return e.multistream.selectEncodeFrameSize(frameSize)
+}
+
 // Encode encodes frameSize samples per channel of interleaved int16 PCM.
 func (e *ProjectionEncoder) Encode(pcm []int16, frameSize int) ([]byte, error) {
+	selectedFrameSize, err := e.selectEncodeFrameSize(frameSize)
+	if err != nil {
+		return nil, err
+	}
 	required := frameSize * e.channels
 	if len(pcm) < required {
 		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
@@ -276,7 +287,7 @@ func (e *ProjectionEncoder) Encode(pcm []int16, frameSize int) ([]byte, error) {
 	for i := range floatPCM {
 		floatPCM[i] = float64(pcm[i]) / 32768
 	}
-	return e.encodeFloatDepth(floatPCM, frameSize, 16, true)
+	return e.encodeFloatSelected(floatPCM, frameSize, selectedFrameSize, 16, true)
 }
 
 // Encode24 encodes interleaved signed 24-bit PCM stored in int32 values.
@@ -285,6 +296,10 @@ func (e *ProjectionEncoder) Encode(pcm []int16, frameSize int) ([]byte, error) {
 // analyses the actual 24-bit samples through the float path. Packets can
 // therefore differ from libopus at complexity 7 or higher.
 func (e *ProjectionEncoder) Encode24(pcm []int32, frameSize int) ([]byte, error) {
+	selectedFrameSize, err := e.selectEncodeFrameSize(frameSize)
+	if err != nil {
+		return nil, err
+	}
 	required := frameSize * e.channels
 	if len(pcm) < required {
 		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
@@ -293,11 +308,15 @@ func (e *ProjectionEncoder) Encode24(pcm []int32, frameSize int) ([]byte, error)
 	for i := range floatPCM {
 		floatPCM[i] = float64(pcm[i]) / 8388608
 	}
-	return e.EncodeFloat(floatPCM, frameSize)
+	return e.encodeFloatSelected(floatPCM, frameSize, selectedFrameSize, 24, false)
 }
 
 // EncodeFloat32 encodes frameSize samples per channel of interleaved float32 PCM.
 func (e *ProjectionEncoder) EncodeFloat32(pcm []float32, frameSize int) ([]byte, error) {
+	selectedFrameSize, err := e.selectEncodeFrameSize(frameSize)
+	if err != nil {
+		return nil, err
+	}
 	required := frameSize * e.channels
 	if len(pcm) < required {
 		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
@@ -306,35 +325,32 @@ func (e *ProjectionEncoder) EncodeFloat32(pcm []float32, frameSize int) ([]byte,
 	for i := range floatPCM {
 		floatPCM[i] = float64(pcm[i])
 	}
-	return e.EncodeFloat(floatPCM, frameSize)
+	return e.encodeFloatSelected(floatPCM, frameSize, selectedFrameSize, 24, false)
 }
 
 // EncodeFloat encodes frameSize samples per channel of interleaved float64 PCM.
 func (e *ProjectionEncoder) EncodeFloat(pcm []float64, frameSize int) ([]byte, error) {
-	return e.encodeFloatDepth(pcm, frameSize, 24, false)
-}
-
-// encodeFloatDepth encodes one packet; lsbDepth is the input's sample depth
-// and integerInput marks Encode input (downmix_int). Encode24 takes the
-// float path (see its comment on the libopus downmix_int bug).
-func (e *ProjectionEncoder) encodeFloatDepth(pcm []float64, frameSize, lsbDepth int, integerInput bool) ([]byte, error) {
+	selectedFrameSize, err := e.selectEncodeFrameSize(frameSize)
+	if err != nil {
+		return nil, err
+	}
 	required := frameSize * e.channels
 	if len(pcm) < required {
 		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
 	}
-	if len(e.multistream.encoders) == 0 {
-		return nil, fmt.Errorf("%w: no projection streams", ErrInvalidState)
-	}
-	selectedFrameSize, err := e.multistream.selectEncodeFrameSize(frameSize)
-	if err != nil {
-		return nil, err
-	}
+	return e.encodeFloatSelected(pcm[:required], frameSize, selectedFrameSize, 24, false)
+}
+
+// encodeFloatSelected encodes one packet; lsbDepth is the input's sample depth
+// and integerInput marks Encode input (downmix_int). Encode24 takes the
+// float path (see its comment on the libopus downmix_int bug).
+func (e *ProjectionEncoder) encodeFloatSelected(pcm []float64, frameSize, selectedFrameSize, lsbDepth int, integerInput bool) ([]byte, error) {
 	if !e.multistream.libopusPolicy {
 		if err := e.prepareRates(selectedFrameSize); err != nil {
 			return nil, err
 		}
 	}
-	mixed := pcm[:required]
+	mixed := pcm
 	if e.mappingFamily == MappingFamilyProjection && e.multistream.libopusPolicy {
 		mixed = e.mixing.multiplyFloat32Into(msScratch(&e.mixBuf, selectedFrameSize*e.channels), pcm, selectedFrameSize, e.channels, e.channels)
 	} else if e.mappingFamily == MappingFamilyProjection {
@@ -350,7 +366,7 @@ func (e *ProjectionEncoder) encodeFloatDepth(pcm []float64, frameSize, lsbDepth 
 		// (analysis_pcm, analysis_frame_size).
 		var analysis []float64
 		if e.mappingFamily == MappingFamilyProjection {
-			analysis = pcm[:required]
+			analysis = pcm
 		}
 		return e.multistream.encodeLibopus(mixed, frameSize, selectedFrameSize, lsbDepth, integerInput, analysis)
 	}

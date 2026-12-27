@@ -380,6 +380,7 @@ func (w *PacketWriter) flush(eos bool) error {
 	w.wrotePage = true
 	w.segments = w.segments[:0]
 	w.data = w.data[:0]
+	w.pageContinued = false
 	w.pageGranule = -1
 	w.haveCompletedPacket = w.lastGranule >= 0
 	return nil

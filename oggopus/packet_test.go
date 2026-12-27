@@ -252,3 +252,62 @@ func TestPacketReaderRejectsPacketOverMaxPacketSize(t *testing.T) {
 		t.Fatalf("MaxPacketSize packet: len %d, error %v", len(got.Data), err)
 	}
 }
+
+func TestPacketWriterCloseAfterContinuedFlushDoesNotSetContinued(t *testing.T) {
+	var stream bytes.Buffer
+	w, err := NewWriter(&stream, 1, Head{Version: 1, Channels: 1}, Tags{Vendor: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallPkt := append([]byte{0xf8}, make([]byte, 99)...) // 1 segment
+	medPkt := append([]byte{0xf8}, make([]byte, 299)...)  // 2 segments (255 + 45)
+
+	var granule int64
+	for range MaxSegments - 1 {
+		granule += 960
+		if err := w.WritePacket(smallPkt, PacketWriteOptions{GranulePosition: granule}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Spills across the 255-segment boundary onto a continued page and flushes it.
+	granule += 960
+	if err := w.WritePacket(medPkt, PacketWriteOptions{GranulePosition: granule, Flush: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := stream.Bytes()
+	var last Page
+	for len(raw) > 0 {
+		page, n, err := ParsePage(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last = page
+		raw = raw[n:]
+	}
+	if !last.EOS() || last.Continued() || len(last.Segments) != 0 || last.GranulePosition != granule {
+		t.Fatalf("empty EOS page = flags 0x%02x segments %d granule %d", last.HeaderType, len(last.Segments), last.GranulePosition)
+	}
+
+	r, err := NewReader(bytes.NewReader(stream.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for {
+		_, err := r.NextPacket()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Reader rejected Writer output after %d packets: %v", count, err)
+		}
+		count++
+	}
+	if count != MaxSegments {
+		t.Fatalf("read %d packets, want %d", count, MaxSegments)
+	}
+}

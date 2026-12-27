@@ -50,11 +50,13 @@ type PacketReader struct {
 	partial     []byte
 	partialBOS  bool
 	queue       []Packet
-	eos         bool
-	terminalErr error
-	allowOrphan bool
-	eosGranule  int64
-	haveEOS     bool
+	eos                bool
+	terminalErr        error
+	allowOrphan        bool
+	eosGranule         int64
+	haveEOS            bool
+	skippedGranule     int64
+	haveSkippedGranule bool
 }
 
 // NewPacketReader returns a stateful packet reader that borrows r. It accepts
@@ -128,6 +130,7 @@ func (r *PacketReader) readPage() error {
 
 	segments := page.Segments
 	pageData := page.Data
+	orphanCompleted := false
 	if page.Continued() && len(r.partial) == 0 {
 		if !r.allowOrphan {
 			return ErrUnexpectedContinue
@@ -140,6 +143,7 @@ func (r *PacketReader) readPage() error {
 			discardSegments++
 			if lace < 255 {
 				r.allowOrphan = false
+				orphanCompleted = true
 				break
 			}
 		}
@@ -195,6 +199,10 @@ func (r *PacketReader) readPage() error {
 		}
 	}
 	r.queue = append(r.queue, completed...)
+	if orphanCompleted && len(completed) == 0 && page.GranulePosition >= 0 {
+		r.skippedGranule = page.GranulePosition
+		r.haveSkippedGranule = true
+	}
 	if page.EOS() {
 		r.eos = true
 		r.eosGranule = page.GranulePosition

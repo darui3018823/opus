@@ -160,6 +160,11 @@ func (r *Reader) validateLogicalEOS() error {
 	if !r.packets.haveEOS {
 		return fmt.Errorf("%w: missing EOS page metadata", ErrInvalidOpusStream)
 	}
+	if !r.haveAudioGranule && r.packets.haveSkippedGranule {
+		r.previousPageGranule = r.packets.skippedGranule
+		r.haveAudioGranule = true
+		r.packets.haveSkippedGranule = false
+	}
 	if r.haveLinkEnd {
 		return nil
 	}
@@ -249,6 +254,15 @@ func (r *Reader) readAudioPage() error {
 	var pageDuration int64
 	for i := range pagePackets {
 		pageDuration += int64(pagePackets[i].Duration48k)
+	}
+	if !r.haveAudioGranule && r.packets.haveSkippedGranule {
+		r.previousPageGranule = r.packets.skippedGranule
+		r.haveAudioGranule = true
+		r.packets.haveSkippedGranule = false
+		if r.previousPageGranule > 0 && r.preSkipRemaining > 0 {
+			alreadySkipped := min(int64(r.preSkipRemaining), r.previousPageGranule)
+			r.preSkipRemaining -= int(alreadySkipped)
+		}
 	}
 
 	naturalEnd := pageDuration

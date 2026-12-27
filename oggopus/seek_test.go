@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"testing"
+
+	opus "github.com/darui3018823/opus"
 )
 
 const seekTestPacketDuration = 960
@@ -366,5 +368,70 @@ func TestReaderSeekBisectionConverges(t *testing.T) {
 		if src.seeks > 100 || src.read > int64(len(data)) {
 			t.Errorf("SeekPCM(%d): %d seeks, read %d of %d bytes", target, src.seeks, src.read, len(data))
 		}
+	}
+}
+
+func TestReaderSeekPCMContinuedPageBeforeTrimmedEOS(t *testing.T) {
+	var buf bytes.Buffer
+	w, err := NewWriter(&buf, 1, Head{Version: 1, Channels: 1, PreSkip: 312}, Tags{Vendor: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkt := []byte{0xf8, 0x01, 0x02}
+	bigPkt, err := opus.PacketPad(pkt, 70000) // spans 2 pages; second page holds only the continued tail
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var granule int64
+	for range 4 {
+		granule += 960
+		if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: granule, Flush: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	granule += 960 // 4800
+	if err := w.WritePacket(bigPkt, PacketWriteOptions{GranulePosition: granule, Flush: true}); err != nil {
+		t.Fatal(err)
+	}
+	for range 9 {
+		granule += 960
+		if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: granule}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	granule += 960 - 760 // EOS page with 760 samples end trim
+	if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: granule, EOS: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SeekPCM(9000); err != nil {
+		t.Fatal(err)
+	}
+	var firstPlayableDiscard, lastDiscardEnd, playable int
+	foundFirst := false
+	for {
+		p, err := r.NextPacket()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !foundFirst && p.DiscardStart < p.Duration48k {
+			firstPlayableDiscard = p.DiscardStart
+			foundFirst = true
+		}
+		playable += p.Duration48k - p.DiscardStart - p.DiscardEnd
+		lastDiscardEnd = p.DiscardEnd
+	}
+	wantPlayable := int(granule - 312 - 9000)
+	if firstPlayableDiscard != 672 || lastDiscardEnd != 760 || playable != wantPlayable {
+		t.Fatalf("after SeekPCM(9000): firstPlayableDiscard=%d (want 672), lastDiscardEnd=%d (want 760), playable=%d (want %d)",
+			firstPlayableDiscard, lastDiscardEnd, playable, wantPlayable)
 	}
 }

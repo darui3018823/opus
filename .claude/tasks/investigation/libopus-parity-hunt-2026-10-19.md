@@ -115,6 +115,9 @@ difference:
   returns `BandwidthAuto` where libopus returns 0 (documented Go semantics).
 - 1 `TestMultistreamSurround/k2` 9-channel float cell: one sample differs by
   1.1e-13 (int16 and 24-bit output match exactly); not investigated further.
+  Resolved 2026-12-27: `denormaliseBands` floored the band gain at 1e-10,
+  which `denormalise_bands` does not, so a near-silent channel of a coupled
+  stream was too loud. Regression test: `TestDenormaliseBandsHasNoGainFloor`.
 
 ## API and multistream fixes
 

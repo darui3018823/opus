@@ -932,4 +932,43 @@ with p <= 0.01.
 | decode 5.1 | 117.4 µs | 54.2 µs | -54% | 8 |
 | DecodePLC | 218.5 µs | 79.3 µs | -64% | 1 to 4 |
 
-ARM64 speed was not measured.
+ARM64 is measured in the next section.
+
+## ARM64: v1.10.0 Against v1.9.1 and libopus (2026-12-27)
+
+Google Axion (Neoverse V2, 4 full cores, `c4a-standard-4`), Ubuntu 24.04,
+Go 1.27.5. Same method as above with two 60 s tracks (the J-POP song and the
+talk) and the talk as mono for SILK-only at 8 and 12 kb/s. Median of seven
+runs in rotating order. libopus 1.6.1 is built by its `configure` with gcc 13.3
+`-O2`, as plain C and with its default NEON kernels. The median spread was
+0.3% and the largest 3.9%.
+
+| Task (times real time) | v1.9.1 | v1.10.0 | libopus plain C | libopus NEON | v1.10.0 / v1.9.1 | v1.10.0 / NEON |
+|---|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 90x | 194x | 136x | 161x | 2.17 | 1.21 |
+| encode 64 kb/s | 103x | 234x | 143x | 157x | 2.28 | 1.50 |
+| encode 128 kb/s | 82x | 175x | 117x | 127x | 2.13 | 1.38 |
+| encode SILK-only, complexity 5 | 140x | 227x | 259x | 286x | 1.62 | 0.79 |
+| encode SILK-only, complexity 10 | 88x | 163x | 138x | 173x | 1.86 | 0.94 |
+| decode 64 kb/s | 461x | 771x | 659x | 677x | 1.67 | 1.14 |
+| decode SILK-only, complexity 5 | 1537x | 2435x | 1790x | 1804x | 1.58 | 1.35 |
+| decode SILK-only, complexity 10 | 1541x | 2460x | 1803x | 1826x | 1.60 | 1.35 |
+
+SILK-only encoding is the one task where libopus is faster: at complexity 5
+also as plain C, at complexity 10 only with NEON. On amd64 this codec leads
+there. In a CPU profile of `BenchmarkPerfDefault*/encode/silk/mono`, 73% of the
+time is in the noise-shaping quantizer.
+
+Synthetic benchmarks (22 rows, seven interleaved rounds, each p = 0.001): time
+-44.5% against v1.9.1 in the geometric mean. The `purego` build is -18.7%, so
+the NEON kernels account for about a third of the remaining time. The parity
+fixes made after v1.10.0 changed the mean by 0.1%.
+
+Every packet of the ten cells (3,000 each) matched v1.9.1. It also matched a
+plain-C libopus built on the VM with `-ffp-contract=off`, except for four
+packets of the song at 128 kb/s. There the ARM64 libopus is the one that
+differs: this codec gave the same packets on amd64 and ARM64, and they equal
+the amd64 plain-C libopus. gcc's default on ARM64 fuses multiply and add, so a
+default libopus build codes many packets differently.
+
+Other ARM64 CPUs (Apple, Cortex-A) can rank differently.

@@ -52,8 +52,10 @@ func TestLPCMinInvGainFormula(t *testing.T) {
 		t.Fatalf("minInvGain=%g, want %g", got, want)
 	}
 	reset := lpcMinInvGain(30.0, 1.0, true)
-	if reset != 1.0/maxPredictionPowerGainAfterReset {
-		t.Fatalf("reset minInvGain=%g, want %g", reset, 1.0/maxPredictionPowerGainAfterReset)
+	// silk_float too: the Burg recursion uses it in double precision when it
+	// hits the limit, so the float64 quotient gives other coefficients.
+	if want := float64(float32(1) / float32(maxPredictionPowerGainAfterReset)); reset != want {
+		t.Fatalf("reset minInvGain=%.17g, want %.17g", reset, want)
 	}
 }
 

@@ -437,6 +437,7 @@ func (e *Encoder) rebuildSILKEncoder(silkRate int) error {
 	if e.silkEncoder != nil {
 		silkEnc.SetRateMode(e.silkEncoder.RateMode())
 		silkEnc.SetTrellisNSQ(e.silkEncoder.TrellisNSQ())
+		silkEnc.CarryCallSettings(e.silkEncoder)
 	}
 	var resamplers []*silk.Resampler
 	if silkRate != e.sampleRate {
@@ -1626,22 +1627,11 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		if frameRedundancy && enc.ECTell()+17+20 <= maxBytes*8 {
 			redundancyBytes = redundancyBytesHint
 			if redundancyBytes == 0 {
+				// The Go policy sizes the frame here and drops the redundancy
+				// when it does not fit, so it needs the size before the flag.
 				redundancyBytes = computeRedundancyBytes(maxBytes, e.bitrate, e.sampleRate/unit, streamChannels)
-			}
-			// Reserve 8 bits for the length plus a few for CELT (libopus
-			// max_redundancy for the hybrid branch); target the same bitrate
-			// for redundancy as for the rest, 2 to 257 bytes.
-			maxRedundancy := (maxBytes - 1) - ((enc.ECTell() + 8 + 3 + 7) >> 3)
-			if redundancyBytes > maxRedundancy {
-				redundancyBytes = maxRedundancy
-			}
-			if redundancyBytes < 2 && redundancyBytesHint > 0 {
-				// libopus decided the redundancy with the mode and keeps at
-				// least 2 bytes; the Go policy drops it instead.
-				redundancyBytes = 2
-			}
-			if redundancyBytes > 257 {
-				redundancyBytes = 257
+				maxRedundancy := (maxBytes - 1) - ((enc.ECTell() + 8 + 3 + 7) >> 3)
+				redundancyBytes = min(redundancyBytes, maxRedundancy, 257)
 			}
 		}
 		if redundancyBytes < 2 {
@@ -1652,6 +1642,13 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 			enc.EncodeBitLogp(frameRedundancy, 12)
 			if frameRedundancy {
 				enc.EncodeBitLogp(celtToSilk, 1)
+				if redundancyBytesHint > 0 {
+					// libopus decided the redundancy with the mode. It reserves
+					// 8 bits for the length and a few for CELT, counted after
+					// the two flags, and keeps 2 to 257 bytes.
+					maxRedundancy := maxBytes - ((enc.ECTell() + 8 + 3 + 7) >> 3)
+					redundancyBytes = min(257, max(2, min(maxRedundancy, redundancyBytes)))
+				}
 				enc.EncodeUint(uint32(redundancyBytes-2), 256)
 			}
 		} else {

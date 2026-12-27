@@ -202,3 +202,58 @@ func TestReaderRejectsMismatchedEmptyEOSGranule(t *testing.T) {
 		}
 	}
 }
+
+func TestReaderRejectsTruncatedChainedLinkHeaders(t *testing.T) {
+	first := makeChainLink(t, 70, 1, "first", 1, false)
+	headBytes, err := (Head{Version: 1, Channels: 1}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("MissingOpusTags", func(t *testing.T) {
+		var truncated bytes.Buffer
+		truncated.Write(first)
+		pw := NewPacketWriter(&truncated, 71)
+		if err := pw.WritePacket(headBytes, PacketWriteOptions{GranulePosition: 0, Flush: true}); err != nil {
+			t.Fatal(err)
+		}
+		r, err := NewReader(bytes.NewReader(truncated.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.NextPacket(); err != nil {
+			t.Fatal(err)
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if _, err := r.NextPacket(); !errors.Is(err, ErrInvalidOpusStream) {
+				t.Fatalf("attempt %d error = %v, want ErrInvalidOpusStream", attempt, err)
+			}
+		}
+	})
+
+	t.Run("EmptyBOSEOSLinkPage", func(t *testing.T) {
+		var truncated bytes.Buffer
+		truncated.Write(first)
+		if err := WritePage(&truncated, Page{
+			Version:         StreamVersion,
+			HeaderType:      HeaderBOS | HeaderEOS,
+			GranulePosition: 0,
+			Serial:          72,
+			Sequence:        0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r, err := NewReader(bytes.NewReader(truncated.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.NextPacket(); err != nil {
+			t.Fatal(err)
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if _, err := r.NextPacket(); !errors.Is(err, ErrInvalidOpusStream) {
+				t.Fatalf("attempt %d error = %v, want ErrInvalidOpusStream", attempt, err)
+			}
+		}
+	})
+}

@@ -187,7 +187,9 @@ func (r *Reader) advanceLink() error {
 	packets := NewPacketReader(r.source)
 	headPacket, head, tags, err := readLinkHeaders(packets)
 	if err != nil {
-		if errors.Is(err, io.EOF) {
+		// Only a clean EOF before any page of a new link marks physical end;
+		// EOF after reading OpusHead or an empty BOS+EOS page is a truncated link.
+		if errors.Is(err, io.EOF) && !packets.haveSerial {
 			r.physicalEOF = true
 			return io.EOF
 		}

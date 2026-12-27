@@ -1,9 +1,8 @@
 package opus
 
 import (
-	"math"
-
 	framing "github.com/darui3018823/opus/internal"
+	"github.com/darui3018823/opus/internal/kernels"
 	"github.com/darui3018823/opus/internal/silk"
 )
 
@@ -98,29 +97,33 @@ func biquadRes(in []float64, bQ28 [3]int32, aQ28 [2]int32, s []float32, out []fl
 // hpCutoff ports hp_cutoff: in and out hold frameSize interleaved samples.
 func hpCutoff(in []float64, cutoffHz int32, out []float64, hpMem *[4]float32, frameSize, channels, fs int) {
 	b, a := hpCutoffCoefficients(cutoffHz, fs)
-	biquadRes(in, b, a, hpMem[0:2], out, frameSize, 0, channels)
 	if channels == 2 {
-		biquadRes(in, b, a, hpMem[2:4], out, frameSize, 1, channels)
+		biquadResStereo(in, b, a, hpMem, out, frameSize)
+		return
 	}
+	biquadRes(in, b, a, hpMem[0:2], out, frameSize, 0, channels)
+}
+
+// biquadResStereo runs biquadRes on both channels at once: every step of a
+// channel waits for the step before, and the other channel fills the gaps.
+func biquadResStereo(in []float64, bQ28 [3]int32, aQ28 [2]int32, s *[4]float32, out []float64, n int) {
+	const scale = float32(1.0 / (1 << 28))
+	b := [3]float32{float32(bQ28[0]) * scale, float32(bQ28[1]) * scale, float32(bQ28[2]) * scale}
+	a := [2]float32{float32(aQ28[0]) * scale, float32(aQ28[1]) * scale}
+	state := [4]float32{s[0], s[2], s[1], s[3]}
+	kernels.BiquadStereo(out, in[:2*n], b, a, hpVerySmall, &state)
+	*s = [4]float32{state[0], state[2], state[1], state[3]}
 }
 
 // dcReject ports the float dc_reject: a first-order DC blocker at cutoffHz.
 func dcReject(in []float64, cutoffHz int32, out []float64, hpMem *[4]float32, frameSize, channels, fs int) {
 	coef := float32(float32(6.3)*float32(cutoffHz)) / float32(fs)
-	coef2 := float32(1 - coef)
 	if channels == 2 {
-		m0, m2 := hpMem[0], hpMem[2]
-		for i := 0; i < frameSize; i++ {
-			x0 := float32(in[2*i])
-			x1 := float32(in[2*i+1])
-			out[2*i] = float64(float32(x0 - m0))
-			out[2*i+1] = float64(float32(x1 - m2))
-			m0 = float32(float32(float32(coef*x0)+hpVerySmall) + float32(coef2*m0))
-			m2 = float32(float32(float32(coef*x1)+hpVerySmall) + float32(coef2*m2))
-		}
-		hpMem[0], hpMem[2] = m0, m2
+		m := kernels.DCRejectStereo(out, in[:2*frameSize], coef, hpVerySmall, [2]float32{hpMem[0], hpMem[2]})
+		hpMem[0], hpMem[2] = m[0], m[1]
 		return
 	}
+	coef2 := float32(1 - coef)
 	m0 := hpMem[0]
 	for i := 0; i < frameSize; i++ {
 		x := float32(in[i])
@@ -155,8 +158,10 @@ func (e *Encoder) conditionInput(pcm []float64, frameSize, nFrames int) []float6
 		e.hpFreqSmth1(nFrames)-e.variableHPSmth2Q15, variableHPSmthQ16)
 	cutoffHz := silk.Log2Lin(e.variableHPSmth2Q15 >> 8)
 
-	e.conditionBuf = growFloat64s(e.conditionBuf, len(pcm))
-	out := e.conditionBuf
+	// The result goes where delayedCELTInput wants it, behind the delay.
+	d := e.delayCompensation() * e.channels
+	e.delayJoined = growFloat64s(e.delayJoined, d+len(pcm))
+	out := e.delayJoined[d:]
 	if e.application == ApplicationVOIP {
 		hpCutoff(pcm, cutoffHz, out, &e.hpMem, frameSize, e.channels, e.sampleRate)
 	} else {
@@ -165,12 +170,7 @@ func (e *Encoder) conditionInput(pcm []float64, frameSize, nFrames int) []float6
 
 	// Float API guard: drop NaNs and signals large enough to produce them
 	// downstream (celt_inner_prod accumulates in float32).
-	var sum float32
-	for _, v := range out {
-		f := float32(v)
-		sum = float32(sum + float32(f*f))
-	}
-	if !(sum < floatAPIMaxEnergy) || math.IsNaN(float64(sum)) {
+	if !(kernels.EnergyEstimate64(out) < floatAPIMaxEnergy/2) && !(sumSquares(out) < floatAPIMaxEnergy) {
 		clear(out)
 		e.hpMem = [4]float32{}
 	}

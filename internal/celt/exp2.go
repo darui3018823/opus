@@ -3,6 +3,8 @@ package celt
 import (
 	"math"
 	"math/big"
+
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 const celtExp2Precision = 256
@@ -18,12 +20,33 @@ var celtLn2 = func() *big.Float {
 	return v
 }()
 
-// celtExp2RoundedFloat32 returns correctly rounded float32 2**x. The normal
-// path uses math.Exp2. If its double result lies extremely close to a float32
-// rounding boundary, a 256-bit Taylor evaluation resolves the tie. This
+// celtExp2RoundedFloat32 returns correctly rounded float32 2**x. This
 // mirrors the float result produced by libopus' celt_exp2_db while avoiding a
-// platform-libm dependency in the Pure Go decoder.
+// platform-libm dependency in the Pure Go decoder. Arguments that
+// kernels.Exp2 leaves undecided take celtExp2Slow.
 func celtExp2RoundedFloat32(x float32) float32 {
+	if y, ok := kernels.Exp2(x); ok {
+		return y
+	}
+	return celtExp2Slow(x)
+}
+
+// celtExp2s sets every x[i] to celtExp2RoundedFloat32(x[i]).
+func celtExp2s(x []float32) {
+	for {
+		x = x[kernels.Exp2s(x, x):]
+		if len(x) == 0 {
+			return
+		}
+		x[0] = celtExp2Slow(x[0])
+		x = x[1:]
+	}
+}
+
+// celtExp2Slow is celtExp2RoundedFloat32 through math.Exp2. If its double
+// result lies extremely close to a float32 rounding boundary, a 256-bit
+// Taylor evaluation resolves the tie.
+func celtExp2Slow(x float32) float32 {
 	y := math.Exp2(float64(x))
 	result := float32(y)
 	if result == 0 || math.IsInf(float64(result), 0) || math.IsNaN(y) {

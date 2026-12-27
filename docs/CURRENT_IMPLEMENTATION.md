@@ -1,6 +1,6 @@
 # Current Implementation Snapshot
 
-Last reviewed: 2026-10-09
+Last reviewed: 2026-12-27 (`internal/kernels`, performance; the rest 2026-10-09)
 
 This document describes what the code currently implements. It is intentionally
 more conservative than the roadmap and README marketing text: when this file
@@ -823,11 +823,46 @@ or the build. On amd64 (without the `purego` tag):
   PMADDWD over 16 taps (zero-padded for order 10); the int16 products are
   exact and the int32 sum wraps, so the term order is free.
 
-The CELT decoder runs the de-emphasis of both stereo channels in one loop
-(pure Go, every architecture); each channel keeps its operation order.
+- CELT encoder: `PVQSearch` (load, greedy pulse search, signed pulses),
+  `MDCTPreRotate`/`MDCTPostRotate`, `FFTFirst4`/`FFTRadix2`, `CountBelow`
+  (spreading decision), `HalfBand2`/`FIRInPlace32` (pitch downsampling) and
+  the tonality analysis (`TonalPhase`, `TonalEnergy`, `GemmAccum`,
+  `DownmixClamp`). The pulse search divides instead of cross-multiplying and
+  hands every near tie to the scalar step, which decides as libopus does.
+- SILK encoder: `NSQDelDec` (AVX2) runs the whole delayed-decision sample
+  loop, and hands the rest of a subframe back to the Go loop when a filter
+  state nears the range where int32 arithmetic would wrap;
+  `NLSFSearch`, `LagProducts`, `LagProducts64`, `LPCResidual32`,
+  `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis.
+- CELT decoder and output: `Haar`, `StereoMerge`, `Scale`, `ScaleInt32`,
+  `TDACWindow`, `Int16ToFloat32`, `InterleaveInt16` and `WithinUnit`.
+- PVQ band order and codebook search: `Deinterleave` (amd64 SSE2 and arm64
+  NEON) and `Interleave` (amd64 SSE2 for stride 2 and strides divisible
+  by 4; generic loop on arm64 and other builds) transpose rows of a block,
+  and `CWRSI` (amd64 SSE2 and arm64 NEON) searches a codebook row. The
+  `internal/celt` decoder reads `pvqV` from the dense PVQ tables and
+  unpacks small quad bands without a kernel call.
+- `MaxAbs64` and `EnergyEstimate64` serve the input checks, `DotEstimate32`
+  and `StereoAbsEstimate` the CELT encoder's decisions. The last bits of the
+  three estimates depend on the build; callers only use them to rule out
+  cases that then need no exact sum.
+- CELT encoder input (amd64 only): `PreEmphasis`, `PreEmphasisStereo`,
+  `DCRejectStereo`, `BiquadStereo`, `StereoEnergies`, `Gain64`, `MDCTFold`
+  and `TransientForward`.
+- SILK, amd64 only: `NSQPlain` (the quantizer of complexity 0 and 1),
+  `ScaleQ16`, `ScaleInt16Q16`, and in the decoder `LPCSynth`, `LTPSynth`,
+  `GainToInt16`, `SilkExcitation`, `StereoMSToLR` and `Up2HQ`.
+- CELT decoder, amd64 only: `Deemphasis2` filters four segments of a stereo
+  frame at once and repeats those whose guessed start state was not exact;
+  `Exp2s` serves the band energies, `FIR24` and `IIR24` the loss
+  concealment.
 
-On arm64 built with Go 1.27 or later (the module's toolchain), every
-kernel has a NEON version with the same contract; arm64 with Go 1.24 to
+On arm64 built with Go 1.27 or later (the module's toolchain), the
+kernels have NEON versions with the same contract, apart from those marked
+amd64 only, `DotEstimate32`, `StereoAbsEstimate`, `NSQDelDec`
+(the quantizer uses `WarpedAR4`, `LPC4` and `NSQCand4` there), `Burg`,
+`DownmixClamp`, `MaxAbs64`, `EnergyEstimate64` and the load and store of
+`PVQSearch`; arm64 with Go 1.24 to
 1.26, other architectures and `-tags purego` builds use the references. The
 SILK decoder's short-term prediction (`silkLPCPredictQ10`) sums its
 older taps as a tree and adds the newest last, on every architecture;
@@ -1750,12 +1785,37 @@ Behavior changes from the audit fixes that callers can observe:
   cells remain open (a multistream hybrid bitrate jump and a 1e-13
   projection float sample), recorded in
   `.claude/tasks/investigation/v1.8.1-chaos-ctl-hunt-2026-11-23.md`.
+- After v1.9.1: a hybrid packet that follows a SILK-only packet at 8 or
+  12 kHz now carries the SILK encoder state over to 16 kHz like
+  `silk_control_encoder`, instead of starting a fresh encoder. Forcing a
+  wider bandwidth mid-stream takes this path, and so does a surround bitrate
+  change; it was the multistream bitrate jump listed under v1.9.1. Gate:
+  `TestAuditHybridRateSwitch`.
 - `oggopus`: `PacketWriter` keeps the granule of a packet completed on a page
   that ends inside the next packet (it wrote -1, which `Reader` rejected);
   `Writer.Close` before any audio packet returns `ErrInvalidOpusStream`;
   `PacketReader` rejects packets over `MaxPacketSize` with
   `ErrPacketTooLarge`; `Head.Validate` rejects family 2 and 3 channel counts
   that are not an Ambisonics layout.
+- Performance after v1.9.1, without any change of packets, final ranges or
+  PCM: on a Linux VM with AVX2, phase 7 reduced encoding time by 26% and
+  decoding by 35% over `7d34e5b` (geometric means); phase 8 (`5aaafea`..`4ed4241`)
+  adds a further −4.4% encode / −6.6% official-vector decode on amd64, removes
+  per-frame SILK/hybrid encoder heap allocations (hybrid stereo 87 → 3
+  allocs/op), adds `Up2HQ2` and `CWRSI` kernels, and brings 26 phase-7/8
+  kernels to FMA-free ARM64 NEON. Records: phases 7 and 8 in
+  `.claude/specs/simd-kernels-v2.md` and `docs/PERF_BASELINE.md`.
+- Performance follow-ups after phase 8 (`37a58f3`..`095f2ad`, 2026-12-27):
+  `pvqV` checks the dense PVQ codebook-size tables before the recursive
+  fallback, `cwrsiRows` unpacks `n == 4` bands with `k <= 8` directly from
+  `pvqQuads` without calling the PVQ kernel, and
+  `deinterleaveHadamard`/`interleaveHadamard` use
+  `kernels.Deinterleave`/`kernels.Interleave` when `hadamard == 0`.
+  Packets, final ranges and decoded PCM are unchanged. Kernel benchmarks
+  show `Interleave` 5-15x faster than its reference loop; end-to-end A/B on
+  the shared Windows host could not resolve the small gains above noise.
+  Records: phase 9 in `.claude/specs/simd-kernels-v2.md` and
+  `docs/PERF_BASELINE.md`.
 
 ## Practical Use Today
 

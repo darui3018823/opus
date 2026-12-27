@@ -2,7 +2,7 @@
 # source tree (repo `libopus/`, the bit-exact convergence target).
 #
 #   pwsh scripts/oracle/build_encoder.ps1
-#   <os temp dir>/opusoracle/enc_oracle.exe --silk-enc <rate> <fixture> [targetFrame|-1] [frames] [bitrate] [bandwidth]
+#   .oracle/opusoracle/enc_oracle.exe --silk-enc <rate> <fixture> [targetFrame|-1] [frames] [bitrate] [bandwidth]
 #
 # The exe runs the real opus_encode_float with the AB-test settings and prints,
 # to stderr, for every traced frame: the conditioned pcm_buf that CELT/SILK
@@ -15,8 +15,8 @@
 param([string]$Source = "")
 
 $ErrorActionPreference = 'Stop'
-# The oracle lands where the Go tests look for it (os.TempDir()/opusoracle).
-$bld = Join-Path ([System.IO.Path]::GetTempPath()) "opusoracle"
+# The oracle lands where the Go tests look for it (.oracle/ in the repository, ignored by git).
+$bld = Join-Path $PSScriptRoot "../../.oracle/opusoracle"
 New-Item -ItemType Directory -Force $bld | Out-Null
 
 $srcDir = if ($Source -ne "") { (Resolve-Path $Source).Path } else { (Resolve-Path (Join-Path $PSScriptRoot "../../libopus")).Path }

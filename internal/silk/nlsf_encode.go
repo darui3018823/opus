@@ -3,6 +3,8 @@ package silk
 import (
 	"math"
 	"sort"
+
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 const (
@@ -63,8 +65,12 @@ func (e *Encoder) faithfulNLSFEncode(targetQ15 []int16, cb *nlsfCBParams, signal
 }
 
 func silkNLSFWeightsLaroia(nlsfQ15 []int16) []int16 {
+	return silkNLSFWeightsLaroiaInto(make([]int16, len(nlsfQ15)), nlsfQ15)
+}
+
+func silkNLSFWeightsLaroiaInto(out, nlsfQ15 []int16) []int16 {
 	order := len(nlsfQ15)
-	out := make([]int16, order)
+	out = out[:order]
 	if order == 0 {
 		return out
 	}
@@ -113,9 +119,19 @@ func silkNLSFWeightsLaroia(nlsfQ15 []int16) []int16 {
 const nlsfMaxCBEntries = 32
 
 func silkNLSFEncode(targetQ15 []int16, cb *nlsfCBParams, weightsQ2 []int16, muQ20 int32, nSurvivors, signalType int) (int, []int) {
+	return silkNLSFEncodeInto(make([]int, cb.order), targetQ15, cb, weightsQ2, muQ20, nSurvivors, signalType)
+}
+
+func silkNLSFEncodeInto(bestRaw []int, targetQ15 []int16, cb *nlsfCBParams, weightsQ2 []int16, muQ20 int32, nSurvivors, signalType int) (int, []int) {
 	order := cb.order
+	if cap(bestRaw) < order {
+		bestRaw = make([]int, order)
+	} else {
+		bestRaw = bestRaw[:order]
+		clear(bestRaw)
+	}
 	if len(targetQ15) < order {
-		return 0, make([]int, order)
+		return 0, bestRaw
 	}
 	if order > silkMaxLPCOrder || cb.nEntries > nlsfMaxCBEntries {
 		return silkNLSFEncodeGeneric(targetQ15, cb, weightsQ2, muQ20, nSurvivors, signalType)
@@ -147,39 +163,28 @@ func silkNLSFEncode(targetQ15 []int16, cb *nlsfCBParams, weightsQ2 []int16, muQ2
 	}
 	survivors = survivors[:nSurvivors]
 
-	out0Table, out1Table := nlsfDelDecOutTables(cb.quantStepSizeQ16)
+	vectors := cb.searchVectors()
 	bestCB1 := survivors[0]
-	var bestRaw, raw [silkMaxLPCOrder]int
 	bestRD := int64(math.MaxInt64)
+	search := kernels.NLSFSearch{
+		StepQ16:   int16(cb.quantStepSizeQ16),
+		InvStepQ6: int16(cb.invQuantStepSizeQ6),
+		MuQ20:     int32(int16(muQ20)),
+	}
+	icdf := cb.cb1ICDF[(signalType>>1)*cb.nEntries:]
 	for _, cb1 := range survivors {
-		var resArr, wAdjArr [silkMaxLPCOrder]int16
-		resQ10 := resArr[:order]
-		wAdjQ5 := wAdjArr[:order]
-		for i := 0; i < order; i++ {
-			cb1ValQ15 := int32(cb.cb1Q8[cb1*order+i]) << 7
-			wQ9 := int32(cb.cb1WghtQ9[cb1*order+i])
-			resQ10[i] = int16((int64(int32(target[i])-cb1ValQ15) * int64(wQ9)) >> 14)
-			den := int32(wQ9 * wQ9)
-			if den <= 0 {
-				wAdjQ5[i] = 1
-			} else {
-				w := int64(silkDIV32VarQ(int32(weightsQ2[i]), den, 21))
-				if w < 1 {
-					w = 1
-				}
-				if w > math.MaxInt16 {
-					w = math.MaxInt16
-				}
-				wAdjQ5[i] = int16(w)
-			}
+		v := &vectors[cb1]
+		var peak, weight int32
+		for i, t := range target {
+			res := int32(int16((int64(int32(t)-int32(v.nlsfQ15[i])) * int64(v.weightQ9[i])) >> 14))
+			w := v.div[i].divide(int32(weightsQ2[i]))
+			w = min(max(w, 1), math.MaxInt16)
+			search.XQ10[i] = int16(res)
+			search.WQ5[i] = w
+			peak = max(peak, res, -res)
+			weight += w
 		}
 
-		var ecIxArr [silkMaxLPCOrder]int
-		var predQ8Arr [silkMaxLPCOrder]uint8
-		ecIx, predQ8 := nlsfUnpackInto(cb, cb1, ecIxArr[:order], predQ8Arr[:order])
-		rd := silkNLSFDelDecQuantInto(raw[:order], resQ10, wAdjQ5, predQ8, ecIx, cb.cb2RatesQ5, &out0Table, &out1Table, cb.invQuantStepSizeQ6, muQ20)
-
-		icdf := cb.cb1ICDF[(signalType>>1)*cb.nEntries:]
 		probQ8 := int32(0)
 		if cb1 == 0 {
 			probQ8 = 256 - int32(icdf[0])
@@ -187,14 +192,106 @@ func silkNLSFEncode(targetQ15 []int16, cb *nlsfCBParams, weightsQ2 []int16, muQ2
 			probQ8 = int32(icdf[cb1-1]) - int32(icdf[cb1])
 		}
 		bitsQ7 := int64((8 << 7) - silkLin2Log(probQ8))
-		rd += bitsQ7 * int64(muQ20>>2)
-		if rd < bestRD {
-			bestRD = rd
-			bestCB1 = cb1
-			bestRaw = raw
+		cb1RD := bitsQ7 * int64(muQ20>>2)
+
+		// Stop the search once it cannot beat the best vector so far. That
+		// takes costs that only grow, so rule out that they overflow: up to
+		// this peak every residual is in reach of the quantiser, and its
+		// error below 5/4 steps.
+		search.Limit = math.MaxInt64
+		errQ10 := cb.quantStepSizeQ16*5>>8 + 4
+		if bestRD != math.MaxInt64 && peak <= nlsfSearchPeakSteps*cb.quantStepSizeQ16>>6 &&
+			int64(weight)*int64(errQ10*errQ10) < 1<<30 && muQ20 > 0 && muQ20 <= math.MaxInt16 {
+			search.Limit = bestRD - cb1RD
+		}
+		rd32, status := search.Run(&v.shape, order)
+		rd := int64(rd32)
+		switch status {
+		case kernels.NLSFAbandoned:
+			continue
+		case kernels.NLSFOverflow:
+			var wArr [silkMaxLPCOrder]int16
+			for i := range target {
+				wArr[i] = int16(search.WQ5[i])
+			}
+			ecIx, predQ8 := nlsfUnpack(cb, cb1)
+			var raw []int
+			raw, rd = silkNLSFDelDecQuant(search.XQ10[:order], wArr[:order], predQ8, ecIx, cb.cb2RatesQ5, cb.quantStepSizeQ16, cb.invQuantStepSizeQ6, muQ20)
+			if rd += cb1RD; rd < bestRD {
+				bestRD, bestCB1 = rd, cb1
+				copy(bestRaw, raw)
+			}
+			continue
+		}
+		if rd += cb1RD; rd < bestRD {
+			bestRD, bestCB1 = rd, cb1
+			search.Path(bestRaw)
 		}
 	}
-	return bestCB1, append(make([]int, 0, order), bestRaw[:order]...)
+	return bestCB1, bestRaw
+}
+
+// nlsfSearchPeakSteps is the largest residual, in quantisation steps, for
+// which the search of silkNLSFEncode may stop early. The prediction from a
+// value in reach adds less than that value again plus the error, so the
+// quantiser, reaching beyond eight steps, covers what is left.
+const nlsfSearchPeakSteps = 3
+
+// nlsfSearchVector holds what silkNLSFEncode derives from a stage-1 vector.
+type nlsfSearchVector struct {
+	nlsfQ15  [silkMaxLPCOrder]int16
+	weightQ9 [silkMaxLPCOrder]int16
+	div      [silkMaxLPCOrder]varQDivisor // the squared weights
+	shape    kernels.NLSFShape
+}
+
+// searchVectors returns the table of all stage-1 vectors of cb.
+func (cb *nlsfCBParams) searchVectors() []nlsfSearchVector {
+	cb.vectorsOnce.Do(func() {
+		cb.vectors = make([]nlsfSearchVector, cb.nEntries)
+		for cb1 := range cb.vectors {
+			v := &cb.vectors[cb1]
+			for i := 0; i < cb.order; i++ {
+				w := cb.cb1WghtQ9[cb1*cb.order+i]
+				v.nlsfQ15[i] = int16(cb.cb1Q8[cb1*cb.order+i]) << 7
+				v.weightQ9[i] = w
+				v.div[i] = newVarQDivisor(int32(w)*int32(w), 21)
+			}
+			ecIx, predQ8 := nlsfUnpack(cb, cb1)
+			v.shape.Set(predQ8, ecIx, cb.cb2RatesQ5)
+		}
+	})
+	return cb.vectors
+}
+
+// varQDivisor is silk_DIV32_varQ with the work that depends only on the
+// divisor done in advance.
+type varQDivisor struct {
+	nrm   int32
+	shift int32 // of the result, less the headroom of the dividend
+	inv   int16
+}
+
+func newVarQDivisor(b32 int32, qres int) varQDivisor {
+	headrm := silkCLZ32(silkAbs32(b32)) - 1
+	nrm := b32 << headrm
+	return varQDivisor{nrm: nrm, shift: int32(29 - headrm - qres), inv: int16((math.MaxInt32 >> 2) / int(nrm>>16))}
+}
+
+func (d *varQDivisor) divide(a32 int32) int32 {
+	headrm := silkCLZ32(silkAbs32(a32)) - 1
+	nrm := a32 << headrm
+	result := silkSMULWB(nrm, d.inv)
+	nrm -= silkSMMUL(d.nrm, result) << 3
+	result = silkSMLAWB(result, nrm, d.inv)
+	shift := int(d.shift) + headrm
+	if shift < 0 {
+		return silkLShiftSat32(result, -shift)
+	}
+	if shift < 32 {
+		return result >> shift
+	}
+	return 0
 }
 
 // silkNLSFEncodeGeneric is silkNLSFEncode for codebooks beyond the fixed
@@ -507,14 +604,22 @@ func (e *Encoder) silkProcessNLSFs(
 	order := cb.order
 	doInterpolate := (interpFactor < 4) && len(prevNLSFQ15) == order
 
+	var weightsArr, nlsf0TempArr, weights0TempArr [silkMaxLPCOrder]int16
+	weightsBuf, nlsf0TempBuf, weights0TempBuf := weightsArr[:], nlsf0TempArr[:], weights0TempArr[:]
+	if order > silkMaxLPCOrder {
+		weightsBuf = make([]int16, order)
+		nlsf0TempBuf = make([]int16, order)
+		weights0TempBuf = make([]int16, order)
+	}
+
 	// Calculate NLSF weights (Laroia weights)
-	weightsQW := silkNLSFWeightsLaroia(targetNLSFQ15)
+	weightsQW := silkNLSFWeightsLaroiaInto(weightsBuf[:order], targetNLSFQ15)
 
 	// Update NLSF weights for interpolated NLSFs (silk/process_NLSFs.c:73-86)
 	if doInterpolate {
-		nlsf0TempQ15 := make([]int16, order)
+		nlsf0TempQ15 := nlsf0TempBuf[:order]
 		silkInterpolate(nlsf0TempQ15, prevNLSFQ15, targetNLSFQ15, interpFactor, order)
-		weights0TempQW := silkNLSFWeightsLaroia(nlsf0TempQ15)
+		weights0TempQW := silkNLSFWeightsLaroiaInto(weights0TempBuf[:order], nlsf0TempQ15)
 		iSqrQ15 := (int32(interpFactor) * int32(interpFactor)) << 11
 		for i := 0; i < order; i++ {
 			wMerged := (int32(weightsQW[i]) >> 1) + ((int32(weights0TempQW[i]) * iSqrQ15) >> 16)
@@ -525,19 +630,34 @@ func (e *Encoder) silkProcessNLSFs(
 		}
 	}
 
-	cb1Idx, rawIdx = silkNLSFEncode(targetNLSFQ15, cb, weightsQW, e.nlsfMuQ20(), e.nlsfQuantSurvivors(), signalType)
-	nlsfQ15 = reconstructNLSFQ15(cb, cb1Idx, rawIdx)
+	sc := &e.frameScratch
+	var rawBuf []int
+	var q15Buf, pred0Buf, pred1Buf []int16
+	if order <= silkMaxLPCOrder {
+		rawBuf = sc.nlsfRawIdx[:order]
+		q15Buf = sc.nlsfQ15[:order]
+		pred0Buf = sc.nlsfPredQ12[0][:order]
+		pred1Buf = sc.nlsfPredQ12[1][:order]
+	} else {
+		rawBuf = make([]int, order)
+		q15Buf = make([]int16, order)
+		pred0Buf = make([]int16, order)
+		pred1Buf = make([]int16, order)
+	}
+
+	cb1Idx, rawIdx = silkNLSFEncodeInto(rawBuf, targetNLSFQ15, cb, weightsQW, e.nlsfMuQ20(), e.nlsfQuantSurvivors(), signalType)
+	nlsfQ15 = reconstructNLSFQ15Into(q15Buf, cb, cb1Idx, rawIdx)
 
 	// Convert quantized NLSFs back to LPC coefficients (predCoefQ12[1] = 2nd half)
-	predCoefQ12[1] = nlsfToLPCLibopus(nlsfQ15, order)
+	predCoefQ12[1] = nlsfToLPCLibopusInto(pred1Buf, nlsfQ15, order)
 
 	if doInterpolate {
 		// Calculate interpolated, quantized NLSF vector for the first half
-		nlsf0TempQ15 := make([]int16, order)
+		nlsf0TempQ15 := nlsf0TempBuf[:order]
 		silkInterpolate(nlsf0TempQ15, prevNLSFQ15, nlsfQ15, interpFactor, order)
-		predCoefQ12[0] = nlsfToLPCLibopus(nlsf0TempQ15, order)
+		predCoefQ12[0] = nlsfToLPCLibopusInto(pred0Buf, nlsf0TempQ15, order)
 	} else {
-		predCoefQ12[0] = make([]int16, order)
+		predCoefQ12[0] = pred0Buf
 		copy(predCoefQ12[0], predCoefQ12[1])
 	}
 

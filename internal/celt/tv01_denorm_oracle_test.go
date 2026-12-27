@@ -95,14 +95,20 @@ func TestTV01Frame1DenormalizedBandsAgainstLibopus(t *testing.T) {
 	if _, err := decoder.Decode(frames[0]); err != nil {
 		t.Fatalf("decode frame 0: %v", err)
 	}
-	var normalized [2][]float64
+	var normalized, denormalized [2][]float64
 	decoder.normalizedCoeffHook = func(channel int, coeffs []float64) {
 		normalized[channel] = append([]float64(nil), coeffs...)
+	}
+	decoder.coefficientStageHook = func(stage string, channel int, coeffs, _ []float64) {
+		if stage == "denormalized" {
+			denormalized[channel] = append([]float64(nil), coeffs...)
+		}
 	}
 	if _, err := decoder.Decode(frames[1]); err != nil {
 		t.Fatalf("decode frame 1: %v", err)
 	}
 	decoder.normalizedCoeffHook = nil
+	decoder.coefficientStageHook = nil
 
 	wantNormalized := [...][21]uint64{
 		{
@@ -164,7 +170,7 @@ func TestTV01Frame1DenormalizedBandsAgainstLibopus(t *testing.T) {
 	}
 
 	for ch := 0; ch < 2; ch++ {
-		coeffs := decoder.bandProcs[ch].AssembleMDCT()
+		coeffs := denormalized[ch]
 		if len(normalized[ch]) != len(coeffs) {
 			t.Fatalf("channel %d normalized coefficient count=%d, want %d", ch, len(normalized[ch]), len(coeffs))
 		}
@@ -176,14 +182,15 @@ func TestTV01Frame1DenormalizedBandsAgainstLibopus(t *testing.T) {
 		var normalizedMismatches []int
 		matchingEnergy := 0
 		firstEnergyMismatch := -1
-		for band, state := range decoder.bandProcs[ch].bands {
-			got := hashLibopusFloatSlice(coeffs[state.Start : state.Start+state.Size])
+		for band := 0; band < 21; band++ {
+			start, end := int(EBands48000[band])<<decoder.mode.LM, int(EBands48000[band+1])<<decoder.mode.LM
+			got := hashLibopusFloatSlice(coeffs[start:end])
 			if got == wantBands[ch][band] {
 				matchingBands++
 			} else if firstMismatch < 0 {
 				firstMismatch = band
 			}
-			normalizedHash := hashLibopusFloatSlice(normalized[ch][state.Start : state.Start+state.Size])
+			normalizedHash := hashLibopusFloatSlice(normalized[ch][start:end])
 			if normalizedHash == wantNormalized[ch][band] {
 				matchingNormalized++
 			} else {
@@ -192,7 +199,7 @@ func TestTV01Frame1DenormalizedBandsAgainstLibopus(t *testing.T) {
 				}
 				normalizedMismatches = append(normalizedMismatches, band)
 				if os.Getenv("OPUS_GO_COEFFS") != "" {
-					for index, value := range normalized[ch][state.Start : state.Start+state.Size] {
+					for index, value := range normalized[ch][start:end] {
 						t.Logf("[GO_NORM_COEFF] ch=%d band=%d index=%d value=%.9g bits=%08x",
 							ch, band, index, value, math.Float32bits(float32(value)))
 					}

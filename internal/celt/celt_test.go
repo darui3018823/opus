@@ -266,31 +266,6 @@ func TestPVQDecodeNonZeroOutput(t *testing.T) {
 	}
 }
 
-func TestBandProcessor(t *testing.T) {
-	mode := NewMode(FrameSize20ms, 48000, 1)
-	bp := NewBandProcessor(mode)
-
-	if len(bp.bands) != mode.Bands.NumBands {
-		t.Errorf("BandProcessor bands = %d, want %d",
-			len(bp.bands), mode.Bands.NumBands)
-	}
-
-	// Test band energy decoding
-	energyBits := make([]int, mode.Bands.NumBands)
-	for i := range energyBits {
-		energyBits[i] = 5 // Some arbitrary energy
-	}
-
-	bp.DecodeBandEnergies(energyBits)
-
-	// Check that energies are set
-	for i, band := range bp.bands {
-		if band.Energy <= 0 {
-			t.Errorf("Band %d energy = %f, should be positive", i, band.Energy)
-		}
-	}
-}
-
 func TestDecoder(t *testing.T) {
 	// Create decoder
 	dec, err := NewDecoder(FrameSize20ms, 48000, 1)
@@ -380,13 +355,10 @@ func TestBandEnergyDecodeReasonableValues(t *testing.T) {
 		t.Fatalf("Decode() error = %v", err)
 	}
 
-	// Check band energies are positive and finite
-	for i, band := range dec.bandProcs[0].bands {
-		if band.Energy < 0 {
-			t.Errorf("Band %d energy = %f, should be >= 0", i, band.Energy)
-		}
-		if band.Energy != band.Energy { // NaN
-			t.Errorf("Band %d energy is NaN", i)
+	// Check band energies are finite
+	for i, e := range dec.prevEnergies {
+		if math.IsNaN(e) || math.IsInf(e, 0) {
+			t.Errorf("Band %d log energy = %v", i, e)
 		}
 	}
 
@@ -466,7 +438,7 @@ func TestDecoderReset(t *testing.T) {
 
 	// Check that overlap is cleared
 	for ch := 0; ch < dec.mode.Channels; ch++ {
-		for _, v := range dec.overlap[ch] {
+		for _, v := range dec.postFilter[ch].carry() {
 			if v != 0 {
 				t.Error("Overlap not cleared after reset")
 				break
@@ -715,7 +687,7 @@ func TestEncoderDecoderRoundtrip(t *testing.T) {
 
 	// Check that decoded signal has reasonable amplitude
 	maxAmp := 0.0
-	for _, v := range decoded {
+	for _, v := range widen(decoded) {
 		if dsp.Abs(v) > maxAmp {
 			maxAmp = dsp.Abs(v)
 		}

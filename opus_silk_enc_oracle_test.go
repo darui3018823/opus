@@ -222,7 +222,7 @@ func parseOracleFloat(s string) (float64, error) {
 }
 
 func encOraclePath() string {
-	return filepath.Join(os.TempDir(), "opusoracle", "enc_oracle.exe")
+	return filepath.Join(".oracle", "opusoracle", "enc_oracle.exe")
 }
 
 // runEncOracle runs the oracle on one fixture and returns the per-frame traces.

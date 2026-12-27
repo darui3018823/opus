@@ -57,6 +57,38 @@ func silkApplySineWindowFLP32(out, in []float64, winType, length int) {
 	}
 }
 
+// sineWindow32 keeps the weights of the last window it was asked for.
+type sineWindow32 struct {
+	slope int
+	w     []float32
+}
+
+// weights returns the weights of a window of n samples that rises over the
+// first slope samples and falls over the last slope samples like
+// silk_apply_sine_window_FLP, with ones between. Multiplying a sample by its
+// weight equals the C code's multiplications: where that halves the sample
+// first, the weight holds the half, which is exact for all but subnormal
+// results.
+func (c *sineWindow32) weights(slope, n int) []float32 {
+	if len(c.w) == n && c.slope == slope {
+		return c.w
+	}
+	w := make([]float32, n)
+	ones, edge := make([]float64, slope), make([]float64, slope)
+	for i := range ones {
+		ones[i] = 1
+	}
+	for i := range w {
+		w[i] = 1
+	}
+	silkApplySineWindowFLP32(edge, ones, 1, slope)
+	kernels.Float64sToFloat32s(w[:slope], edge)
+	silkApplySineWindowFLP32(edge, ones, 2, slope)
+	kernels.Float64sToFloat32s(w[n-slope:], edge)
+	c.slope, c.w = slope, w
+	return w
+}
+
 // silkAutocorrelationFLP32 ports silk_autocorrelation_FLP.
 func silkAutocorrelationFLP32(results, input []float64, n, count int) {
 	if count > n {
@@ -69,11 +101,11 @@ func silkAutocorrelationFLP32(results, input []float64, n, count int) {
 	} else {
 		in = make([]float32, n)
 	}
-	for i, v := range input[:n] {
-		in[i] = float32(v)
-	}
-	for i := 0; i < count; i++ {
-		results[i] = f32(silkInnerProductF32(in, in[i:], n-i))
+	kernels.Float64sToFloat32s(in, input[:n])
+	results = results[:count]
+	silkAutocorrLagsF32(in, 0, results)
+	for i, v := range results {
+		results[i] = f32(v)
 	}
 }
 
@@ -154,15 +186,16 @@ func silkPitchAnalysisCoreFLP32(
 // and silkPitchAnalysisCoreFLP32 so an encoder reuses them across frames.
 // Every buffer is cleared when it is handed out, matching a fresh make.
 type pitchAnalysisScratch struct {
-	wsig, autoCorr, reflCoef, a, res []float64
-	pitchL, pitchOut                 []int
-	frame8kHz, frame4kHz             []float64
-	frame8FIX, frame4FIX, frameFIX   []int16
-	c0, xcorr, ccArr                 []float64
-	dSrch, dComp, dCompOut           []int
-	cc                               [peMaxNbSubfr][peCBufLen]float64
+	autoCorr, reflCoef, a, res     []float64
+	pitchL, pitchOut               []int
+	frame8kHz, frame4kHz           []float64
+	frame8FIX, frame4FIX, frameFIX []int16
+	c0, xcorr, ccArr               []float64
+	dSrch, dComp, dCompOut         []int
+	cc                             [peMaxNbSubfr][peCBufLen]float64
 	// float32 copies of the silk_float frames for the float32 kernels.
-	frame4F32, stage2F32, frameF32, xcorr32 []float32
+	frame4F32, stage2F32, frameF32, xcorr32, wsig32 []float32
+	window                                          sineWindow32
 }
 
 // float32Copy returns *buf[:len(src)] holding float32(src[i]), growing *buf
@@ -628,14 +661,18 @@ func silkFindPitchLagsFLP32Scratch(s *pitchAnalysisScratch, xBuf []float64, laPi
 	bufLen := len(xBuf)
 	var r findPitchLagsResult
 
-	wsig := scratchSlice(&s.wsig, winLen)
+	wsig := scratchSlice(&s.wsig32, winLen)
 	xStart := bufLen - winLen
-	silkApplySineWindowFLP32(wsig[:laPitch], xBuf[xStart:], 1, laPitch)
-	copy(wsig[laPitch:winLen-laPitch], xBuf[xStart+laPitch:xStart+winLen-laPitch])
-	silkApplySineWindowFLP32(wsig[winLen-laPitch:], xBuf[xStart+winLen-laPitch:], 2, laPitch)
+	xs := xBuf[xStart:][:len(wsig)]
+	for i, w := range s.window.weights(laPitch, winLen)[:len(wsig)] {
+		wsig[i] = float32(xs[i]) * w
+	}
 
 	r.autoCorr = scratchSlice(&s.autoCorr, order+1)
-	silkAutocorrelationFLP32(r.autoCorr, wsig, winLen, order+1)
+	silkAutocorrLagsF32(wsig, 0, r.autoCorr)
+	for i, v := range r.autoCorr {
+		r.autoCorr[i] = f32(v)
+	}
 	// auto_corr[0] += auto_corr[0] * FIND_PITCH_WHITE_NOISE_FRACTION + 1
 	r.autoCorr[0] = f32(r.autoCorr[0] + f32(f32(r.autoCorr[0]*f32(findPitchWhiteNoiseFraction))+1))
 

@@ -2,6 +2,7 @@ package opus
 
 import (
 	"math"
+	"math/rand"
 	"testing"
 
 	"github.com/darui3018823/opus/internal/celt"
@@ -167,5 +168,35 @@ func TestPeakSignalEnergyNaNFrame(t *testing.T) {
 	e.trackPeakSignalEnergy(quiet, false, celt.AnalysisInfo{})
 	if want := frameEnergy(quiet); e.peakSignalEnergy != want {
 		t.Fatalf("after a NaN frame then a quiet frame peak = %v, want %v", e.peakSignalEnergy, want)
+	}
+}
+
+// TestPeakSignalEnergyNearOverflow checks that the estimate does not decide
+// for frames whose exact float32 energy may overflow to infinity: it can stay
+// finite where the serial sum does not.
+func TestPeakSignalEnergyNearOverflow(t *testing.T) {
+	const peak = float32(1e36)
+	r := rand.New(rand.NewSource(1))
+	pcm := make([]float64, 960)
+	level := math.Sqrt(math.MaxFloat32 / float64(len(pcm)))
+	for trial := 0; trial < 3000; trial++ {
+		var sum float64
+		for i := range pcm {
+			pcm[i] = 0.5 + r.Float64()
+			sum += pcm[i] * pcm[i]
+		}
+		scale := level / math.Sqrt(sum/float64(len(pcm))) * (1 + (r.Float64()-0.5)*1e-6)
+		for i := range pcm {
+			pcm[i] *= scale
+		}
+		want := float32(float32(0.999) * peak)
+		if en := frameEnergy(pcm); !(want > en) {
+			want = en
+		}
+		e := &Encoder{peakSignalEnergy: peak}
+		e.trackPeakSignalEnergy(pcm, false, celt.AnalysisInfo{})
+		if e.peakSignalEnergy != want {
+			t.Fatalf("trial %d: peak %g, want %g", trial, e.peakSignalEnergy, want)
+		}
 	}
 }

@@ -2,7 +2,7 @@
 # decoding, from the checked-in libopus 1.6.1 source tree (repo `libopus/`).
 #
 #   pwsh scripts/oracle/build.ps1 [-Source <libopus-1.6.1 tree>]
-#   <os temp dir>/opusoracle/oracle.exe <path-to>/testvectorNN.bit <pktIndex>
+#   .oracle/opusoracle/oracle.exe <path-to>/testvectorNN.bit <pktIndex>
 #
 # The oracle decodes through ONE target packet with REAL libopus internals and
 # prints, to stderr, CELT or SILK stage dumps for that target packet only, plus
@@ -25,7 +25,7 @@ Update-TypeData -TypeName System.String -MemberType ScriptMethod -MemberName Rep
     return $this.Replace($old, $new)
 }
 
-$bld = Join-Path ([System.IO.Path]::GetTempPath()) "opusoracle"
+$bld = Join-Path $PSScriptRoot "../../.oracle/opusoracle"
 New-Item -ItemType Directory -Force $bld | Out-Null
 
 $srcDir = if ($Source -ne "") { (Resolve-Path $Source).Path } else { (Resolve-Path (Join-Path $PSScriptRoot "../../libopus")).Path }

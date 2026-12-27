@@ -51,3 +51,6 @@ __pycache__/
 
 # libopus code
 libopus/
+
+# libopus oracles built by scripts/oracle
+.oracle/

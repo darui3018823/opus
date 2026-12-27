@@ -3,6 +3,7 @@ package opus
 import (
 	framing "github.com/darui3018823/opus/internal"
 	"github.com/darui3018823/opus/internal/celt"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // celtOnlyStereoWidthQ14 mirrors the silk_mode.stereoWidth_Q14 that
@@ -60,11 +61,15 @@ func applyGainFade(pcm []float64, g1, g2 float32, channels, sampleRate int) {
 			pcm[i*channels+c] = float64(g * float32(pcm[i*channels+c]))
 		}
 	}
-	for i := overlap; i < frameSize; i++ {
-		for c := 0; c < channels; c++ {
-			pcm[i*channels+c] = float64(g2 * float32(pcm[i*channels+c]))
-		}
+	if overlap < frameSize {
+		kernels.Gain64(pcm[overlap*channels:frameSize*channels], g2)
 	}
+}
+
+// stereoWidthFades reports whether applyStereoWidthFade does anything.
+func (e *Encoder) stereoWidthFades(widthQ14 int) bool {
+	return e.channels == 2 && len(e.surroundEnergyMask) == 0 &&
+		(e.hybridStereoWidthQ14 < 1<<14 || widthQ14 < 1<<14)
 }
 
 // applyStereoWidthFade mirrors the stereo_fade step of opus_encode_native for
@@ -74,10 +79,7 @@ func applyGainFade(pcm []float64, g1, g2 float32, channels, sampleRate int) {
 // The fade only touches the CELT input (it runs after the delay buffer), and
 // is skipped when a surround energy mask is active.
 func (e *Encoder) applyStereoWidthFade(pcm []float64, widthQ14 int) {
-	if e.channels != 2 || len(e.surroundEnergyMask) > 0 {
-		return
-	}
-	if e.hybridStereoWidthQ14 >= 1<<14 && widthQ14 >= 1<<14 {
+	if !e.stereoWidthFades(widthQ14) {
 		return
 	}
 	g1 := float32(float32(e.hybridStereoWidthQ14) * float32(1.0/16384))

@@ -437,8 +437,8 @@ func buildPVQUTable() *[pvqUTableSmall][pvqUTableLarge]uint32 {
 // celt/cwrs.c cwrsi(). Unlike the older direct V-based implementation, the
 // libopus codebook order is defined in terms of U(N,K), so the exact same
 // branch structure is used here.
-func cwrsiLibopus(n, k int, index uint32) []int {
-	return cwrsiLibopusInto(make([]int, n), n, k, index)
+func cwrsiLibopus(n, k int, index uint32) []int32 {
+	return cwrsiLibopusInto(make([]int32, n), n, k, index)
 }
 
 // maxPVQN is the widest CELT band (eBands[21]-eBands[20] bins at LM=3), the
@@ -446,8 +446,17 @@ func cwrsiLibopus(n, k int, index uint32) []int {
 const maxPVQN = 176
 
 // cwrsiLibopusInto is cwrsiLibopus writing the n-entry pulse vector into y.
-func cwrsiLibopusInto(y []int, n, k int, index uint32) []int {
+func cwrsiLibopusInto(y []int32, n, k int, index uint32) []int32 {
 	y = y[:n]
+	if n >= 2 && pvqURowsCover(n, k) {
+		cwrsiRows(y, k, index)
+		return y
+	}
+	return cwrsiWide(y, n, k, index)
+}
+
+// cwrsiWide is cwrsiLibopusInto for any codebook size.
+func cwrsiWide(y []int32, n, k int, index uint32) []int32 {
 	clear(y)
 	i := uint64(index)
 	pos := 0
@@ -494,7 +503,7 @@ func cwrsiLibopusInto(y []int, n, k int, index uint32) []int {
 				}
 			}
 			i -= p
-			y[pos] = (k0 - k + s) ^ s
+			y[pos] = int32((k0 - k + s) ^ s)
 		} else {
 			p = pvqUOrdered(k, n)
 			q := pvqUOrdered(k+1, n)
@@ -527,7 +536,7 @@ func cwrsiLibopusInto(y []int, n, k int, index uint32) []int {
 					}
 				}
 				i -= p
-				y[pos] = (k0 - k + s) ^ s
+				y[pos] = int32((k0 - k + s) ^ s)
 			}
 		}
 		pos++
@@ -545,10 +554,10 @@ func cwrsiLibopusInto(y []int, n, k int, index uint32) []int {
 	if k != 0 {
 		i -= uint64(2*k - 1)
 	}
-	y[pos] = (k0 - k + s) ^ s
+	y[pos] = int32((k0 - k + s) ^ s)
 	pos++
 
 	s = -int(i)
-	y[pos] = (k + s) ^ s
+	y[pos] = int32((k + s) ^ s)
 	return y
 }

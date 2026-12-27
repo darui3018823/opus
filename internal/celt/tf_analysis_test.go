@@ -11,17 +11,17 @@ import (
 // bands shrink in L1 (so deeper time/freq splitting helps → metric pushed toward
 // tf_res=1) while the sparse bands do not (metric stays near 0 → tf_res=0), so a
 // low switch cost yields a varying tf_res while a high one flattens it.
-func buildAlternatingSpectrum(end, lm int) ([]float64, int) {
+func buildAlternatingSpectrum(end, lm int) ([]float32, int) {
 	M := 1 << uint(lm)
 	n0 := M * int(EBands48000[NumBands48000])
-	X := make([]float64, n0)
+	X := make([]float32, n0)
 	for i := 0; i < end; i++ {
 		lo := M * int(EBands48000[i])
 		hi := M * int(EBands48000[i+1])
 		if i%2 == 0 {
 			X[lo] = 1.0
 		} else {
-			v := 1.0 / math.Sqrt(float64(hi-lo))
+			v := float32(1.0 / math.Sqrt(float64(hi-lo)))
 			for j := lo; j < hi; j++ {
 				X[j] = v
 			}

@@ -1,0 +1,191 @@
+//go:build arm64 && go1.27 && !purego
+
+#include "textflag.h"
+
+// func countBelowNEON(x *float32, scale float32, blocks int, n *[3]int)
+TEXT ·countBelowNEON(SB), NOSPLIT, $0-32
+	MOVD  x+0(FP), R0
+	FMOVS scale+8(FP), F16
+	MOVD  blocks+16(FP), R1
+	MOVD  n+24(FP), R2
+	VDUP  V16.S[0], V16.S4
+	FMOVS $0.25, F17
+	VDUP  V17.S[0], V17.S4
+	MOVD  $0x3d800000, R3    // 1/16
+	VDUP  R3, V18.S4
+	MOVD  $0x3c800000, R3    // 1/64
+	VDUP  R3, V19.S4
+	VEOR  V0.B16, V0.B16, V0.B16
+	VEOR  V1.B16, V1.B16, V1.B16
+	VEOR  V2.B16, V2.B16, V2.B16
+
+count:
+	VLD1.P 16(R0), [V3.S4]
+	VFMUL  V3.S4, V3.S4, V3.S4
+	VFMUL  V16.S4, V3.S4, V3.S4
+	VFCMGT V3.S4, V17.S4, V4.S4
+	VFCMGT V3.S4, V18.S4, V5.S4
+	VFCMGT V3.S4, V19.S4, V6.S4
+	VSUB   V4.S4, V0.S4, V0.S4
+	VSUB   V5.S4, V1.S4, V1.S4
+	VSUB   V6.S4, V2.S4, V2.S4
+	SUBS   $1, R1
+	BNE    count
+	VADDV  V0.S4, V0
+	VADDV  V1.S4, V1
+	VADDV  V2.S4, V2
+	FMOVS  F0, R3
+	FMOVS  F1, R4
+	FMOVS  F2, R5
+	MOVD   R3, (R2)
+	MOVD   R4, 8(R2)
+	MOVD   R5, 16(R2)
+	RET
+
+// func absSumRowsNEON(rows *[5][176]float32, blocks int, sums *[5]float32)
+// Each block is 8 float32 values per row; row stride is 176*4 = 704 bytes.
+TEXT ·absSumRowsNEON(SB), NOSPLIT, $0-24
+	MOVD rows+0(FP), R0
+	MOVD blocks+8(FP), R1
+	MOVD sums+16(FP), R2
+
+	MOVW $0x7fffffff, R3
+	VDUP R3, V31.S4
+
+	ADD $704, R0, R4
+	ADD $704, R4, R5
+	ADD $704, R5, R6
+	ADD $704, R6, R7
+
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+	VEOR V12.B16, V12.B16, V12.B16
+	VEOR V13.B16, V13.B16, V13.B16
+	VEOR V14.B16, V14.B16, V14.B16
+
+abssumloop:
+	VLD1.P 32(R0), [V0.S4, V1.S4]
+	VAND   V31.B16, V0.B16, V0.B16
+	VAND   V31.B16, V1.B16, V1.B16
+	VFADD  V0.S4, V10.S4, V10.S4
+	VFADD  V1.S4, V10.S4, V10.S4
+
+	VLD1.P 32(R4), [V0.S4, V1.S4]
+	VAND   V31.B16, V0.B16, V0.B16
+	VAND   V31.B16, V1.B16, V1.B16
+	VFADD  V0.S4, V11.S4, V11.S4
+	VFADD  V1.S4, V11.S4, V11.S4
+
+	VLD1.P 32(R5), [V0.S4, V1.S4]
+	VAND   V31.B16, V0.B16, V0.B16
+	VAND   V31.B16, V1.B16, V1.B16
+	VFADD  V0.S4, V12.S4, V12.S4
+	VFADD  V1.S4, V12.S4, V12.S4
+
+	VLD1.P 32(R6), [V0.S4, V1.S4]
+	VAND   V31.B16, V0.B16, V0.B16
+	VAND   V31.B16, V1.B16, V1.B16
+	VFADD  V0.S4, V13.S4, V13.S4
+	VFADD  V1.S4, V13.S4, V13.S4
+
+	VLD1.P 32(R7), [V0.S4, V1.S4]
+	VAND   V31.B16, V0.B16, V0.B16
+	VAND   V31.B16, V1.B16, V1.B16
+	VFADD  V0.S4, V14.S4, V14.S4
+	VFADD  V1.S4, V14.S4, V14.S4
+
+	SUBS $1, R1
+	BNE  abssumloop
+
+	// Horizontal sum each of V10..V14.
+	VFADDP V10.S4, V10.S4, V10.S4
+	VFADDP V10.S4, V10.S4, V10.S4
+	FMOVS  F10, 0(R2)
+
+	VFADDP V11.S4, V11.S4, V11.S4
+	VFADDP V11.S4, V11.S4, V11.S4
+	FMOVS  F11, 4(R2)
+
+	VFADDP V12.S4, V12.S4, V12.S4
+	VFADDP V12.S4, V12.S4, V12.S4
+	FMOVS  F12, 8(R2)
+
+	VFADDP V13.S4, V13.S4, V13.S4
+	VFADDP V13.S4, V13.S4, V13.S4
+	FMOVS  F13, 12(R2)
+
+	VFADDP V14.S4, V14.S4, V14.S4
+	VFADDP V14.S4, V14.S4, V14.S4
+	FMOVS  F14, 16(R2)
+	RET
+
+// func downmixClampMonoNEON(dst *float32, src *float64, blocks int)
+// 4 samples per block: v = float32(src)*32768, clamped to [-65536, 65536], NaN -> 0.
+TEXT ·downmixClampMonoNEON(SB), NOSPLIT, $0-24
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD blocks+16(FP), R2
+
+	MOVW $0x47000000, R3 // 32768
+	VDUP R3, V20.S4
+	MOVW $0xc7800000, R3 // -65536
+	VDUP R3, V21.S4
+	MOVW $0x47800000, R3 // +65536
+	VDUP R3, V22.S4
+
+dmmono:
+	VLD1.P  32(R1), [V0.D2, V1.D2]
+	VFCVTN  V0.D2, V2.S2
+	VFCVTN2 V1.D2, V2.S4
+	VFMUL   V20.S4, V2.S4, V2.S4
+	// NaN -> 0 via VFCMEQ(v, v) & v.
+	VFCMEQ  V2.S4, V2.S4, V3.S4
+	VAND    V3.B16, V2.B16, V2.B16
+	// Clamp to [-65536, +65536].
+	VFCMGT  V21.S4, V2.S4, V3.S4 // v > -65536
+	VBSL    V21.B16, V2.B16, V3.B16
+	VFCMGT  V3.S4, V22.S4, V4.S4 // 65536 > v
+	VBSL    V22.B16, V3.B16, V4.B16
+	VST1.P  [V4.S4], 16(R0)
+	SUBS    $1, R2
+	BNE     dmmono
+	RET
+
+// func downmixClampStereoNEON(dst *float32, src *float64, blocks int)
+// 4 stereo pairs (8 float64s) per block: v = (L*32768 + R*32768), clamped to [-65536, 65536] (NaN -> 0), * 0.5.
+TEXT ·downmixClampStereoNEON(SB), NOSPLIT, $0-24
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD blocks+16(FP), R2
+
+	MOVW $0x47000000, R3 // 32768
+	VDUP R3, V20.S4
+	MOVW $0xc7800000, R3 // -65536
+	VDUP R3, V21.S4
+	MOVW $0x47800000, R3 // +65536
+	VDUP R3, V22.S4
+	MOVW $0x3f000000, R3 // 0.5
+	VDUP R3, V23.S4
+
+dmstereo:
+	VLD1.P  64(R1), [V0.D2, V1.D2, V2.D2, V3.D2]
+	VFCVTN  V0.D2, V4.S2
+	VFCVTN2 V1.D2, V4.S4
+	VFCVTN  V2.D2, V5.S2
+	VFCVTN2 V3.D2, V5.S4
+	VUZP1   V5.S4, V4.S4, V6.S4 // L
+	VUZP2   V5.S4, V4.S4, V7.S4 // R
+	VFMUL   V20.S4, V6.S4, V6.S4
+	VFMUL   V20.S4, V7.S4, V7.S4
+	VFADD   V7.S4, V6.S4, V2.S4
+	VFCMEQ  V2.S4, V2.S4, V3.S4
+	VAND    V3.B16, V2.B16, V2.B16
+	VFCMGT  V21.S4, V2.S4, V3.S4
+	VBSL    V21.B16, V2.B16, V3.B16
+	VFCMGT  V3.S4, V22.S4, V4.S4
+	VBSL    V22.B16, V3.B16, V4.B16
+	VFMUL   V23.S4, V4.S4, V4.S4
+	VST1.P  [V4.S4], 16(R0)
+	SUBS    $1, R2
+	BNE     dmstereo
+	RET

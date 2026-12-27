@@ -36,7 +36,7 @@ func TestOracleCLTMDCTBackwardAgainstGoIMDCT(t *testing.T) {
 
 	oracle := os.Getenv("OPUS_ORACLE")
 	if oracle == "" {
-		oracle = filepath.Join(os.TempDir(), "opusoracle", "oracle.exe")
+		oracle = filepath.Join("..", "..", ".oracle", "opusoracle", "oracle.exe")
 	}
 	if _, err := os.Stat(oracle); err != nil {
 		t.Skipf("oracle not found at %s; run scripts/oracle/build.ps1 first", oracle)

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 
 	"github.com/darui3018823/opus/internal/entcode"
 	"github.com/darui3018823/opus/internal/kernels"
@@ -203,7 +204,6 @@ var nlsf2AOrdering16 = [16]int{0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14
 type Decoder struct {
 	// synthesize work buffers, cleared on every use and reused between
 	// frames.
-	synthExc      []int32
 	synthSLTPQ15  []int32
 	synthOutBufQ0 []int32
 	synthSLPCQ14  []int32
@@ -215,18 +215,18 @@ type Decoder struct {
 	nlsfIndexBuf [silkMaxLPCOrder + 1]int
 	lpcSetBuf    [2][silkMaxLPCOrder]int16
 	pulseBuf     []int16
-	// Output scratch: decodeFrame's float frame, the stereo output frame
-	// and the side frame of decodeMultiStereoEC. Callers append them to the
-	// packet output before the next frame.
-	frameOut []float64
-	msOut    []float64
-	sideI16  []int16
-	msX      []int16
+	// The side frame of a stereo stream and the mid/side conversion's input,
+	// reused between frames.
+	sideI16 []int16
+	msX     []int16
 	// packetOut backs DecodeMultiWithDecoderReuse's result.
-	packetOut []float64
+	packetOut []int16
 	// Decoders that parse past the LBRR frames of a packet; re-initialised
 	// for every packet (see consumeLBRRFrames).
 	lbrrMid, lbrrSide *Decoder
+	// parseOnly makes decodeFrame read a frame's symbols without
+	// synthesising it.
+	parseOnly bool
 
 	sampleRate int // 8000, 12000, 16000, 24000
 	frameSize  int // samples per 20ms frame
@@ -366,15 +366,12 @@ func (d *Decoder) init(sampleRate, channels, frameMs int) error {
 	ltpState := reuseInt32(d.ltpState, ltpMemLen)
 	side, lbrrMid, lbrrSide := d.side, d.lbrrMid, d.lbrrSide
 	*d = Decoder{
-		synthExc:      d.synthExc,
 		synthSLTPQ15:  d.synthSLTPQ15,
 		synthOutBufQ0: d.synthOutBufQ0,
 		synthSLPCQ14:  d.synthSLPCQ14,
 		synthSLTP:     d.synthSLTP,
 		synthOut:      d.synthOut,
 		pulseBuf:      d.pulseBuf,
-		frameOut:      d.frameOut,
-		msOut:         d.msOut,
 		sideI16:       d.sideI16,
 		msX:           d.msX,
 		packetOut:     d.packetOut,
@@ -488,13 +485,33 @@ func (d *Decoder) FrameSize() int {
 //   - VAD flags for all frames (1 bit each)
 //   - LBRR flag for channel (1 bit)
 //   - Frame data for each frame sequentially
+//
+// It returns interleaved samples at the internal rate, normalized to [-1, 1].
 func (d *Decoder) DecodeMulti(packet []byte, nFrames int) ([]float64, error) {
+	nFrames = max(nFrames, 1)
+	pcm, err := d.decodeMultiPacket(packet, nFrames)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]float64, len(pcm))
+	if d.channels == 1 || d.apiMono {
+		for i, v := range pcm {
+			out[i] = float64(v) / 32768.0
+		}
+		return out, nil
+	}
+	for frame := 0; frame+2*d.frameSize <= len(pcm); frame += 2 * d.frameSize {
+		for i := 0; i < d.frameSize; i++ {
+			out[frame+2*i] = float64(pcm[frame+i]) / 32768.0
+			out[frame+2*i+1] = float64(pcm[frame+d.frameSize+i]) / 32768.0
+		}
+	}
+	return out, nil
+}
+
+func (d *Decoder) decodeMultiPacket(packet []byte, nFrames int) ([]int16, error) {
 	if len(packet) == 0 {
 		return nil, fmt.Errorf("empty packet")
-	}
-
-	if nFrames < 1 {
-		nFrames = 1
 	}
 
 	if d.channels == 2 {
@@ -505,12 +522,12 @@ func (d *Decoder) DecodeMulti(packet []byte, nFrames int) ([]float64, error) {
 	// lost packet and runs the PLC for the packet duration.
 	if len(packet) < 2 {
 		d.lastFinalRange = 0
-		return d.concealLostFrames(nFrames)
+		return d.concealLostFrames(nFrames), nil
 	}
 
 	dec := entcode.NewDecoder(packet)
 	if dec.Error() != nil {
-		return d.concealPacketLoss()
+		return d.concealPacketLoss(), nil
 	}
 	pcm, err := d.decodeMultiMonoEC(dec, nFrames, nil)
 	d.lastFinalRange = dec.GetRng()
@@ -520,23 +537,24 @@ func (d *Decoder) DecodeMulti(packet []byte, nFrames int) ([]float64, error) {
 // DecodeMultiWithDecoder decodes nFrames SILK frames from an already-initialised
 // range decoder, used by the hybrid path where SILK and CELT share one entropy
 // stream. The caller is responsible for the decoder lifetime; this method does
-// not create or finalise it. The result is interleaved SILK PCM at the internal
-// rate (one frame's worth per SILK frame).
-func (d *Decoder) DecodeMultiWithDecoder(dec *entcode.Decoder, nFrames int) ([]float64, error) {
+// not create or finalise it. The result is the int16 PCM at the internal rate,
+// frame after frame; a stereo frame is its FrameSize() left samples followed
+// by its right ones (the mid channel alone after SetAPIMono).
+func (d *Decoder) DecodeMultiWithDecoder(dec *entcode.Decoder, nFrames int) ([]int16, error) {
 	return d.decodeMultiWithDecoder(dec, nFrames, nil)
 }
 
 // DecodeMultiWithDecoderReuse is DecodeMultiWithDecoder writing into a
 // decoder-owned buffer: the result is valid until the next call.
-func (d *Decoder) DecodeMultiWithDecoderReuse(dec *entcode.Decoder, nFrames int) ([]float64, error) {
+func (d *Decoder) DecodeMultiWithDecoderReuse(dec *entcode.Decoder, nFrames int) ([]int16, error) {
 	return d.decodeMultiWithDecoder(dec, nFrames, &d.packetOut)
 }
 
-func (d *Decoder) decodeMultiWithDecoder(dec *entcode.Decoder, nFrames int, out *[]float64) ([]float64, error) {
+func (d *Decoder) decodeMultiWithDecoder(dec *entcode.Decoder, nFrames int, out *[]int16) ([]int16, error) {
 	if nFrames < 1 {
 		nFrames = 1
 	}
-	var pcm []float64
+	var pcm []int16
 	var err error
 	if d.channels == 2 {
 		pcm, err = d.decodeMultiStereoEC(dec, nFrames, out)
@@ -565,18 +583,18 @@ func (d *Decoder) Pitch() int {
 // nFrames is the number of 10 or 20 ms SILK frames represented by the packet.
 // If no LBRR frame is present for a slot, packet-loss concealment is used for
 // that slot, matching libopus decode_fec behaviour.
-func (d *Decoder) DecodeFEC(packet []byte, nFrames int) ([]float64, error) {
+func (d *Decoder) DecodeFEC(packet []byte, nFrames int) ([]int16, error) {
 	if nFrames < 1 {
 		nFrames = 1
 	}
 	if len(packet) < 2 {
 		d.lastFinalRange = 0
-		return d.concealFECFrames(nFrames)
+		return d.concealFECFrames(nFrames), nil
 	}
 	dec := entcode.NewDecoder(packet)
 	if dec.Error() != nil {
 		d.lastFinalRange = 0
-		return d.concealFECFrames(nFrames)
+		return d.concealFECFrames(nFrames), nil
 	}
 	if d.channels == 2 {
 		pcm, err := d.decodeFECStereo(dec, nFrames)
@@ -590,9 +608,8 @@ func (d *Decoder) DecodeFEC(packet []byte, nFrames int) ([]float64, error) {
 	}
 	lbrrFlag := dec.DecodeBitLogp(1)
 	if !lbrrFlag {
-		pcm, err := d.concealFECFrames(nFrames)
 		d.lastFinalRange = dec.GetRng()
-		return pcm, err
+		return d.concealFECFrames(nFrames), nil
 	}
 	mask := 1
 	if nFrames == 2 {
@@ -607,46 +624,40 @@ func (d *Decoder) DecodeFEC(packet []byte, nFrames int) ([]float64, error) {
 }
 
 // DecodePLC conceals nFrames consecutive lost SILK frames using the current
-// synthesis history. Stereo decoding conceals the mid and side states
+// synthesis history, returning them like DecodeMultiWithDecoder. Stereo decoding conceals the mid and side states
 // independently before applying the retained M/S predictor.
-func (d *Decoder) DecodePLC(nFrames int) ([]float64, error) {
+func (d *Decoder) DecodePLC(nFrames int) ([]int16, error) {
 	if nFrames < 1 {
 		nFrames = 1
 	}
 	if d.channels == 1 {
-		return d.concealLostFrames(nFrames)
+		return d.concealLostFrames(nFrames), nil
 	}
 	if d.side == nil {
 		return nil, fmt.Errorf("missing SILK side-channel decoder")
 	}
 
-	out := make([]float64, 0, d.frameSize*nFrames*2)
+	out := make([]int16, 0, d.frameSize*nFrames*2)
 	for frame := 0; frame < nFrames; frame++ {
-		mid, err := d.concealPacketLossMono()
-		if err != nil {
-			return nil, err
-		}
+		mid := d.concealPacketLossMono()
 		// silk_Decode on a loss: the side channel is only concealed when
 		// the previous frame coded it (has_side = !prev_decode_only_middle);
 		// otherwise it is silent. Every channel's gain clamping is removed
 		// and prev_decode_only_middle is left as it was.
-		var side []float64
+		var side []int16
 		if d.prevDecodeOnlyMiddle {
-			side = make([]float64, len(mid))
+			side = make([]int16, len(mid))
 			d.side.prevGainIndex = 10
 		} else {
-			side, err = d.side.concealPacketLoss()
-			if err != nil {
-				return nil, err
-			}
+			side = d.side.concealPacketLoss()
 		}
-		out = append(out, d.stereoOutput(mid, side, d.stereoPredPrevQ13)...)
+		out = d.appendStereo(out, mid, side, d.stereoPredPrevQ13)
 	}
 	return out, nil
 }
 
-func (d *Decoder) decodeFECChannel(dec *entcode.Decoder, nFrames, mask int) ([]float64, error) {
-	allPCM := make([]float64, 0, d.frameSize*nFrames)
+func (d *Decoder) decodeFECChannel(dec *entcode.Decoder, nFrames, mask int) ([]int16, error) {
+	allPCM := make([]int16, 0, d.frameSize*nFrames)
 	prevPresent := false
 	for i := 0; i < nFrames; i++ {
 		present := mask&(1<<uint(i)) != 0
@@ -665,7 +676,7 @@ func (d *Decoder) decodeFECChannel(dec *entcode.Decoder, nFrames, mask int) ([]f
 	return allPCM, nil
 }
 
-func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]float64, error) {
+func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]int16, error) {
 	if d.side == nil {
 		return nil, fmt.Errorf("missing SILK side-channel decoder")
 	}
@@ -689,7 +700,7 @@ func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]float64,
 			masks[ch] = dec.DecodeIcdf(silkLBRRFlags3ICDF[:], 8) + 1
 		}
 	}
-	out := make([]float64, 0, d.frameSize*nFrames*2)
+	out := make([]int16, 0, d.frameSize*nFrames*2)
 	for frame := 0; frame < nFrames; frame++ {
 		midPresent := masks[0]&(1<<uint(frame)) != 0
 		sidePresent := masks[1]&(1<<uint(frame)) != 0
@@ -702,7 +713,7 @@ func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]float64,
 			}
 		}
 
-		var mid []float64
+		var mid []int16
 		var err error
 		if midPresent {
 			mid, err = d.decodeFrameMono(dec, 1, frame > 0 && masks[0]&(1<<uint(frame-1)) != 0)
@@ -721,7 +732,7 @@ func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]float64,
 		}
 		// has_side = !prev_decode_only_middle || side LBRR flag: without
 		// it the side channel is silent.
-		side := make([]float64, d.frameSize)
+		side := make([]int16, d.frameSize)
 		if !d.prevDecodeOnlyMiddle || sidePresent {
 			if sidePresent {
 				side, err = d.side.decodeFrame(dec, 1, frame > 0 && masks[1]&(1<<uint(frame-1)) != 0)
@@ -733,66 +744,60 @@ func (d *Decoder) decodeFECStereo(dec *entcode.Decoder, nFrames int) ([]float64,
 			}
 		}
 
-		out = append(out, d.stereoOutput(mid, side, predQ13)...)
+		out = d.appendStereo(out, mid, side, predQ13)
 		d.prevDecodeOnlyMiddle = decodeOnlyMiddle
 	}
 	return out, nil
 }
 
-func (d *Decoder) concealPacketLossMono() ([]float64, error) {
-	channels := d.channels
-	d.channels = 1
-	pcm, err := d.concealPacketLoss()
-	d.channels = channels
-	return pcm, err
+func (d *Decoder) concealPacketLossMono() []int16 {
+	pcm := d.concealLBRRGapMono()
+	d.prevGainIndex = 10
+	return pcm
 }
 
-func (d *Decoder) concealLBRRGapMono() []float64 {
+func (d *Decoder) concealLBRRGapMono() []int16 {
 	channels := d.channels
 	d.channels = 1
-	pcm := d.concealLBRRGap()
+	pcm := d.concealFrame()
 	d.channels = channels
 	return pcm
 }
 
 // concealFECFrames conceals nFrames frames of a packet decoded through the
 // FEC path that carries no usable LBRR data (FLAG_DECODE_LBRR concealment).
-func (d *Decoder) concealFECFrames(nFrames int) ([]float64, error) {
-	allPCM := make([]float64, 0, d.frameSize*nFrames)
+func (d *Decoder) concealFECFrames(nFrames int) []int16 {
+	allPCM := make([]int16, 0, d.frameSize*nFrames)
 	for i := 0; i < nFrames; i++ {
 		allPCM = append(allPCM, d.concealLBRRGap()...)
 	}
-	return allPCM, nil
+	return allPCM
 }
 
 // concealLostFrames conceals nFrames frames of a lost or empty packet
 // (FLAG_PACKET_LOST concealment).
-func (d *Decoder) concealLostFrames(nFrames int) ([]float64, error) {
-	allPCM := make([]float64, 0, d.frameSize*nFrames)
+func (d *Decoder) concealLostFrames(nFrames int) []int16 {
+	allPCM := make([]int16, 0, d.frameSize*nFrames)
 	for i := 0; i < nFrames; i++ {
-		pcm, err := d.concealPacketLoss()
-		if err != nil {
-			return nil, err
-		}
-		allPCM = append(allPCM, pcm...)
+		allPCM = append(allPCM, d.concealPacketLoss()...)
 	}
-	return allPCM, nil
+	return allPCM
 }
 
-// decodeMultiMonoEC decodes the mono SILK frames from a shared range decoder.
 // packetOutput returns an empty slice with room for n samples: (*out)[:0]
 // grown as needed, or a new slice when out is nil.
-func packetOutput(out *[]float64, n int) []float64 {
+func packetOutput(out *[]int16, n int) []int16 {
 	if out == nil {
-		return make([]float64, 0, n)
+		return make([]int16, 0, n)
 	}
 	if cap(*out) < n {
-		*out = make([]float64, 0, n)
+		*out = make([]int16, 0, n)
 	}
 	return (*out)[:0]
 }
 
-func (d *Decoder) decodeMultiMonoEC(dec *entcode.Decoder, nFrames int, out *[]float64) ([]float64, error) {
+// decodeMultiMonoEC decodes the mono SILK frames from a shared range decoder.
+func (d *Decoder) decodeMultiMonoEC(dec *entcode.Decoder, nFrames int, out *[]int16) ([]int16, error) {
 	// Per libopus dec_API.c: decode VAD flags for all frames first, then LBRR flag
 	var vadBuf [maxSILKFramesPerPacket]uint32
 	vadFlags := vadBuf[:0]
@@ -829,7 +834,7 @@ func (d *Decoder) decodeMultiMonoEC(dec *entcode.Decoder, nFrames int, out *[]fl
 	}
 	if lbrrMask != 0 {
 		if err := d.consumeLBRRFrames(dec, nFrames, lbrrMask); err != nil {
-			return d.concealPacketLoss()
+			return d.concealPacketLoss(), nil
 		}
 	}
 
@@ -839,7 +844,7 @@ func (d *Decoder) decodeMultiMonoEC(dec *entcode.Decoder, nFrames int, out *[]fl
 		pcm, err := d.decodeFrame(dec, vadFlags[i], i > 0)
 		if err != nil {
 			// PLC for this frame
-			pcm, _ = d.concealPacketLoss()
+			pcm = d.concealPacketLoss()
 		}
 		allPCM = append(allPCM, pcm...)
 	}
@@ -873,20 +878,54 @@ func (d *Decoder) consumeLBRRFrames(dec *entcode.Decoder, nFrames, mask int) err
 	return nil
 }
 
+// parseRest is the end of decodeFrame for a parseOnly decoder: it reads the
+// symbols behind the NLSFs and keeps what the entropy coding of the next frame
+// depends on.
+func (d *Decoder) parseRest(dec *entcode.Decoder, signalType, quantOffset int, conditionalGain bool) error {
+	if signalType == SignalTypeVoiced {
+		d.decodeLagIndex(dec, conditionalGain)
+		d.decodePitchContourIndex(dec)
+		ltpGainICDF := silkLTPGainICDF2[:]
+		switch dec.DecodeIcdf(silkLTPPerIndexICDF[:], 8) {
+		case 0:
+			ltpGainICDF = silkLTPGainICDF0[:]
+		case 1:
+			ltpGainICDF = silkLTPGainICDF1[:]
+		}
+		for sf := 0; sf < d.nSubframes; sf++ {
+			dec.DecodeIcdf(ltpGainICDF, 8)
+		}
+		if !conditionalGain && !d.noLTPScaling {
+			dec.DecodeIcdf(silkLTPScaleICDF[:], 8)
+		}
+	}
+	dec.DecodeIcdf(silkUniform4ICDF[:], 8) // seed
+	d.decodePulses(dec, signalType, quantOffset, d.frameSize)
+	d.prevSignalType = signalType
+	return nil
+}
+
 // freshLBRRDecoder returns *slot re-initialised as a new mono decoder at
-// d's rate, creating it on first use.
+// d's rate, creating it on first use. It only parses frames.
 func (d *Decoder) freshLBRRDecoder(slot **Decoder, frameMs int) (*Decoder, error) {
 	if *slot == nil {
 		*slot = &Decoder{}
 	}
-	if err := (*slot).init(d.sampleRate, 1, frameMs); err != nil {
+	s := *slot
+	if s.parseOnly && s.sampleRate == d.sampleRate && s.frameSize == d.sampleRate*frameMs/1000 {
+		// Parsing has changed nothing else since init.
+		s.prevGainIndex, s.prevSignalType, s.prevLagIndex = 10, SignalTypeUnvoiced, 0
+		return s, nil
+	}
+	if err := s.init(d.sampleRate, 1, frameMs); err != nil {
 		*slot = nil
 		return nil, err
 	}
-	return *slot, nil
+	s.parseOnly = true
+	return s, nil
 }
 
-func (d *Decoder) decodeMultiStereo(packet []byte, nFrames int) ([]float64, error) {
+func (d *Decoder) decodeMultiStereo(packet []byte, nFrames int) ([]int16, error) {
 	if d.side == nil {
 		return nil, fmt.Errorf("missing SILK side-channel decoder")
 	}
@@ -898,13 +937,13 @@ func (d *Decoder) decodeMultiStereo(packet []byte, nFrames int) ([]float64, erro
 
 	dec := entcode.NewDecoder(packet)
 	if dec.Error() != nil {
-		return d.concealPacketLoss()
+		return d.concealPacketLoss(), nil
 	}
 	return d.decodeMultiStereoEC(dec, nFrames, nil)
 }
 
 // decodeMultiStereoEC decodes the stereo SILK frames from a shared range decoder.
-func (d *Decoder) decodeMultiStereoEC(dec *entcode.Decoder, nFrames int, out *[]float64) ([]float64, error) {
+func (d *Decoder) decodeMultiStereoEC(dec *entcode.Decoder, nFrames int, out *[]int16) ([]int16, error) {
 	if d.side == nil {
 		return nil, fmt.Errorf("missing SILK side-channel decoder")
 	}
@@ -966,22 +1005,9 @@ func (d *Decoder) decodeMultiStereoEC(dec *entcode.Decoder, nFrames int, out *[]
 			decodeOnlyMiddle = dec.DecodeIcdf(silkStereoOnlyCodeMidICDF[:], 8) != 0
 		}
 
-		// The mid and side frames stay int16 into silk_stereo_MS_to_LR; only
-		// a concealed mid frame goes through the float path.
-		var midF []float64
-		channels := d.channels
-		d.channels = 1
-		mid16, err := d.decodeFrameI16(dec, vadFlags[0][i], i > 0)
-		d.channels = channels
+		mid, err := d.decodeFrameMono(dec, vadFlags[0][i], i > 0)
 		if err != nil {
-			midF, _ = d.concealPacketLoss()
-			if len(midF) == d.frameSize*2 {
-				tmp := make([]float64, d.frameSize)
-				for j := range tmp {
-					tmp[j] = midF[j*2]
-				}
-				midF = tmp
-			}
+			mid = d.concealPacketLossMono()
 		}
 
 		if cap(d.sideI16) < d.frameSize {
@@ -1000,22 +1026,14 @@ func (d *Decoder) decodeMultiStereoEC(dec *entcode.Decoder, nFrames int, out *[]
 			// independently without LTP scaling
 			// (CODE_INDEPENDENTLY_NO_LTP_SCALING).
 			d.side.noLTPScaling = i > 0 && d.prevDecodeOnlyMiddle
-			pcm, err := d.side.decodeFrameI16(dec, vadFlags[1][i], sideConditional)
+			pcm, err := d.side.decodeFrame(dec, vadFlags[1][i], sideConditional)
 			d.side.noLTPScaling = false
 			if err == nil {
 				copy(side16, pcm)
 			}
 		}
 
-		if midF != nil {
-			side := make([]float64, d.frameSize)
-			for j, v := range side16 {
-				side[j] = float64(v) / 32768.0
-			}
-			allPCM = append(allPCM, d.stereoOutput(midF, side, predQ13)...)
-		} else {
-			allPCM = append(allPCM, d.stereoOutputI16(mid16, side16, predQ13)...)
-		}
+		allPCM = d.appendStereo(allPCM, mid, side16, predQ13)
 		d.prevDecodeOnlyMiddle = decodeOnlyMiddle
 	}
 	return allPCM, nil
@@ -1055,7 +1073,7 @@ func (d *Decoder) consumeStereoLBRRFrames(dec *entcode.Decoder, nFrames int, mas
 	return nil
 }
 
-func (d *Decoder) decodeFrameMono(dec *entcode.Decoder, vadFlag uint32, conditionalGain bool) ([]float64, error) {
+func (d *Decoder) decodeFrameMono(dec *entcode.Decoder, vadFlag uint32, conditionalGain bool) ([]int16, error) {
 	channels := d.channels
 	d.channels = 1
 	pcm, err := d.decodeFrame(dec, vadFlag, conditionalGain)
@@ -1147,143 +1165,62 @@ func (d *Decoder) ResetStereoPrediction() {
 	d.stereoSide = [2]int16{}
 }
 
-// stereoOutput is the stereo stream's output stage: silk_stereo_MS_to_LR
-// for a stereo output, the mid channel alone (the predictors and the side
+// appendStereo is the stereo stream's output stage on one frame:
+// silk_stereo_MS_to_LR for a stereo output, appending the left and then the
+// right samples to out, or the mid channel alone (the predictors and the side
 // history kept) for a mono output.
-func (d *Decoder) stereoOutput(mid, side []float64, predQ13 [2]int32) []float64 {
-	if d.apiMono {
-		return append([]float64(nil), mid[:d.frameSize]...)
-	}
-	return d.stereoMSToLR(mid, side, predQ13)
-}
-
-// stereoOutputI16 is stereoOutput on int16 mid and side frames (the float
-// frames are these divided by 32768, so the result is the same).
-func (d *Decoder) stereoOutputI16(mid, side []int16, predQ13 [2]int32) []float64 {
+func (d *Decoder) appendStereo(out, mid, side []int16, predQ13 [2]int32) []int16 {
 	n := d.frameSize
 	if d.apiMono {
-		out := d.msOutBuf(n)
-		for i := range out {
-			out[i] = float64(mid[i]) / 32768.0
-		}
-		return out
+		return append(out, mid[:n]...)
 	}
 	x1, x2 := d.stereoMSInput(n)
-	copy(x1[2:], mid[:min(n, len(mid))])
-	copy(x2[2:], side[:min(n, len(side))])
-	return d.stereoMSToLRCore(x1, x2, predQ13)
+	clear(x1[2+copy(x1[2:], mid):])
+	clear(x2[2+copy(x2[2:], side):])
+	return d.appendMSToLR(out, x1, x2, predQ13)
 }
 
-func (d *Decoder) msOutBuf(n int) []float64 {
-	if cap(d.msOut) < n {
-		d.msOut = make([]float64, n)
-	}
-	return d.msOut[:n]
-}
-
-// stereoMSInput returns zeroed x1/x2 buffers of n+2 samples whose first two
-// samples are the carried mid/side history.
+// stereoMSInput returns x1/x2 buffers of n+2 samples whose first two samples
+// are the carried mid/side history; the rest is for the caller to fill.
 func (d *Decoder) stereoMSInput(n int) (x1, x2 []int16) {
 	if cap(d.msX) < 2*(n+2) {
 		d.msX = make([]int16, 2*(n+2))
 	}
 	x := d.msX[:2*(n+2)]
-	clear(x)
 	x1, x2 = x[:n+2], x[n+2:]
 	copy(x1[:2], d.stereoMid[:])
 	copy(x2[:2], d.stereoSide[:])
 	return x1, x2
 }
 
-func (d *Decoder) stereoMSToLR(mid, side []float64, predQ13 [2]int32) []float64 {
-	n := d.frameSize
-	x1, x2 := d.stereoMSInput(n)
-	for i := 0; i < n; i++ {
-		if i < len(mid) {
-			x1[i+2] = floatToInt16Sample(mid[i])
-		}
-		if i < len(side) {
-			x2[i+2] = floatToInt16Sample(side[i])
-		}
-	}
-	return d.stereoMSToLRCore(x1, x2, predQ13)
-}
-
-// stereoMSToLRCore is silk_stereo_MS_to_LR on x1/x2 from stereoMSInput; the
-// returned interleaved frame is d.msOut.
-func (d *Decoder) stereoMSToLRCore(x1, x2 []int16, predQ13 [2]int32) []float64 {
+// appendMSToLR is silk_stereo_MS_to_LR on x1/x2 from stereoMSInput.
+func (d *Decoder) appendMSToLR(out, x1, x2 []int16, predQ13 [2]int32) []int16 {
 	n := d.frameSize
 	d.stereoMid[0], d.stereoMid[1] = x1[n], x1[n+1]
 	d.stereoSide[0], d.stereoSide[1] = x2[n], x2[n+1]
 
-	pred0Q13 := d.stereoPredPrevQ13[0]
-	pred1Q13 := d.stereoPredPrevQ13[1]
-	interpLen := 8 * d.fsKHz
-	if interpLen > n {
-		interpLen = n
-	}
+	interpLen := min(8*d.fsKHz, n)
 	denomQ16 := int32((1 << 16) / (8 * d.fsKHz))
-	delta0Q13 := rshiftRound(int64(predQ13[0]-d.stereoPredPrevQ13[0])*int64(denomQ16), 16)
-	delta1Q13 := rshiftRound(int64(predQ13[1]-d.stereoPredPrevQ13[1])*int64(denomQ16), 16)
-
-	for i := 0; i < n; i++ {
-		if i < interpLen {
-			pred0Q13 += delta0Q13
-			pred1Q13 += delta1Q13
-		} else {
-			pred0Q13 = predQ13[0]
-			pred1Q13 = predQ13[1]
-		}
-
-		sumQ11 := int64(int32(x1[i])+int32(x1[i+2])+(int32(x1[i+1])<<1)) << 9
-		sideQ8 := int64(int32(x2[i+1])) << 8
-		sumQ8 := sideQ8 + ((sumQ11 * int64(pred0Q13)) >> 16)
-		sumQ8 += ((int64(int32(x1[i+1])) << 11) * int64(pred1Q13)) >> 16
-		x2[i+1] = clamp16(rshiftRound(sumQ8, 8))
+	deltaQ13 := [2]int32{
+		rshiftRound(int64(predQ13[0]-d.stereoPredPrevQ13[0])*int64(denomQ16), 16),
+		rshiftRound(int64(predQ13[1]-d.stereoPredPrevQ13[1])*int64(denomQ16), 16),
 	}
+
+	base := len(out)
+	out = slices.Grow(out, 2*n)[:base+2*n]
+	left, right := out[base:base+n], out[base+n:]
+	// The predictors move linearly for the first 8 ms and then stay.
+	kernels.StereoMSToLR(left[:interpLen], right, x1, x2, d.stereoPredPrevQ13, deltaQ13)
+	kernels.StereoMSToLR(left[interpLen:], right[interpLen:], x1[interpLen:], x2[interpLen:], predQ13, [2]int32{})
 	d.stereoPredPrevQ13 = predQ13
-
-	out := d.msOutBuf(n * 2)
-	for i := 0; i < n; i++ {
-		l := clamp16(int32(x1[i+1]) + int32(x2[i+1]))
-		r := clamp16(int32(x1[i+1]) - int32(x2[i+1]))
-		out[i*2] = float64(l) / 32768.0
-		out[i*2+1] = float64(r) / 32768.0
-	}
 	return out
 }
 
-// decodeFrame performs the full SILK frame decode per RFC 6716 §4.2 / libopus dec_API.c.
+// decodeFrame decodes one frame to int16 PCM per RFC 6716 §4.2 / libopus dec_API.c.
 // vadFlag: 1 if frame is voice-active, 0 if not (pre-decoded from packet header).
-// conditionalGain is true for the second and later SILK frames in the same range stream.
-func (d *Decoder) decodeFrame(dec *entcode.Decoder, vadFlag uint32, conditionalGain bool) ([]float64, error) {
-	outputI16, err := d.decodeFrameI16(dec, vadFlag, conditionalGain)
-	if err != nil {
-		return nil, err
-	}
-	// Convert int16 PCM → float64 normalized to [-1, 1]
-	if d.channels == 2 {
-		stereo := make([]float64, d.frameSize*2)
-		for i, s := range outputI16 {
-			v := float64(s) / 32768.0
-			stereo[i*2] = v
-			stereo[i*2+1] = v
-		}
-		return stereo, nil
-	}
-	if cap(d.frameOut) < d.frameSize {
-		d.frameOut = make([]float64, d.frameSize)
-	}
-	result := d.frameOut[:d.frameSize]
-	for i, s := range outputI16 {
-		result[i] = float64(s) / 32768.0
-	}
-	return result, nil
-}
-
-// decodeFrameI16 decodes one frame to int16 PCM. The result is the
+// conditionalGain is true for the second and later SILK frames in the same range stream. The result is the
 // decoder's synthesis buffer: it is valid until the next frame decoded by d.
-func (d *Decoder) decodeFrameI16(dec *entcode.Decoder, vadFlag uint32, conditionalGain bool) ([]int16, error) {
+func (d *Decoder) decodeFrame(dec *entcode.Decoder, vadFlag uint32, conditionalGain bool) ([]int16, error) {
 
 	// ── 2. Signal type + quantization offset type ────────────────────────────
 	// From decode_indices.c: use VAD flag to select table
@@ -1395,6 +1332,9 @@ func (d *Decoder) decodeFrameI16(dec *entcode.Decoder, vadFlag uint32, condition
 	if d.nSubframes == 4 {
 		interpFactor = dec.DecodeIcdf(silkNLSFInterpFactorICDF[:], 8)
 	}
+	if d.parseOnly {
+		return nil, d.parseRest(dec, signalType, quantOffset, conditionalGain)
+	}
 	if d.firstFrame {
 		interpFactor = 4
 	}
@@ -1454,36 +1394,8 @@ func (d *Decoder) decodeFrameI16(dec *entcode.Decoder, vadFlag uint32, condition
 	ltpScaleQ14 := int16(0)
 
 	if signalType == SignalTypeVoiced {
-		decodeAbsoluteLagIndex := true
-		lag := 0
-		if conditionalGain && d.prevSignalType == SignalTypeVoiced {
-			deltaLagIndex := dec.DecodeIcdf(silkPitchDeltaICDF[:], 8)
-			if deltaLagIndex > 0 {
-				deltaLagIndex -= 9
-				lag = d.prevLagIndex + deltaLagIndex
-				decodeAbsoluteLagIndex = false
-			}
-		}
-		if decodeAbsoluteLagIndex {
-			lagIndex := dec.DecodeIcdf(silkPitchLagICDF[:], 8)
-			lagLowBits := decodePitchLagLowBits(dec, d.fsKHz)
-			step := d.fsKHz >> 1
-			lag = lagIndex*step + lagLowBits
-		}
-		d.prevLagIndex = lag
-
-		// Pitch contour
-		var pitchContourIdx int
-		switch {
-		case d.fsKHz == 8 && d.nSubframes == 4:
-			pitchContourIdx = dec.DecodeIcdf(silkPitchContourNBICDF[:], 8)
-		case d.fsKHz == 8:
-			pitchContourIdx = dec.DecodeIcdf(silkPitchContour10msNBICDF[:], 8)
-		case d.nSubframes == 4:
-			pitchContourIdx = dec.DecodeIcdf(silkPitchContourICDF[:], 8)
-		default:
-			pitchContourIdx = dec.DecodeIcdf(silkPitchContour10msICDF[:], 8)
-		}
+		lag := d.decodeLagIndex(dec, conditionalGain)
+		pitchContourIdx := d.decodePitchContourIndex(dec)
 		minLag := PitchEstMinLagMs * d.fsKHz
 		maxLag := PitchEstMaxLagMs * d.fsKHz
 		baseLag := minLag + lag
@@ -1580,6 +1492,33 @@ func (d *Decoder) decodeFrameI16(dec *entcode.Decoder, vadFlag uint32, condition
 	d.plcGlueFrames(outputI16)
 	d.lagPrev = pitchLags[d.nSubframes-1]
 	return outputI16, nil
+}
+
+// decodeLagIndex reads the pitch lag of a voiced frame, less the minimum lag.
+func (d *Decoder) decodeLagIndex(dec *entcode.Decoder, conditionalGain bool) int {
+	if conditionalGain && d.prevSignalType == SignalTypeVoiced {
+		if delta := dec.DecodeIcdf(silkPitchDeltaICDF[:], 8); delta > 0 {
+			d.prevLagIndex += delta - 9
+			return d.prevLagIndex
+		}
+	}
+	lagIndex := dec.DecodeIcdf(silkPitchLagICDF[:], 8)
+	d.prevLagIndex = lagIndex*(d.fsKHz>>1) + decodePitchLagLowBits(dec, d.fsKHz)
+	return d.prevLagIndex
+}
+
+// decodePitchContourIndex reads the pitch contour of a voiced frame.
+func (d *Decoder) decodePitchContourIndex(dec *entcode.Decoder) int {
+	switch {
+	case d.fsKHz == 8 && d.nSubframes == 4:
+		return dec.DecodeIcdf(silkPitchContourNBICDF[:], 8)
+	case d.fsKHz == 8:
+		return dec.DecodeIcdf(silkPitchContour10msNBICDF[:], 8)
+	case d.nSubframes == 4:
+		return dec.DecodeIcdf(silkPitchContourICDF[:], 8)
+	default:
+		return dec.DecodeIcdf(silkPitchContour10msICDF[:], 8)
+	}
 }
 
 // decodePitchLagLowBits decodes the pitch lag low bits, matching libopus
@@ -2057,23 +1996,24 @@ func silkLPCInversePredGainQ12(aQ12 []int16, order int) int32 {
 
 		mult2Q := 32 - silkCLZ32(silkAbs32(rcMult1Q30))
 		rcMult2 := silkInverse32VarQ(rcMult1Q30, mult2Q+30)
-		for n := 0; n < (k+1)>>1; n++ {
-			tmp1 := aQA[n]
-			tmp2 := aQA[k-n-1]
-			tmp2RC := silkRShiftRound(int64(tmp2)*int64(rcQ31), 31)
-			v1 := int64(silkSUBSAT32(tmp1, tmp2RC)) * int64(rcMult2)
-			v1 = silkRShiftRound64(v1, mult2Q)
-			if v1 > math.MaxInt32 || v1 < math.MinInt32 {
+		// rcMult1Q30 is at least 1<<18 here, so mult2Q is above 1 and both
+		// rounding shifts have the general form of silk_RSHIFT_ROUND64.
+		sh := uint(mult2Q-1) & 63
+		rc, mult := int64(rcQ31), int64(rcMult2)
+		lo, hi := aQA[:(k+1)>>1], aQA[k>>1:k]
+		hi = hi[:len(lo)]
+		for n, tmp1 := range lo {
+			m := len(lo) - 1 - n
+			tmp2 := hi[m]
+			v1 := int64(silkSUBSAT32(tmp1, int32((int64(tmp2)*rc>>30+1)>>1))) * mult
+			v1 = (v1>>sh + 1) >> 1
+			v2 := int64(silkSUBSAT32(tmp2, int32((int64(tmp1)*rc>>30+1)>>1))) * mult
+			v2 = (v2>>sh + 1) >> 1
+			if v1 != int64(int32(v1)) || v2 != int64(int32(v2)) {
 				return 0
 			}
-			tmp1RC := silkRShiftRound(int64(tmp1)*int64(rcQ31), 31)
-			v2 := int64(silkSUBSAT32(tmp2, tmp1RC)) * int64(rcMult2)
-			v2 = silkRShiftRound64(v2, mult2Q)
-			if v2 > math.MaxInt32 || v2 < math.MinInt32 {
-				return 0
-			}
-			aQA[n] = int32(v1)
-			aQA[k-n-1] = int32(v2)
+			lo[n] = int32(v1)
+			hi[m] = int32(v2)
 		}
 	}
 	if aQA[0] > aLimitQ24 || aQA[0] < -aLimitQ24 {
@@ -2086,16 +2026,6 @@ func silkLPCInversePredGainQ12(aQ12 []int16, order int) int32 {
 		return 0
 	}
 	return invGainQ30
-}
-
-func silkRShiftRound64(v int64, shift int) int64 {
-	if shift <= 0 {
-		return v
-	}
-	if shift == 1 {
-		return (v >> 1) + (v & 1)
-	}
-	return ((v >> (shift - 1)) + 1) >> 1
 }
 
 func silkSMULWW(a, b int32) int32 {
@@ -2181,12 +2111,14 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 	clear(pulses)
 
 	var sumPulsesBuf, nLShiftsBuf [maxPulseBlocks]int
+	var maskBuf [maxPulseBlocks]uint16
 	sumPulses := sumPulsesBuf[:0]
 	nLShifts := nLShiftsBuf[:0]
+	masks := maskBuf[:0]
 	if iter <= maxPulseBlocks {
-		sumPulses, nLShifts = sumPulsesBuf[:iter], nLShiftsBuf[:iter]
+		sumPulses, nLShifts, masks = sumPulsesBuf[:iter], nLShiftsBuf[:iter], maskBuf[:iter]
 	} else {
-		sumPulses, nLShifts = make([]int, iter), make([]int, iter)
+		sumPulses, nLShifts, masks = make([]int, iter), make([]int, iter), make([]uint16, iter)
 	}
 
 	for i := 0; i < iter; i++ {
@@ -2204,13 +2136,10 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 		}
 	}
 
-	// Shell-decode each full block.
+	// Shell-decode each full block and record which positions are non-zero.
 	for i := 0; i < iter; i++ {
-		blockStart := i * shellCodecFrameLength
 		if sumPulses[i] > 0 {
-			var tmpBuf [shellCodecFrameLength]int16
-			d.shellDecode(dec, tmpBuf[:], sumPulses[i], shellCodecFrameLength)
-			copy(pulses[blockStart:blockStart+shellCodecFrameLength], tmpBuf[:])
+			masks[i] = shellDecode(dec, (*[shellCodecFrameLength]int16)(pulses[i*shellCodecFrameLength:]), sumPulses[i])
 		}
 	}
 
@@ -2218,14 +2147,19 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 	for i := 0; i < iter; i++ {
 		if nLShifts[i] > 0 {
 			blockStart := i * shellCodecFrameLength
-			for k := blockStart; k < blockStart+shellCodecFrameLength; k++ {
-				absQ := int(pulses[k])
+			var m uint16
+			for k := 0; k < shellCodecFrameLength; k++ {
+				absQ := int(pulses[blockStart+k])
 				for j := 0; j < nLShifts[i]; j++ {
 					absQ <<= 1
-					absQ += dec.DecodeIcdf(silkLSBICDFDec[:], 8)
+					absQ += dec.DecodeIcdf2(silkLSBICDFDec[0], 8)
 				}
-				pulses[k] = int16(absQ)
+				pulses[blockStart+k] = int16(absQ)
+				if absQ != 0 {
+					m |= 1 << uint(k)
+				}
 			}
+			masks[i] = m
 			sumPulses[i] |= nLShifts[i] << 5
 		}
 	}
@@ -2234,7 +2168,7 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 	if d.trace != nil {
 		d.lastTellBeforeSigns = dec.ECTell()
 	}
-	d.decodeSigns(dec, pulses, alignedLen, signalType, quantOffset, sumPulses)
+	d.decodeSigns(dec, pulses, alignedLen, signalType, quantOffset, sumPulses, masks)
 	if d.trace != nil && len(d.trace.Frames) > 0 {
 		tf := &d.trace.Frames[len(d.trace.Frames)-1]
 		tf.RateLevelIdx = rateLevelIdx
@@ -2243,55 +2177,90 @@ func (d *Decoder) decodePulses(dec *entcode.Decoder, signalType, quantOffset, fr
 	return pulses[:frameLen]
 }
 
-// shellDecode decodes 16 pulse values using the silk_shell_decoder algorithm.
-func (d *Decoder) shellDecode(dec *entcode.Decoder, pulses []int16, n int, available int) {
-	if n <= 0 || available <= 0 {
-		return
+// shellDecode is silk_shell_decoder: it distributes total pulses (1..16) over
+// the zeroed block p and returns the bitmask of non-zero positions. The counts
+// are split top down, the left half of every range before its right half;
+// empty ranges have no symbols.
+func shellDecode(dec *entcode.Decoder, p *[shellCodecFrameLength]int16, total int) uint16 {
+	if total == 1 {
+		return shellDecodeOne(dec, p[:], silkShellSingle[:])
 	}
-	buf := make([]int16, shellCodecFrameLength)
+	n := shellSplit(dec, &silkShellCodeTable3, total)
+	lo := shellDecode8(dec, (*[8]int16)(p[:8]), n)
+	hi := shellDecode8(dec, (*[8]int16)(p[8:]), total-n)
+	return lo | hi<<8
+}
 
-	splitDecode := func(p0, p1 *int16, total int, table []uint8) {
-		if total <= 0 {
-			*p0 = 0
-			*p1 = 0
-			return
+func shellDecode8(dec *entcode.Decoder, p *[8]int16, total int) uint16 {
+	if total <= 1 {
+		if total == 1 {
+			return shellDecodeOne(dec, p[:], silkShellSingle[1:])
 		}
-		if total > 16 {
-			total = 16
-		}
-		off := int(silkShellCodeTableOffsets[total])
-		sym := dec.DecodeIcdf(table[off:off+total+1], 8)
-		*p0 = int16(sym)
-		*p1 = int16(total) - int16(sym)
+		return 0
 	}
+	n := shellSplit(dec, &silkShellCodeTable2, total)
+	lo := shellDecode4(dec, (*[4]int16)(p[:4]), n)
+	hi := shellDecode4(dec, (*[4]int16)(p[4:]), total-n)
+	return lo | hi<<4
+}
 
-	var p3 [2]int16
-	var p2 [4]int16
-	var p1 [8]int16
+func shellDecode4(dec *entcode.Decoder, p *[4]int16, total int) uint16 {
+	if total <= 1 {
+		if total == 1 {
+			return shellDecodeOne(dec, p[:], silkShellSingle[2:])
+		}
+		return 0
+	}
+	n := shellSplit(dec, &silkShellCodeTable1, total)
+	lo := shellDecode2(dec, (*[2]int16)(p[:2]), n)
+	hi := shellDecode2(dec, (*[2]int16)(p[2:]), total-n)
+	return lo | hi<<2
+}
 
-	splitDecode(&p3[0], &p3[1], n, silkShellCodeTable3[:])
-	splitDecode(&p2[0], &p2[1], int(p3[0]), silkShellCodeTable2[:])
-	splitDecode(&p1[0], &p1[1], int(p2[0]), silkShellCodeTable1[:])
-	splitDecode(&buf[0], &buf[1], int(p1[0]), silkShellCodeTable0[:])
-	splitDecode(&buf[2], &buf[3], int(p1[1]), silkShellCodeTable0[:])
-	splitDecode(&p1[2], &p1[3], int(p2[1]), silkShellCodeTable1[:])
-	splitDecode(&buf[4], &buf[5], int(p1[2]), silkShellCodeTable0[:])
-	splitDecode(&buf[6], &buf[7], int(p1[3]), silkShellCodeTable0[:])
-	splitDecode(&p2[2], &p2[3], int(p3[1]), silkShellCodeTable2[:])
-	splitDecode(&p1[4], &p1[5], int(p2[2]), silkShellCodeTable1[:])
-	splitDecode(&buf[8], &buf[9], int(p1[4]), silkShellCodeTable0[:])
-	splitDecode(&buf[10], &buf[11], int(p1[5]), silkShellCodeTable0[:])
-	splitDecode(&p1[6], &p1[7], int(p2[3]), silkShellCodeTable1[:])
-	splitDecode(&buf[12], &buf[13], int(p1[6]), silkShellCodeTable0[:])
-	splitDecode(&buf[14], &buf[15], int(p1[7]), silkShellCodeTable0[:])
-
-	for i := 0; i < available && i < shellCodecFrameLength; i++ {
-		pulses[i] = buf[i]
+func shellDecode2(dec *entcode.Decoder, p *[2]int16, total int) uint16 {
+	switch total {
+	case 0:
+		return 0
+	case 1:
+		n := dec.DecodeIcdf2(silkShellSingle[3], 8)
+		p[0], p[1] = int16(n), int16(1-n)
+		return uint16(2 - n)
+	default:
+		n := shellSplit(dec, &silkShellCodeTable0, total)
+		p[0], p[1] = int16(n), int16(total-n)
+		m := uint16(3)
+		if n == 0 {
+			m = 2
+		} else if n == total {
+			m = 1
+		}
+		return m
 	}
 }
 
+// shellSplit decodes how many of total pulses are in the left half.
+func shellSplit(dec *entcode.Decoder, table *[152]uint8, total int) int {
+	off := int(silkShellCodeTableOffsets[total])
+	return dec.DecodeIcdf(table[off:off+total+1], 8)
+}
+
+// silkShellSingle are the probabilities of a single pulse being in the right
+// half of a range of 16, 8, 4 and 2: the rows for one pulse of the tables.
+var silkShellSingle = [4]uint8{
+	silkShellCodeTable3[0], silkShellCodeTable2[0], silkShellCodeTable1[0], silkShellCodeTable0[0],
+}
+
+// shellDecodeOne places a single pulse in the zeroed range p of 1<<len(prob)
+// samples and returns its bitmask. Every split has a symbol, of two values,
+// so the position is found without branches on it.
+func shellDecodeOne(dec *entcode.Decoder, p []int16, prob []uint8) uint16 {
+	pos := dec.DecodeIcdf2Seq(prob)
+	p[pos] = 1
+	return 1 << uint(pos)
+}
+
 // decodeSigns decodes signs for non-zero pulses.
-func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, signalType, quantOffset int, sumPulses []int) {
+func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, signalType, quantOffset int, sumPulses []int, masks []uint16) {
 	iter := frameLen >> log2ShellCodecFrameLen
 	if iter*shellCodecFrameLength < frameLen {
 		iter++
@@ -2306,9 +2275,8 @@ func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, si
 	}
 
 	for i := 0; i < iter; i++ {
-		// silk_decode_signs tests the whole sum (LSB shifts included), so a
-		// block whose shell sum is 0 but has LSB pulses still reads signs.
-		if sumPulses[i] == 0 {
+		m := masks[i]
+		if m == 0 {
 			continue
 		}
 		col := sumPulses[i] & 0x1F
@@ -2316,19 +2284,7 @@ func (d *Decoder) decodeSigns(dec *entcode.Decoder, pulses []int16, frameLen, si
 			col = 6
 		}
 		icdfVal := silkSignICDF[signRow][col]
-
-		blockStart := i * shellCodecFrameLength
-		end := blockStart + shellCodecFrameLength
-		if end > frameLen {
-			end = frameLen
-		}
-		for k := blockStart; k < end; k++ {
-			if p := pulses[k]; p != 0 {
-				// Symbol 0 makes the pulse negative.
-				m := int16(dec.DecodeIcdf2(icdfVal, 8)) - 1
-				pulses[k] = (p ^ m) - m
-			}
-		}
+		dec.DecodeSigns16((*[shellCodecFrameLength]int16)(pulses[i*shellCodecFrameLength:]), m, icdfVal)
 	}
 }
 
@@ -2392,7 +2348,7 @@ func silkDIV32VarQ(a32, b32 int32, qres int) int32 {
 	a32Nrm := a32 << aHeadrm
 	bHeadrm := silkCLZ32(silkAbs32(b32)) - 1
 	b32Nrm := b32 << bHeadrm
-	b32Inv := int32((math.MaxInt32 >> 2) / int(b32Nrm>>16))
+	b32Inv := (math.MaxInt32 >> 2) / (b32Nrm >> 16)
 	result := silkSMULWB(a32Nrm, int16(b32Inv))
 	a32Nrm = a32Nrm - (silkSMMUL(b32Nrm, result) << 3)
 	result = silkSMLAWB(result, a32Nrm, int16(b32Inv))
@@ -2409,7 +2365,7 @@ func silkDIV32VarQ(a32, b32 int32, qres int) int32 {
 func silkInverse32VarQ(b32 int32, qres int) int32 {
 	bHeadrm := silkCLZ32(silkAbs32(b32)) - 1
 	b32Nrm := b32 << bHeadrm
-	b32Inv := int32((math.MaxInt32 >> 2) / int(b32Nrm>>16))
+	b32Inv := (math.MaxInt32 >> 2) / (b32Nrm >> 16)
 	result := b32Inv << 16
 	errQ32 := ((int32(1) << 29) - silkSMULWB(b32Nrm, int16(b32Inv))) << 3
 	result = silkSMLAWW(result, errQ32, b32Inv)
@@ -2500,39 +2456,29 @@ func (d *Decoder) synthesize(
 	// exc += offset_Q10 << 4   (unconditional)
 	// if rand_seed < 0: exc = -exc
 	// rand_seed += pulses[i]   (silk_ADD32_ovflw)
-	excQ14 := zeroedInt32(&d.synthExc, d.frameSize)
-	// The sign tests are done with masks: the seed's sign is random, so a
-	// branch on it would be mispredicted about half the time.
-	for i, p := range pulses[:len(excQ14)] {
-		seed = 196314165*seed + 907633515 // silk_RAND: LCG first
-		e := int32(p) << 14
-		sgn := e>>31 | int32(uint32(-e)>>31) // -1, 0 or 1
-		e -= sgn * (80 << 4)                 // QUANT_LEVEL_ADJUST_Q10=80, <<4 to Q14
-		e += offsetQ10 << 4
-		m := seed >> 31
-		excQ14[i] = (e ^ m) - m
-		seed += int32(p) // silk_ADD32_ovflw (wrapping)
-	}
+	// psDec->exc_Q14 keeps the excitation for PLC and CNG.
+	excQ14 := d.excQ14[:d.frameSize]
+	seed = kernels.SilkExcitation(excQ14, pulses, offsetQ10<<4, seed)
 	if d.trace != nil && len(d.trace.Frames) > 0 {
 		tf := &d.trace.Frames[len(d.trace.Frames)-1]
 		tf.ExcQ14 = append([]int32(nil), excQ14...)
 	}
-	// psDec->exc_Q14 keeps the excitation for PLC and CNG.
-	copy(d.excQ14[:d.frameSize], excQ14)
 
 	ltpMemLen := len(d.ltpState)
-	sLTPQ15 := zeroedInt32(&d.synthSLTPQ15, ltpMemLen+d.frameSize)
-	outBufQ0 := zeroedInt32(&d.synthOutBufQ0, ltpMemLen+d.frameSize)
-	copy(outBufQ0, d.ltpState)
+	sLTPQ15 := scratchInt32(&d.synthSLTPQ15, ltpMemLen+d.frameSize)
+	if signalType == SignalTypeVoiced || d.lossCnt > 0 {
+		// The subframes write the rest before they read it.
+		clear(sLTPQ15[:ltpMemLen])
+	}
 	sLTPBufIdx := ltpMemLen
 
-	sLPCQ14 := zeroedInt32(&d.synthSLPCQ14, silkMaxLPCOrder+d.subfrmLen)
-	copy(sLPCQ14[:silkMaxLPCOrder], d.lpcState)
+	// Each subframe synthesizes in place behind the state of the last one.
+	sLPCBuf := scratchInt32(&d.synthSLPCQ14, silkMaxLPCOrder+d.frameSize)
+	copy(sLPCBuf[:silkMaxLPCOrder], d.lpcState)
 	if cap(d.synthOut) < d.frameSize {
 		d.synthOut = make([]int16, d.frameSize)
 	}
 	output := d.synthOut[:d.frameSize]
-	clear(output)
 	nlsfInterpolation := false
 	if d.nSubframes == 4 && len(lpcCoeffsQ12[0]) > 0 && len(lpcCoeffsQ12[d.nSubframes-1]) > 0 {
 		nlsfInterpolation = &lpcCoeffsQ12[0][0] != &lpcCoeffsQ12[d.nSubframes-1][0]
@@ -2542,12 +2488,11 @@ func (d *Decoder) synthesize(
 		start := sf * d.subfrmLen
 		gainQ10 := gainsQ16[sf] >> 6
 		invGainQ31 := silkInverse32VarQ(gainsQ16[sf], 47)
+		sLPCQ14 := sLPCBuf[start : start+silkMaxLPCOrder+d.subfrmLen]
 		gainAdjQ16 := int32(1 << 16)
 		if gainsQ16[sf] != d.prevGainQ16 {
 			gainAdjQ16 = silkDIV32VarQ(d.prevGainQ16, gainsQ16[sf], 16)
-			for i := 0; i < silkMaxLPCOrder; i++ {
-				sLPCQ14[i] = silkSMULWW(gainAdjQ16, sLPCQ14[i])
-			}
+			kernels.ScaleQ16(sLPCQ14[:silkMaxLPCOrder], gainAdjQ16)
 		}
 		d.prevGainQ16 = gainsQ16[sf]
 		lpc := lpcCoeffsQ12[sf]
@@ -2577,18 +2522,24 @@ func (d *Decoder) synthesize(
 				if startIdx < 0 {
 					startIdx = 0
 				}
-				if sf == 2 {
-					for i := 0; i < 2*d.subfrmLen; i++ {
-						outBufQ0[ltpMemLen+i] = int32(output[i])
+				filterLen := sLTPBufIdx - startIdx
+				var hist []int32
+				if sf == 0 {
+					hist = d.ltpState[startIdx:]
+				} else {
+					// The output history now ends with the two subframes
+					// synthesized so far.
+					hist = scratchInt32(&d.synthOutBufQ0, filterLen)
+					n := copy(hist, d.ltpState[min(startIdx, ltpMemLen):])
+					for i, s := range output[2*d.subfrmLen-(filterLen-n) : 2*d.subfrmLen] {
+						hist[n+i] = int32(s)
 					}
 				}
-				filterLen := sLTPBufIdx - startIdx
 				if cap(d.synthSLTP) < filterLen {
 					d.synthSLTP = make([]int16, filterLen)
 				}
 				sLTP := d.synthSLTP[:filterLen]
-				clear(sLTP)
-				silkLPCAnalysisFilter(sLTP, outBufQ0[startIdx:startIdx+filterLen], lpc, filterLen, d.lpcOrder)
+				silkLPCAnalysisFilter(sLTP, hist, lpc, filterLen, d.lpcOrder)
 				if sf == 0 {
 					invGainQ31 = silkSMULWB(invGainQ31, ltpScaleQ14) << 2
 				}
@@ -2596,55 +2547,25 @@ func (d *Decoder) synthesize(
 					sLTPQ15[sLTPBufIdx-i-1] = silkSMULWB(invGainQ31, sLTP[filterLen-i-1])
 				}
 			} else if gainAdjQ16 != 1<<16 {
-				for i := 0; i < lag+2 && sLTPBufIdx-i-1 >= 0; i++ {
-					idx := sLTPBufIdx - i - 1
-					sLTPQ15[idx] = silkSMULWW(gainAdjQ16, sLTPQ15[idx])
-				}
+				kernels.ScaleQ16(sLTPQ15[max(sLTPBufIdx-lag-2, 0):sLTPBufIdx], gainAdjQ16)
 			}
 		}
 
+		// libopus runs the long-term prediction, the short-term synthesis and
+		// the output gain sample by sample. Each depends only on its own past
+		// and on the stage before it, so they run one after the other here.
 		presQ14 := excQ14[start : start+d.subfrmLen]
-		out := output[start : start+d.subfrmLen]
-		voiced := sfSignalType == SignalTypeVoiced
-		for i := range presQ14 {
-			if voiced {
-				ltpPredQ13 := int32(2) // rounding bias (matches libopus)
-				// Taps k = 0..4 read sLTPQ15[ltpBase-k]; taps outside the
-				// buffer contribute nothing.
-				ltpBase := sLTPBufIdx - lag + 2
-				if ltpBase >= 4 && ltpBase < len(sLTPQ15) {
-					w := sLTPQ15[ltpBase-4 : ltpBase+1]
-					ltpPredQ13 = silkSMLAWB(ltpPredQ13, w[4], bQ14[0])
-					ltpPredQ13 = silkSMLAWB(ltpPredQ13, w[3], bQ14[1])
-					ltpPredQ13 = silkSMLAWB(ltpPredQ13, w[2], bQ14[2])
-					ltpPredQ13 = silkSMLAWB(ltpPredQ13, w[1], bQ14[3])
-					ltpPredQ13 = silkSMLAWB(ltpPredQ13, w[0], bQ14[4])
-				} else {
-					for k := 0; k < 5; k++ {
-						ltpIdx := ltpBase - k
-						if ltpIdx >= 0 && ltpIdx < len(sLTPQ15) {
-							ltpPredQ13 = silkSMLAWB(ltpPredQ13, sLTPQ15[ltpIdx], bQ14[k])
-						}
-					}
-				}
-				presQ14[i] += ltpPredQ13 << 1
-				sLTPQ15[sLTPBufIdx] = presQ14[i] << 1
-				sLTPBufIdx++
-			}
-
-			hist := (*[silkMaxLPCOrder]int32)(sLPCQ14[i : i+silkMaxLPCOrder])
-			lpcPredQ10 := silkLPCPredictQ10(hist, lpc, d.lpcOrder)
-			predQ14 := silkLShiftSat32(lpcPredQ10, 4)
-			v := silkAddSat32(presQ14[i], predQ14)
-			sLPCQ14[silkMaxLPCOrder+i] = v
-			pxq := silkRShiftRound(int64(silkSMULWW(v, gainQ10)), 8)
-			out[i] = clamp16(pxq)
+		if sfSignalType == SignalTypeVoiced {
+			resQ14 := sLPCQ14[silkMaxLPCOrder:]
+			kernels.LTPSynth(sLTPQ15[sLTPBufIdx-lag-2:], presQ14, resQ14, lag, &bQ14)
+			sLTPBufIdx += d.subfrmLen
+			presQ14 = resQ14
 		}
-
-		copy(sLPCQ14[:silkMaxLPCOrder], sLPCQ14[d.subfrmLen:d.subfrmLen+silkMaxLPCOrder])
+		kernels.LPCSynth(sLPCQ14, presQ14, lpc[:d.lpcOrder])
+		kernels.GainToInt16(output[start:start+d.subfrmLen], sLPCQ14[silkMaxLPCOrder:], gainQ10)
 	}
 
-	copy(d.lpcState, sLPCQ14[:silkMaxLPCOrder])
+	copy(d.lpcState, sLPCBuf[d.frameSize:])
 	if d.frameSize <= ltpMemLen {
 		mvLen := ltpMemLen - d.frameSize
 		copy(d.ltpState[:mvLen], d.ltpState[d.frameSize:])
@@ -2656,34 +2577,26 @@ func (d *Decoder) synthesize(
 	return output
 }
 
-// concealPacketLoss conceals one lost SILK frame with the libopus PLC and
-// returns it as normalized float samples. It mirrors the FLAG_PACKET_LOST
-// branch of silk_Decode, including the LastGainIndex reset that prevents the
-// gain from bouncing back when losses hit a decaying signal.
-func (d *Decoder) concealPacketLoss() ([]float64, error) {
+// concealPacketLoss conceals one lost SILK frame with the libopus PLC. It
+// mirrors the FLAG_PACKET_LOST branch of silk_Decode, including the
+// LastGainIndex reset that prevents the gain from bouncing back when losses
+// hit a decaying signal.
+func (d *Decoder) concealPacketLoss() []int16 {
 	pcm := d.concealLBRRGap()
 	d.prevGainIndex = 10
-	return pcm, nil
+	return pcm
 }
 
 // concealLBRRGap conceals one frame whose LBRR data is absent while decoding
 // in-band FEC. libopus reaches silk_PLC through FLAG_DECODE_LBRR here, so
-// the gain index is left untouched.
-func (d *Decoder) concealLBRRGap() []float64 {
+// the gain index is left untouched. A stereo decoder repeats the frame for
+// the right channel. The result is valid until the next frame.
+func (d *Decoder) concealLBRRGap() []int16 {
 	frame := d.concealFrame()
-	result := make([]float64, d.frameSize)
-	for i, s := range frame {
-		result[i] = float64(s) / 32768.0
-	}
 	if d.channels == 2 {
-		stereo := make([]float64, d.frameSize*2)
-		for i, s := range result {
-			stereo[i*2] = s
-			stereo[i*2+1] = s
-		}
-		return stereo
+		return append(append(make([]int16, 0, 2*len(frame)), frame...), frame...)
 	}
-	return result
+	return frame
 }
 
 // Reset resets the decoder state.
@@ -2816,8 +2729,8 @@ func (d *Decoder) CopyAllStateFrom(src *Decoder) {
 	dstSide := d.side
 	*d = *src
 	// Work buffers must not be shared with src.
-	d.synthExc, d.synthSLTPQ15, d.synthOutBufQ0, d.synthSLPCQ14, d.synthSLTP, d.synthOut, d.pulseBuf = nil, nil, nil, nil, nil, nil, nil
-	d.frameOut, d.msOut, d.sideI16, d.msX, d.packetOut = nil, nil, nil, nil, nil
+	d.synthSLTPQ15, d.synthOutBufQ0, d.synthSLPCQ14, d.synthSLTP, d.synthOut, d.pulseBuf = nil, nil, nil, nil, nil, nil
+	d.sideI16, d.msX, d.packetOut = nil, nil, nil
 	d.lbrrMid, d.lbrrSide = nil, nil
 	d.prevNLSFQ15 = append([]int16(nil), src.prevNLSFQ15...)
 	d.lpcState = append([]int32(nil), src.lpcState...)
@@ -2859,6 +2772,14 @@ func (d *Decoder) CopyAllStateFrom(src *Decoder) {
 
 // zeroedInt32 returns *buf resized to n zeroed elements, keeping the backing
 // array for the next call.
+// scratchInt32 returns n values of the reusable buffer *buf, with any contents.
+func scratchInt32(buf *[]int32, n int) []int32 {
+	if cap(*buf) < n {
+		*buf = make([]int32, n)
+	}
+	return (*buf)[:n]
+}
+
 func zeroedInt32(buf *[]int32, n int) []int32 {
 	if cap(*buf) < n {
 		*buf = make([]int32, n)

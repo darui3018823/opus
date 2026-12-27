@@ -39,7 +39,7 @@ func TestCeltSilenceRoundTrip(t *testing.T) {
 				t.Errorf("ch=%d frame=%d silence range mismatch: enc=%08x dec=%08x", ch, f, er, dr)
 			}
 			var peak float64
-			for _, v := range out {
+			for _, v := range widen(out) {
 				if a := math.Abs(v); a > peak {
 					peak = a
 				}
@@ -306,7 +306,7 @@ func TestCeltTransientRoundTrip(t *testing.T) {
 			if er, dr := enc.FinalRange(), dec.LastFinalRange(); er != dr {
 				t.Fatalf("complexity=%d frame=%d range mismatch: enc=%08x dec=%08x", complexity, f, er, dr)
 			}
-			out = append(out, dout...)
+			out = append(out, widen(dout)...)
 		}
 		return out
 	}
@@ -339,9 +339,9 @@ func TestStereoAnalysisDecision(t *testing.T) {
 	const lm = 3
 	hi := int(EBands48000[13]) << lm // bands the analysis actually inspects
 
-	corr := make([]float64, 2*frameLen)
+	corr := make([]float32, 2*frameLen)
 	for j := 0; j < hi; j++ {
-		v := math.Sin(float64(j))
+		v := float32(math.Sin(float64(j)))
 		corr[j] = v
 		corr[frameLen+j] = v // L == R
 	}
@@ -350,10 +350,10 @@ func TestStereoAnalysisDecision(t *testing.T) {
 	}
 
 	rng := rand.New(rand.NewSource(1))
-	decorr := make([]float64, 2*frameLen)
+	decorr := make([]float32, 2*frameLen)
 	for j := 0; j < hi; j++ {
-		decorr[j] = rng.NormFloat64()
-		decorr[frameLen+j] = rng.NormFloat64() // independent
+		decorr[j] = float32(rng.NormFloat64())
+		decorr[frameLen+j] = float32(rng.NormFloat64()) // independent
 	}
 	if !stereoAnalysis(decorr, frameLen, lm) {
 		t.Errorf("decorrelated channels: got dual_stereo=false, want true (independent L/R)")
@@ -445,7 +445,7 @@ func TestCeltStereoDecisionRoundTrip(t *testing.T) {
 				if er, dr := enc.FinalRange(), dec.LastFinalRange(); er != dr {
 					t.Fatalf("frame=%d range mismatch: enc=%08x dec=%08x", f, er, dr)
 				}
-				for _, v := range out {
+				for _, v := range widen(out) {
 					if a := math.Abs(v); a > peak {
 						peak = a
 					}

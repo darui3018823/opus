@@ -20,21 +20,6 @@ type silkNSQState struct {
 	rewhiteFlag   bool
 }
 
-type nsqDelayedDecision struct {
-	sLPCQ14   [120 + silkMaxLPCOrder]int32
-	randState [silkDecisionDelay]int32
-	qQ10      [silkDecisionDelay]int32
-	xqQ14     [silkDecisionDelay]int32
-	predQ15   [silkDecisionDelay]int32
-	shapeQ14  [silkDecisionDelay]int32
-	sAR2Q14   [silkMaxShapeLPCOrder]int32
-	lfARQ14   int32
-	diffQ14   int32
-	seed      int32
-	seedInit  int32
-	rdQ10     int32
-}
-
 func newSilkNSQState(frameSize, ltpMemLen int) silkNSQState {
 	return silkNSQState{
 		xq:          make([]int16, ltpMemLen+frameSize),
@@ -129,61 +114,6 @@ func silkSMLAWT(a, b, c int32) int32 {
 	return a + int32((int64(b)*int64(c>>16))>>16)
 }
 
-func silkNoiseShapeQuantizerShortPrediction(buf []int32, ptr int, aQ12 []int16, order int) int32 {
-	// Fast path: the whole window buf[ptr-order+1 : ptr+1] is in range, so
-	// no tap is skipped. The taps are accumulated in the same order.
-	if order > 0 && ptr-order+1 >= 0 && ptr < len(buf) && order <= len(aQ12) {
-		w := buf[ptr-order+1 : ptr+1] // w[order-1-i] is buf[ptr-i]
-		a := aQ12[:order]
-		out := int32(order >> 1)
-		switch order {
-		case 16:
-			w, a := w[:16:16], a[:16:16]
-			out = silkSMLAWB(out, w[15], a[0])
-			out = silkSMLAWB(out, w[14], a[1])
-			out = silkSMLAWB(out, w[13], a[2])
-			out = silkSMLAWB(out, w[12], a[3])
-			out = silkSMLAWB(out, w[11], a[4])
-			out = silkSMLAWB(out, w[10], a[5])
-			out = silkSMLAWB(out, w[9], a[6])
-			out = silkSMLAWB(out, w[8], a[7])
-			out = silkSMLAWB(out, w[7], a[8])
-			out = silkSMLAWB(out, w[6], a[9])
-			out = silkSMLAWB(out, w[5], a[10])
-			out = silkSMLAWB(out, w[4], a[11])
-			out = silkSMLAWB(out, w[3], a[12])
-			out = silkSMLAWB(out, w[2], a[13])
-			out = silkSMLAWB(out, w[1], a[14])
-			out = silkSMLAWB(out, w[0], a[15])
-		case 10:
-			w, a := w[:10:10], a[:10:10]
-			out = silkSMLAWB(out, w[9], a[0])
-			out = silkSMLAWB(out, w[8], a[1])
-			out = silkSMLAWB(out, w[7], a[2])
-			out = silkSMLAWB(out, w[6], a[3])
-			out = silkSMLAWB(out, w[5], a[4])
-			out = silkSMLAWB(out, w[4], a[5])
-			out = silkSMLAWB(out, w[3], a[6])
-			out = silkSMLAWB(out, w[2], a[7])
-			out = silkSMLAWB(out, w[1], a[8])
-			out = silkSMLAWB(out, w[0], a[9])
-		default:
-			for i := range a {
-				out = silkSMLAWB(out, w[order-1-i], a[i])
-			}
-		}
-		return out
-	}
-	out := int32(order >> 1)
-	for i := 0; i < order; i++ {
-		idx := ptr - i
-		if idx >= 0 && idx < len(buf) {
-			out = silkSMLAWB(out, buf[idx], aQ12[i])
-		}
-	}
-	return out
-}
-
 func (e *Encoder) silkNSQDelDec(
 	x16 []int16,
 	lpcQ12 []int16,
@@ -224,22 +154,23 @@ func (e *Encoder) silkNSQDelDec(
 		nStates = 4
 	}
 
-	delDec := e.nsqDelDec[:nStates]
+	d := &e.nsqDelDec
+	d.Reset()
 	for k := 0; k < nStates; k++ {
-		dd := &delDec[k]
-		*dd = nsqDelayedDecision{}
-		dd.seed = int32((k + int(seed)) & 3)
-		dd.seedInit = dd.seed
-		dd.lfARQ14 = e.nsq.sLFARShpQ14
-		dd.diffQ14 = e.nsq.sDiffShpQ14
-		if len(e.nsq.sLTPShpQ14) > 0 {
-			idx := silkLTPMemLengthMs*(e.sampleRate/1000) - 1
-			if idx >= 0 && idx < len(e.nsq.sLTPShpQ14) {
-				dd.shapeQ14[0] = e.nsq.sLTPShpQ14[idx]
-			}
+		d.Seed[k] = int32((k + int(seed)) & 3)
+		d.SeedInit[k] = d.Seed[k]
+		d.LFARQ14[k] = e.nsq.sLFARShpQ14
+		d.DiffQ14[k] = e.nsq.sDiffShpQ14
+		idx := silkLTPMemLengthMs*(e.sampleRate/1000) - 1
+		if idx >= 0 && idx < len(e.nsq.sLTPShpQ14) {
+			d.ShapeQ14[0][k] = e.nsq.sLTPShpQ14[idx]
 		}
-		copy(dd.sLPCQ14[:silkMaxLPCOrder], e.nsq.sLPCQ14[:])
-		copy(dd.sAR2Q14[:], e.nsq.sAR2Q14[:])
+		for j, v := range e.nsq.sLPCQ14[:silkMaxLPCOrder] {
+			d.SLPCQ14[j][k] = v
+		}
+		for j, v := range e.nsq.sAR2Q14 {
+			d.SAR2Q14[j][k] = v
+		}
 	}
 
 	decisionDelay := silkDecisionDelay
@@ -271,13 +202,17 @@ func (e *Encoder) silkNSQDelDec(
 	sLTPQ15 := zeroedInt32(&e.nsqScratch.sLTPQ15, ltpMemLen+e.frameSize)
 	sLTP := zeroedInt16(&e.nsqScratch.sLTP, ltpMemLen+e.frameSize)
 	xScQ10 := zeroedInt32(&e.nsqScratch.xScQ10, subframeLen)
-	delayedGainQ10 := zeroedInt32(&e.nsqScratch.delayedGainQ10, silkDecisionDelay)
 
 	e.nsq.sLTPShpBufIdx = ltpMemLen
 	e.nsq.sLTPBufIdx = ltpMemLen
 	smplBufIdx := 0
 	subfrCount := 0
-	for sf := 0; sf < e.nSubframes; sf++ {
+	from, first := e.resumeNSQ(&gainsQ16, lambdaQ10, offsetQ10, pulses, sLTPQ15)
+	if from != nil {
+		d.Restore(&from.delDec)
+		smplBufIdx, subfrCount = from.smplBufIdx, from.subfrCount
+	}
+	for sf := first; sf < e.nSubframes; sf++ {
 		aQ12 := lpcForSubframe(sf)
 		if len(aQ12) < e.lpcOrder {
 			tmp := make([]int16, e.lpcOrder)
@@ -304,20 +239,12 @@ func (e *Encoder) silkNSQDelDec(
 					// pending tail (the last decisionDelay samples of subframe 1)
 					// to the output using subframe 1's gain before the LPC set
 					// switches under it.
-					bWinner := 0
-					rdMin := delDec[0].rdQ10
-					for k := 1; k < nStates; k++ {
-						if delDec[k].rdQ10 < rdMin {
-							rdMin = delDec[k].rdQ10
-							bWinner = k
-						}
-					}
+					bWinner := nsqWinner(d, nStates)
 					for k := 0; k < nStates; k++ {
 						if k != bWinner {
-							delDec[k].rdQ10 = silkADD32(delDec[k].rdQ10, math.MaxInt32>>4)
+							d.RDQ10[k] = silkADD32(d.RDQ10[k], math.MaxInt32>>4)
 						}
 					}
-					bd := &delDec[bWinner]
 					bIdx := smplBufIdx + decisionDelay
 					base := sf * subframeLen
 					for i := 0; i < decisionDelay; i++ {
@@ -332,10 +259,11 @@ func (e *Encoder) silkNSQDelDec(
 						xPos := ltpMemLen + base - decisionDelay + i
 						shpPos := e.nsq.sLTPShpBufIdx - decisionDelay + i
 						if outPos >= 0 && outPos < len(pulses) && xPos >= 0 && xPos < len(e.nsq.xq) {
-							pulses[outPos] = int16(silkRShiftRound(int64(bd.qQ10[bIdx]), 10))
-							e.nsq.xq[xPos] = nsqScaleBoundaryXQ(bd.xqQ14[bIdx], gainsQ16[1])
+							lane := d.Lane(decisionDelay-1-i, bWinner) & 3
+							pulses[outPos] = int16(d.Pulse[bIdx][lane])
+							e.nsq.xq[xPos] = nsqScaleBoundaryXQ(d.XQQ14[bIdx][lane], gainsQ16[1])
 							if shpPos >= 0 && shpPos < len(e.nsq.sLTPShpQ14) {
-								e.nsq.sLTPShpQ14[shpPos] = bd.shapeQ14[bIdx]
+								e.nsq.sLTPShpQ14[shpPos] = d.ShapeQ14[bIdx][lane]
 							}
 						}
 					}
@@ -356,32 +284,30 @@ func (e *Encoder) silkNSQDelDec(
 		}
 
 		frameOffset := sf * subframeLen
-		e.silkNSQDelDecScaleStates(delDec, x16[frameOffset:frameOffset+subframeLen], xScQ10, sLTP, sLTPQ15,
-			sf, nStates, int32(ltpScaleQ14), gainsQ16, pitchL, signalType, decisionDelay)
+		if gainAdjQ16, changed := e.silkNSQScaleStates(x16[frameOffset:frameOffset+subframeLen], xScQ10, sLTP, sLTPQ15,
+			sf, int32(ltpScaleQ14), gainsQ16, pitchL, signalType, decisionDelay); changed {
+			d.Scale(gainAdjQ16)
+		}
 
-		e.silkNoiseShapeQuantizerDelDec(delDec, signalType, xScQ10, pulses, frameOffset,
-			e.nsq.xq, ltpMemLen+frameOffset, sLTPQ15, delayedGainQ10, aQ12, bQ14[:],
+		e.silkNoiseShapeQuantizerDelDec(signalType, xScQ10, pulses, frameOffset,
+			e.nsq.xq, ltpMemLen+frameOffset, sLTPQ15, aQ12, bQ14[:],
 			shape.AR_Q13[sf][:], lag, harmShapeFIRPackedQ14, shape.Tilt_Q14[sf],
-			shape.LF_shp_Q14[sf], gainsQ16[sf], lambdaQ10, offsetQ10, subframeLen,
+			shape.LF_shp_Q14[sf], gainsQ16[sf], gainsQ16[max(sf-1, 0)], lambdaQ10, offsetQ10, subframeLen,
 			subfrCount, shape.ShapingLPCOrder, e.lpcOrder, int(shape.Warping_Q16),
 			nStates, &smplBufIdx, decisionDelay)
 		subfrCount++
-	}
-
-	winner := 0
-	rdMin := delDec[0].rdQ10
-	for k := 1; k < nStates; k++ {
-		if delDec[k].rdQ10 < rdMin {
-			rdMin = delDec[k].rdQ10
-			winner = k
+		if to := e.saveNSQ(sf+1, &gainsQ16, lambdaQ10, offsetQ10, pulses, sLTPQ15, signalType == SignalTypeVoiced); to != nil {
+			d.Save(&to.delDec)
+			to.smplBufIdx, to.subfrCount = smplBufIdx, subfrCount
 		}
 	}
+
+	winner := nsqWinner(d, nStates)
 	// libopus writes the winning state's initial seed back to the bitstream
 	// (psIndices->Seed = psDelDec[Winner_ind].SeedInit) so the decoder replays
 	// the same pseudo-random sign sequence the winner used. The caller encodes
 	// this seed instead of the base seed.
-	e.nsqSeed = delDec[winner].seedInit & 3
-	dd := &delDec[winner]
+	e.nsqSeed = d.SeedInit[winner] & 3
 	lastIdx := smplBufIdx + decisionDelay
 	gainQ10 := silkRSHIFT32(gainsQ16[e.nSubframes-1], 6)
 	pxqOffset := ltpMemLen + e.frameSize
@@ -394,15 +320,20 @@ func (e *Encoder) silkNSQDelDec(
 		}
 		outPos := e.frameSize - decisionDelay + i
 		if outPos >= 0 && outPos < len(pulses) {
-			pulses[outPos] = int16(silkRShiftRound(int64(dd.qQ10[lastIdx]), 10))
-			e.nsq.xq[pxqOffset-decisionDelay+i] = clamp16(silkRShiftRound(int64(silkSMULWW(dd.xqQ14[lastIdx], gainQ10)), 8))
-			e.nsq.sLTPShpQ14[pxqOffset-decisionDelay+i] = dd.shapeQ14[lastIdx]
+			lane := d.Lane(decisionDelay-1-i, winner) & 3
+			pulses[outPos] = int16(d.Pulse[lastIdx][lane])
+			e.nsq.xq[pxqOffset-decisionDelay+i] = clamp16(silkRShiftRound(int64(silkSMULWW(d.XQQ14[lastIdx][lane], gainQ10)), 8))
+			e.nsq.sLTPShpQ14[pxqOffset-decisionDelay+i] = d.ShapeQ14[lastIdx][lane]
 		}
 	}
-	copy(e.nsq.sLPCQ14[:], dd.sLPCQ14[subframeLen:subframeLen+silkMaxLPCOrder])
-	copy(e.nsq.sAR2Q14[:], dd.sAR2Q14[:])
-	e.nsq.sLFARShpQ14 = dd.lfARQ14
-	e.nsq.sDiffShpQ14 = dd.diffQ14
+	for j := range silkMaxLPCOrder {
+		e.nsq.sLPCQ14[j] = d.SLPCQ14[j][winner]
+	}
+	for j := range e.nsq.sAR2Q14 {
+		e.nsq.sAR2Q14[j] = d.SAR2Q14[j][winner]
+	}
+	e.nsq.sLFARShpQ14 = d.LFARQ14[winner]
+	e.nsq.sDiffShpQ14 = d.DiffQ14[winner]
 	e.nsq.lagPrev = pitchL[e.nSubframes-1]
 	copy(e.nsq.xq, e.nsq.xq[e.frameSize:])
 	copy(e.nsq.sLTPShpQ14, e.nsq.sLTPShpQ14[e.frameSize:])
@@ -411,8 +342,18 @@ func (e *Encoder) silkNSQDelDec(
 	return pulses
 }
 
+// nsqWinner returns the first of the n states with the lowest cost, in 0..3.
+func nsqWinner(d *kernels.NSQDelDec, n int) int {
+	winner := 0
+	for k := 1; k < n && k < len(d.RDQ10); k++ {
+		if d.RDQ10[k] < d.RDQ10[winner&3] {
+			winner = k
+		}
+	}
+	return winner & 3
+}
+
 func (e *Encoder) silkNoiseShapeQuantizerDelDec(
-	delDec []nsqDelayedDecision,
 	signalType int,
 	xQ10 []int32,
 	pulses []int16,
@@ -420,7 +361,6 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 	xq []int16,
 	xqBase int,
 	sLTPQ15 []int32,
-	delayedGainQ10 []int32,
 	aQ12 []int16,
 	bQ14 []int16,
 	arShpQ13 []int16,
@@ -428,7 +368,7 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 	harmShapeFIRPackedQ14 int32,
 	tiltQ14 int32,
 	lfShpQ14 int32,
-	gainQ16 int32,
+	gainQ16, prevGainQ16 int32,
 	lambdaQ10 int32,
 	offsetQ10 int32,
 	length int,
@@ -445,16 +385,58 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 	}
 	shpLagBase := e.nsq.sLTPShpBufIdx - lag + silkHarmShapeFIRTaps/2
 	predLagBase := e.nsq.sLTPBufIdx - lag + 5/2
-	gainQ10 := silkRSHIFT32(gainQ16, 6)
+	gainQ10, prevGainQ10 := silkRSHIFT32(gainQ16, 6), silkRSHIFT32(prevGainQ16, 6)
 	warp := int16(warpingQ16)
-	sIdx := *smplBufIdx
+	d := &e.nsqDelDec
+
+	sub := kernels.NSQSubframe{
+		X:           xQ10[:length],
+		States:      nStatesDelayedDecision,
+		Index:       *smplBufIdx,
+		Delay:       decisionDelay,
+		Pulses:      pulses,
+		PulsesBase:  pulsesBase - decisionDelay,
+		XQ:          xq,
+		XQBase:      xqBase - decisionDelay,
+		ShpQ14:      e.nsq.sLTPShpQ14,
+		ShpBase:     e.nsq.sLTPShpBufIdx - decisionDelay,
+		PredQ15:     sLTPQ15,
+		PredBase:    e.nsq.sLTPBufIdx - decisionDelay,
+		Voiced:      signalType == SignalTypeVoiced,
+		Lag:         lag,
+		ShpLag:      shpLagBase,
+		PredLag:     predLagBase,
+		BQ14:        bQ14,
+		AQ12:        aQ12[:predictLPCOrder],
+		ARQ13:       arShpQ13[:shapingLPCOrder],
+		WarpQ16:     warp,
+		HarmQ14:     harmShapeFIRPackedQ14,
+		TiltQ14:     tiltQ14,
+		LFQ14:       lfShpQ14,
+		GainQ10:     gainQ10,
+		PrevGainQ10: prevGainQ10,
+		OffsetQ10:   offsetQ10,
+		LambdaQ10:   lambdaQ10,
+	}
+	if subfr == 0 {
+		sub.OutFrom = decisionDelay
+	}
+	// done samples need nothing below but the end of the loop.
+	done := d.Run(&sub)
+	sIdx := sub.Index
+	e.nsq.sLTPShpBufIdx += done
+	e.nsq.sLTPBufIdx += done
+	if done == length {
+		*smplBufIdx = sIdx
+		copy(d.SLPCQ14[:silkMaxLPCOrder], d.SLPCQ14[length:length+silkMaxLPCOrder])
+		return
+	}
 	// With two or more states the warped AR noise-shaping filter runs for
 	// all states at once in a vector kernel, one state per lane (as in
 	// libopus's NSQ_del_dec_avx2.c). Its state lives in war.S for the
 	// subframe and is written back at the end.
 	useLanes := nStatesDelayedDecision >= 2 && nStatesDelayedDecision <= 4 && kernels.HasStateLanes()
 	var war kernels.WarpedAR4
-	var warDiff, warLF [4]int32
 	// The short-term prediction runs the same way on lpc.H, a per-lane
 	// mirror of each state's sLPC_Q14 that gets the same writes and copies
 	// as the per-state arrays below.
@@ -465,22 +447,27 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 	// the branches turned into lane masks; otherwise the per-state loop
 	// below fills it.
 	var cand kernels.NSQCand4
+	// Without them, every state's filters run on arrays of its own.
+	var sLPCQ14 *[4][120 + silkMaxLPCOrder]int32
+	var sAR2Q14 [4][silkMaxShapeLPCOrder]int32
 	if useLanes {
 		cand.SetSubframe(lfShpQ14, offsetQ10, lambdaQ10)
 		lpc.SetCoefficients(aQ12, predictLPCOrder, nStatesDelayedDecision)
-		for k := 0; k < nStatesDelayedDecision; k++ {
-			for j, v := range delDec[k].sLPCQ14[:silkMaxLPCOrder] {
-				lpc.H[j][k] = v
-			}
-		}
+		copy(lpc.H[done:done+silkMaxLPCOrder], d.SLPCQ14[done:])
 		war.SetCoefficients(arShpQ13, shapingLPCOrder, warp, int16(tiltQ14), nStatesDelayedDecision)
+		war.S = d.SAR2Q14
+	} else {
+		sLPCQ14 = &e.nsqScratch.sLPCQ14
 		for k := 0; k < nStatesDelayedDecision; k++ {
-			for j, v := range delDec[k].sAR2Q14[:shapingLPCOrder] {
-				war.S[j][k] = v
+			for j := done; j < done+silkMaxLPCOrder; j++ {
+				sLPCQ14[k][j] = d.SLPCQ14[j][k]
+			}
+			for j := range sAR2Q14[k] {
+				sAR2Q14[k][j] = d.SAR2Q14[j][k]
 			}
 		}
 	}
-	for i := 0; i < length; i++ {
+	for i := done; i < length; i++ {
 		ltpPredQ14 := int32(0)
 		if signalType == SignalTypeVoiced {
 			ltpPredQ14 = 2
@@ -525,36 +512,28 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 		}
 
 		if useLanes {
-			for k := 0; k < nStatesDelayedDecision; k++ {
-				warDiff[k] = delDec[k].diffQ14
-				warLF[k] = delDec[k].lfARQ14
-			}
-			war.Step(&warDiff, &warLF, &cand.NAR)
+			war.Step(&d.DiffQ14, &d.LFARQ14, &cand.NAR)
 			lpc.Predict(i, &cand.LPCPred)
-			for k := 0; k < nStatesDelayedDecision; k++ {
-				dd := &delDec[k]
-				cand.Seed[k] = dd.seed
-				cand.Shape[k] = dd.shapeQ14[sIdx]
-				cand.LFAR[k] = dd.lfARQ14
-				cand.RD[k] = dd.rdQ10
-			}
+			cand.Seed = d.Seed
+			cand.Shape = d.ShapeQ14[sIdx]
+			cand.LFAR = d.LFARQ14
+			cand.RD = d.RDQ10
 			cand.SetSample(xQ10[i], nLTPQ14, ltpPredQ14)
 			cand.Step()
-			for k := 0; k < nStatesDelayedDecision; k++ {
-				delDec[k].seed = cand.Seed[k]
-			}
+			d.Seed = cand.Seed
 		} else {
 			for k := 0; k < nStatesDelayedDecision; k++ {
-				dd := &delDec[k]
-				dd.seed = silkRAND(dd.seed)
+				seed := silkRAND(d.Seed[k])
+				d.Seed[k] = seed
+				lfARQ14, shapeQ14, rdQ10 := d.LFARQ14[k], d.ShapeQ14[sIdx][k], d.RDQ10[k]
 				// The window ending at sLPC_Q14[NSQ_LPC_BUF_LENGTH-1+i] is always
 				// in range (i < length <= 120).
-				lpcPredQ14 := silkLPCPredictQ10((*[silkMaxLPCOrder]int32)(dd.sLPCQ14[i:i+silkMaxLPCOrder]), aQ12, predictLPCOrder)
+				lpcPredQ14 := silkLPCPredictQ10((*[silkMaxLPCOrder]int32)(sLPCQ14[k][i:i+silkMaxLPCOrder]), aQ12, predictLPCOrder)
 				lpcPredQ14 = silkLSHIFT32(lpcPredQ14, 4)
 
-				sAR2 := dd.sAR2Q14[:shapingLPCOrder]
+				sAR2 := sAR2Q14[k][:shapingLPCOrder]
 				ar := arShpQ13[:len(sAR2)]
-				tmp2 := silkSMLAWB(dd.diffQ14, sAR2[0], warp)
+				tmp2 := silkSMLAWB(d.DiffQ14[k], sAR2[0], warp)
 				tmp1 := silkSMLAWB(sAR2[0], silkSUB32Ovflw(sAR2[1], tmp2), warp)
 				sAR2[0] = tmp2
 				nARQ14 := int32(shapingLPCOrder >> 1)
@@ -570,11 +549,11 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 				sAR2[len(sAR2)-1] = tmp1
 				nARQ14 = silkSMLAWB(nARQ14, tmp1, ar[len(ar)-1])
 				nARQ14 = silkLSHIFT32(nARQ14, 1)
-				nARQ14 = silkSMLAWB(nARQ14, dd.lfARQ14, int16(tiltQ14))
+				nARQ14 = silkSMLAWB(nARQ14, lfARQ14, int16(tiltQ14))
 				nARQ14 = silkLSHIFT32(nARQ14, 2)
 
-				nLFQ14 := silkSMULWB(dd.shapeQ14[sIdx], int16(lfShpQ14))
-				nLFQ14 = silkSMLAWT(nLFQ14, dd.lfARQ14, lfShpQ14)
+				nLFQ14 := silkSMULWB(shapeQ14, int16(lfShpQ14))
+				nLFQ14 = silkSMLAWT(nLFQ14, lfARQ14, lfShpQ14)
 				nLFQ14 = silkLSHIFT32(nLFQ14, 2)
 
 				tmp1 = silkADDSAT32(nARQ14, nLFQ14)
@@ -582,23 +561,23 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 				tmp1 = silkSUBSAT32(tmp2, tmp1)
 				tmp1 = silkRShiftRound(int64(tmp1), 4)
 				rQ10 := silkSUB32(xQ10[i], tmp1)
-				if dd.seed < 0 {
+				if seed < 0 {
 					rQ10 = -rQ10
 				}
 				rQ10 = silkLIMIT32(rQ10, -(31 << 10), 30<<10)
 				q1Q10, q2Q10, rd1Q10, rd2Q10 := nsqQuantCandidates(rQ10, offsetQ10, lambdaQ10)
 				if rd1Q10 < rd2Q10 {
-					cand.RDc[0][k] = silkADD32(dd.rdQ10, rd1Q10)
-					cand.RDc[1][k] = silkADD32(dd.rdQ10, rd2Q10)
+					cand.RDc[0][k] = silkADD32(rdQ10, rd1Q10)
+					cand.RDc[1][k] = silkADD32(rdQ10, rd2Q10)
 					cand.Q[0][k], cand.Q[1][k] = q1Q10, q2Q10
 				} else {
-					cand.RDc[0][k] = silkADD32(dd.rdQ10, rd2Q10)
-					cand.RDc[1][k] = silkADD32(dd.rdQ10, rd1Q10)
+					cand.RDc[0][k] = silkADD32(rdQ10, rd2Q10)
+					cand.RDc[1][k] = silkADD32(rdQ10, rd1Q10)
 					cand.Q[0][k], cand.Q[1][k] = q2Q10, q1Q10
 				}
 				for c := 0; c < 2; c++ {
 					excQ14 := silkLSHIFT32(cand.Q[c][k], 4)
-					if dd.seed < 0 {
+					if seed < 0 {
 						excQ14 = -excQ14
 					}
 					lpcExcQ14 := silkADD32(excQ14, ltpPredQ14)
@@ -636,9 +615,10 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			rdMin ^= (rdMin ^ v) & m
 			winner ^= (winner ^ k) & int(m)
 		}
-		winnerRand := delDec[winner].randState[lastIdx]
+		randState := &d.RandState[lastIdx]
+		winnerRand := randState[d.Lane(decisionDelay-1, winner)&3]
 		for k := 0; k < nStatesDelayedDecision; k++ {
-			if delDec[k].randState[lastIdx] != winnerRand {
+			if randState[d.Lane(decisionDelay-1, k)&3] != winnerRand {
 				cand.RDc[0][k] = silkADD32(cand.RDc[0][k], math.MaxInt32>>4)
 				cand.RDc[1][k] = silkADD32(cand.RDc[1][k], math.MaxInt32>>4)
 			}
@@ -656,17 +636,19 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			rdMinInd ^= (rdMinInd ^ k) & int(m)
 		}
 		if rdMin2 < rdMax {
+			d.CopyState(rdMaxInd, rdMinInd)
 			if useLanes {
-				copyDelayedDecisionSuffixLanes(&delDec[rdMaxInd], &delDec[rdMinInd])
 				war.CopyLane(rdMaxInd, rdMinInd)
 				lpc.CopyLane(i, rdMaxInd, rdMinInd)
 			} else {
-				copyDelayedDecisionSuffix(&delDec[rdMaxInd], &delDec[rdMinInd], i)
+				// Only the short-term prediction window is live: every later
+				// entry is written at its own sample before it is read.
+				copy(sLPCQ14[rdMaxInd][i:i+silkMaxLPCOrder], sLPCQ14[rdMinInd][i:i+silkMaxLPCOrder])
+				sAR2Q14[rdMaxInd] = sAR2Q14[rdMinInd]
 			}
 			cand.CopyRank(rdMaxInd, rdMinInd)
 		}
 
-		dd := &delDec[winner]
 		if subfr > 0 || i >= decisionDelay {
 			// libopus advances the pulses/pxq pointers per subframe, so the
 			// delayed write pulses[i-decisionDelay] reaches back into the prior
@@ -675,54 +657,57 @@ func (e *Encoder) silkNoiseShapeQuantizerDelDec(
 			pIdx := pulsesBase + i - decisionDelay
 			xIdx := xqBase + i - decisionDelay
 			if pIdx >= 0 && pIdx < len(pulses) && xIdx >= 0 && xIdx < len(xq) {
-				pulses[pIdx] = int16(silkRShiftRound(int64(dd.qQ10[lastIdx]), 10))
-				xq[xIdx] = clamp16(silkRShiftRound(int64(silkSMULWW(dd.xqQ14[lastIdx], delayedGainQ10[lastIdx])), 8))
+				lane := d.Lane(decisionDelay-1, winner) & 3
+				gain := gainQ10
+				if i < decisionDelay {
+					gain = prevGainQ10
+				}
+				pulses[pIdx] = int16(d.Pulse[lastIdx][lane])
+				xq[xIdx] = clamp16(silkRShiftRound(int64(silkSMULWW(d.XQQ14[lastIdx][lane], gain)), 8))
 				idx := e.nsq.sLTPShpBufIdx - decisionDelay
 				if idx >= 0 && idx < len(e.nsq.sLTPShpQ14) {
-					e.nsq.sLTPShpQ14[idx] = dd.shapeQ14[lastIdx]
+					e.nsq.sLTPShpQ14[idx] = d.ShapeQ14[lastIdx][lane]
 				}
 				idx = e.nsq.sLTPBufIdx - decisionDelay
 				if idx >= 0 && idx < len(sLTPQ15) {
-					sLTPQ15[idx] = dd.predQ15[lastIdx]
+					sLTPQ15[idx] = d.PredQ15[lastIdx][lane]
 				}
 			}
 		}
 		e.nsq.sLTPShpBufIdx++
 		e.nsq.sLTPBufIdx++
 
-		for k := 0; k < nStatesDelayedDecision; k++ {
-			dd := &delDec[k]
-			xqQ14, qQ10 := cand.XQ[0][k], cand.Q[0][k]
-			dd.lfARQ14 = cand.LFOut[0][k]
-			dd.diffQ14 = cand.Diff[0][k]
-			if useLanes {
-				lpc.H[silkMaxLPCOrder+i][k] = xqQ14
-			} else {
-				dd.sLPCQ14[silkMaxLPCOrder+i] = xqQ14
+		if useLanes {
+			lpc.H[silkMaxLPCOrder+i] = cand.XQ[0]
+		} else {
+			for k := 0; k < nStatesDelayedDecision; k++ {
+				sLPCQ14[k][silkMaxLPCOrder+i] = cand.XQ[0][k]
 			}
-			dd.xqQ14[sIdx] = xqQ14
-			dd.qQ10[sIdx] = qQ10
-			dd.predQ15[sIdx] = silkLSHIFT32(cand.LPCExc[0][k], 1)
-			dd.shapeQ14[sIdx] = cand.LTPShp[0][k]
-			dd.seed = silkADD32Ovflw(dd.seed, silkRShiftRound(int64(qQ10), 10))
-			dd.randState[sIdx] = dd.seed
-			dd.rdQ10 = cand.RDc[0][k]
 		}
-		delayedGainQ10[sIdx] = gainQ10
+		d.LFARQ14, d.DiffQ14, d.RDQ10 = cand.LFOut[0], cand.Diff[0], cand.RDc[0]
+		d.XQQ14[sIdx], d.ShapeQ14[sIdx] = cand.XQ[0], cand.LTPShp[0]
+		pred, pulse := &d.PredQ15[sIdx], &d.Pulse[sIdx]
+		for k := range pred {
+			pred[k] = silkLSHIFT32(cand.LPCExc[0][k], 1)
+			pulse[k] = silkRShiftRound(int64(cand.Q[0][k]), 10)
+			d.Seed[k] = silkADD32Ovflw(d.Seed[k], pulse[k])
+		}
+		d.RandState[sIdx] = d.Seed
+		d.PushLane()
 	}
 	*smplBufIdx = sIdx
 	if useLanes {
+		d.SAR2Q14 = war.S
+		copy(d.SLPCQ14[:silkMaxLPCOrder], lpc.H[length:length+silkMaxLPCOrder])
+	} else {
 		for k := 0; k < nStatesDelayedDecision; k++ {
-			for j := range delDec[k].sAR2Q14[:shapingLPCOrder] {
-				delDec[k].sAR2Q14[j] = war.S[j][k]
+			for j := range silkMaxLPCOrder {
+				d.SLPCQ14[j][k] = sLPCQ14[k][length+j]
 			}
-			for j := length; j < length+silkMaxLPCOrder; j++ {
-				delDec[k].sLPCQ14[j] = lpc.H[j][k]
+			for j, v := range sAR2Q14[k] {
+				d.SAR2Q14[j][k] = v
 			}
 		}
-	}
-	for k := 0; k < nStatesDelayedDecision; k++ {
-		copy(delDec[k].sLPCQ14[:silkMaxLPCOrder], delDec[k].sLPCQ14[length:length+silkMaxLPCOrder])
 	}
 }
 
@@ -774,104 +759,46 @@ func nsqQuantCandidates(rQ10, offsetQ10, lambdaQ10 int32) (q1Q10, q2Q10, rd1Q10,
 	return
 }
 
-// copyDelayedDecisionSuffixLanes copies the fields that the lane arrays do
-// not mirror; sLPC_Q14 and sAR2_Q14 live in lpc.H and war.S on that path.
-func copyDelayedDecisionSuffixLanes(dst, src *nsqDelayedDecision) {
-	dst.randState = src.randState
-	dst.qQ10 = src.qQ10
-	dst.xqQ14 = src.xqQ14
-	dst.predQ15 = src.predQ15
-	dst.shapeQ14 = src.shapeQ14
-	dst.lfARQ14 = src.lfARQ14
-	dst.diffQ14 = src.diffQ14
-	dst.seed = src.seed
-	dst.seedInit = src.seedInit
-	dst.rdQ10 = src.rdQ10
-}
-
-func copyDelayedDecisionSuffix(dst, src *nsqDelayedDecision, sample int) {
-	// libopus copies the whole struct tail from sLPC_Q14[sample]. Only the
-	// short-term prediction window sLPC_Q14[sample : sample+order] is live:
-	// every later entry is written at its own sample before it is read.
-	copy(dst.sLPCQ14[sample:sample+silkMaxLPCOrder], src.sLPCQ14[sample:sample+silkMaxLPCOrder])
-	dst.randState = src.randState
-	dst.qQ10 = src.qQ10
-	dst.xqQ14 = src.xqQ14
-	dst.predQ15 = src.predQ15
-	dst.shapeQ14 = src.shapeQ14
-	dst.sAR2Q14 = src.sAR2Q14
-	dst.lfARQ14 = src.lfARQ14
-	dst.diffQ14 = src.diffQ14
-	dst.seed = src.seed
-	dst.seedInit = src.seedInit
-	dst.rdQ10 = src.rdQ10
-}
-
-func (e *Encoder) silkNSQDelDecScaleStates(
-	delDec []nsqDelayedDecision,
+// silkNSQScaleStates ports the part of silk_nsq_scale_states and
+// silk_nsq_del_dec_scale_states that they share: the input and the long-term
+// states. If the gain has changed, it returns the factor for the others. Of
+// sLTP_Q15, the last undecided samples are still in the delayed-decision
+// states.
+func (e *Encoder) silkNSQScaleStates(
 	x16 []int16,
 	xScQ10 []int32,
 	sLTP []int16,
 	sLTPQ15 []int32,
 	subfr int,
-	nStatesDelayedDecision int,
 	ltpScaleQ14 int32,
 	gainsQ16 [silkMaxNBSubframes]int32,
 	pitchL [silkMaxNBSubframes]int,
 	signalType int,
-	decisionDelay int,
-) {
-	lag := pitchL[subfr]
-	gain := gainsQ16[subfr]
-	if gain < 1 {
-		gain = 1
-	}
+	undecided int,
+) (gainAdjQ16 int32, changed bool) {
+	gain := max(gainsQ16[subfr], 1)
 	invGainQ31 := silkInverse32VarQ(gain, 47)
-	invGainQ26 := silkRShiftRound(int64(invGainQ31), 5)
-	for i := 0; i < len(x16) && i < len(xScQ10); i++ {
-		xScQ10[i] = silkSMULWW(int32(x16[i]), invGainQ26)
-	}
+	kernels.ScaleInt16Q16(xScQ10, x16, silkRShiftRound(int64(invGainQ31), 5))
+	ltpStart, ltpEnd := max(e.nsq.sLTPBufIdx-pitchL[subfr]-5/2, 0), e.nsq.sLTPBufIdx
+	// After rewhitening the LTP state is not scaled.
 	if e.nsq.rewhiteFlag {
 		if subfr == 0 {
+			// Do LTP downscaling
 			invGainQ31 = silkLSHIFT32(silkSMULWB(invGainQ31, int16(ltpScaleQ14)), 2)
 		}
-		for i := e.nsq.sLTPBufIdx - lag - 5/2; i < e.nsq.sLTPBufIdx; i++ {
-			if i >= 0 && i < len(sLTPQ15) && i < len(sLTP) {
-				sLTPQ15[i] = silkSMULWB(invGainQ31, sLTP[i])
-			}
-		}
+		kernels.ScaleInt16Q16(sLTPQ15[ltpStart:ltpEnd], sLTP[ltpStart:ltpEnd], invGainQ31)
 	}
-	if gainsQ16[subfr] != e.nsq.prevGainQ16 {
-		gainAdjQ16 := silkDIV32VarQ(e.nsq.prevGainQ16, gainsQ16[subfr], 16)
-		for i := e.nsq.sLTPShpBufIdx - silkLTPMemLengthMs*(e.sampleRate/1000); i < e.nsq.sLTPShpBufIdx; i++ {
-			if i >= 0 && i < len(e.nsq.sLTPShpQ14) {
-				e.nsq.sLTPShpQ14[i] = silkSMULWW(gainAdjQ16, e.nsq.sLTPShpQ14[i])
-			}
-		}
-		if signalType == SignalTypeVoiced && !e.nsq.rewhiteFlag {
-			for i := e.nsq.sLTPBufIdx - lag - 5/2; i < e.nsq.sLTPBufIdx-decisionDelay; i++ {
-				if i >= 0 && i < len(sLTPQ15) {
-					sLTPQ15[i] = silkSMULWW(gainAdjQ16, sLTPQ15[i])
-				}
-			}
-		}
-		for k := 0; k < nStatesDelayedDecision; k++ {
-			dd := &delDec[k]
-			dd.lfARQ14 = silkSMULWW(gainAdjQ16, dd.lfARQ14)
-			dd.diffQ14 = silkSMULWW(gainAdjQ16, dd.diffQ14)
-			for i := 0; i < silkMaxLPCOrder; i++ {
-				dd.sLPCQ14[i] = silkSMULWW(gainAdjQ16, dd.sLPCQ14[i])
-			}
-			for i := 0; i < silkMaxShapeLPCOrder; i++ {
-				dd.sAR2Q14[i] = silkSMULWW(gainAdjQ16, dd.sAR2Q14[i])
-			}
-			for i := 0; i < silkDecisionDelay; i++ {
-				dd.predQ15[i] = silkSMULWW(gainAdjQ16, dd.predQ15[i])
-				dd.shapeQ14[i] = silkSMULWW(gainAdjQ16, dd.shapeQ14[i])
-			}
-		}
-		e.nsq.prevGainQ16 = gainsQ16[subfr]
+	if gainsQ16[subfr] == e.nsq.prevGainQ16 {
+		return 0, false
 	}
+	gainAdjQ16 = silkDIV32VarQ(e.nsq.prevGainQ16, gainsQ16[subfr], 16)
+	shpEnd := e.nsq.sLTPShpBufIdx
+	kernels.ScaleQ16(e.nsq.sLTPShpQ14[shpEnd-silkLTPMemLengthMs*(e.sampleRate/1000):shpEnd], gainAdjQ16)
+	if ltpEnd -= undecided; signalType == SignalTypeVoiced && !e.nsq.rewhiteFlag && ltpStart < ltpEnd {
+		kernels.ScaleQ16(sLTPQ15[ltpStart:ltpEnd], gainAdjQ16)
+	}
+	e.nsq.prevGainQ16 = gainsQ16[subfr]
+	return gainAdjQ16, true
 }
 
 func int16SliceToInt32(in []int16) []int32 {
@@ -906,9 +833,7 @@ func (e *Encoder) syncLegacyNSQState() {
 	if ltpMemLen > 0 && len(e.nsq.xq) >= ltpMemLen {
 		// After silkNSQDelDec shifts e.nsq.xq left by frameSize, the first
 		// ltpMemLen int16 samples hold the most recent reconstructed output.
-		for i := 0; i < ltpMemLen; i++ {
-			e.ltpState[i] = int32(e.nsq.xq[i])
-		}
+		copy(e.ltpState, e.nsq.xq)
 	}
 	if len(e.lpcState) == silkMaxLPCOrder {
 		copy(e.lpcState, e.nsq.sLPCQ14[:silkMaxLPCOrder])
@@ -926,9 +851,7 @@ func (e *Encoder) syncTrellisNSQState() {
 	if len(e.nsq.xq) != ltpMemLen+e.frameSize {
 		e.nsq = newSilkNSQState(e.frameSize, ltpMemLen)
 	}
-	for i := 0; i < ltpMemLen; i++ {
-		e.nsq.xq[i] = clamp16(e.ltpState[i])
-	}
+	copy(e.nsq.xq, e.ltpState)
 	for i := ltpMemLen; i < len(e.nsq.xq); i++ {
 		e.nsq.xq[i] = 0
 	}
@@ -954,10 +877,10 @@ func (e *Encoder) syncTrellisNSQState() {
 // nsqWorkBuffers are the delayed-decision NSQ's per-call buffers, cleared on
 // every use and reused between calls.
 type nsqWorkBuffers struct {
-	sLTPQ15        []int32
-	sLTP           []int16
-	xScQ10         []int32
-	delayedGainQ10 []int32
+	sLTPQ15 []int32
+	sLTP    []int16
+	xScQ10  []int32
+	sLPCQ14 [4][120 + silkMaxLPCOrder]int32 // per state, without vector kernels
 }
 
 // zeroedInt16 is zeroedInt32 for int16 buffers.

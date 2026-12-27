@@ -510,7 +510,7 @@ func TestDecoderPLCImmediatelyAfterTrailingRedundancy(t *testing.T) {
 		t.Fatalf("PLC length=%d, want %d", len(got), len(want))
 	}
 	for i := range got {
-		if got[i] != want[i] {
+		if got[i] != float64(want[i]) {
 			t.Fatalf("PLC sample %d=%g, want CELT-only %g", i, got[i], want[i])
 		}
 	}

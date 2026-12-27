@@ -230,3 +230,15 @@ func PrintAllocationTable(result *AllocationResult, ra *RateAllocator) string {
 
 	return s
 }
+
+func TestBits2PulsesTableMatchesSearch(t *testing.T) {
+	for lm := -1; lm <= 3; lm++ {
+		for band := 0; band < NumBands48000; band++ {
+			for bits := -10; bits < 20000; bits += 1 + bits/600*37 {
+				if got, want := celtBits2PulsesQ3(band, lm, bits), celtBits2PulsesSearch(band, lm, bits); got != want {
+					t.Fatalf("band %d lm %d bits %d: got %d, want %d", band, lm, bits, got, want)
+				}
+			}
+		}
+	}
+}

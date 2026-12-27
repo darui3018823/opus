@@ -670,3 +670,195 @@ for arm64 with Go 1.27+. Output is identical to amd64 (digests and both
 random matrices under qemu). No arm64 timings are recorded: the only
 arm64 available was qemu user-mode emulation. The CI `bench (arm64)` job
 will give the first hardware numbers.
+
+## SIMD Kernels, Phase 6 (2026-12-24)
+
+Branch `claude/happy-curie-vvk427` (on `cef922d`) vectorises the rest of the
+encoder's analysis and quantizers, and keeps the CELT decoder's synthesis in
+float32. Packets, final ranges and PCM are unchanged (2500 random codec
+cells, default and `purego`; 300 cells for arm64 under qemu).
+
+Total time of a fixed workload (300 encoded frames of 20 ms, 150 for the
+stereo rows of hybrid and SILK; whole official vectors decoded), 48 kHz,
+minimum of 12 interleaved runs pinned to one CPU of a shared Linux VM with
+AVX2, Go 1.27.5. The names give channels, bitrate and complexity:
+
+| Workload | base | branch | change |
+|---|---:|---:|---:|
+| encode celt/stereo/128k/c10 | 75.9 ms | 37.2 ms | −51.1% |
+| encode celt/stereo/64k/c10 | 54.4 ms | 26.0 ms | −52.2% |
+| encode celt/mono/64k/c10 | 42.8 ms | 18.2 ms | −57.6% |
+| encode celt/stereo/128k/c5 | 49.5 ms | 24.5 ms | −50.5% |
+| encode hybrid/mono/24k/c10 | 83.7 ms | 46.7 ms | −44.3% |
+| encode hybrid/stereo/36k/c10 | 52.2 ms | 29.9 ms | −42.7% |
+| encode silk/mono/12k/c10 | 72.7 ms | 40.5 ms | −44.3% |
+| encode silk/mono/12k/c5 | 45.1 ms | 28.3 ms | −37.2% |
+| encode silk/mono/12k/c1 | 21.9 ms | 14.9 ms | −31.8% |
+| encode silk/stereo/20k/c10 | 55.1 ms | 28.3 ms | −48.6% |
+| decode tv01 | 122.3 ms | 77.3 ms | −36.8% |
+| decode tv02 | 21.4 ms | 18.0 ms | −15.7% |
+| decode tv03 | 22.3 ms | 18.9 ms | −15.6% |
+| decode tv04 | 33.4 ms | 28.5 ms | −14.7% |
+| decode tv05 | 67.6 ms | 50.1 ms | −25.8% |
+| decode tv06 | 69.2 ms | 51.0 ms | −26.3% |
+| decode tv07 | 61.4 ms | 39.1 ms | −36.4% |
+| decode tv08 | 61.0 ms | 37.9 ms | −37.8% |
+| decode tv09 | 100.1 ms | 73.9 ms | −26.2% |
+| decode tv10 | 124.1 ms | 90.4 ms | −27.2% |
+| decode tv11 | 78.5 ms | 49.9 ms | −36.4% |
+| decode tv12 | 27.2 ms | 19.9 ms | −27.1% |
+
+Geometric mean: −36.9%. With `-tags purego`, CELT encoding takes about 20%
+and decoding about 38% less time than before; SILK and hybrid encoding are
+within noise.
+
+The same workloads in libopus 1.6.1 on the same VM (gcc, CMake build;
+minimum of 24 runs, interleaved with 8 of the branch), as branch time over
+libopus time:
+
+| | C without SIMD | C with SIMD |
+|---|---:|---:|
+| encode, geometric mean | 0.65 | 0.86 |
+| encode silk/mono/12k/c1 | 1.37 | 1.59 |
+| decode, geometric mean | 0.80 | 0.81 |
+
+SILK at complexity 1 is the one workload where libopus is faster. Run to
+run, results on this VM vary by about ±3–6%.
+
+## SIMD Kernels, Phase 7 (2026-12-25)
+
+Branch `claude/lucid-turing-wyhqw8` (on `7d34e5b`) covers what phase 6 left:
+the CELT analysis and band coding, SILK at low complexity and in the rate
+loop, and the synthesis of all decoder modes. Packets, final ranges and PCM
+are unchanged (3000 random codec cells, default and `purego`; 300 cells for
+arm64 under qemu).
+
+Total time of a fixed workload, 48 kHz, minimum of 5 interleaved runs pinned
+to one CPU of a shared Linux VM (Xeon of the Cascade Lake family, AVX2), Go
+1.27.5. The names are those of phase 6; the times are from another VM and
+workload, so compare only within a row:
+
+| Workload | base | branch | change |
+|---|---:|---:|---:|
+| encode celt/stereo/128k/c10 | 46.1 ms | 38.2 ms | −17.2% |
+| encode celt/stereo/64k/c10 | 33.8 ms | 28.1 ms | −16.9% |
+| encode celt/mono/64k/c10 | 23.9 ms | 19.5 ms | −18.5% |
+| encode celt/stereo/128k/c5 | 32.0 ms | 25.2 ms | −21.5% |
+| encode hybrid/mono/24k/c10 | 40.9 ms | 29.7 ms | −27.3% |
+| encode hybrid/stereo/36k/c10 | 37.6 ms | 27.8 ms | −26.1% |
+| encode silk/mono/12k/c10 | 64.4 ms | 39.9 ms | −38.0% |
+| encode silk/mono/12k/c5 | 46.5 ms | 34.3 ms | −26.2% |
+| encode silk/mono/12k/c1 | 31.8 ms | 20.2 ms | −36.5% |
+| encode silk/stereo/20k/c10 | 38.1 ms | 27.7 ms | −27.2% |
+| decode tv01 | 91.5 ms | 72.9 ms | −20.4% |
+| decode tv02 | 20.9 ms | 12.3 ms | −41.3% |
+| decode tv03 | 22.1 ms | 12.4 ms | −43.7% |
+| decode tv04 | 33.0 ms | 16.9 ms | −48.8% |
+| decode tv05 | 59.9 ms | 34.8 ms | −41.9% |
+| decode tv06 | 59.5 ms | 35.4 ms | −40.5% |
+| decode tv07 | 46.5 ms | 36.2 ms | −22.1% |
+| decode tv08 | 46.2 ms | 33.3 ms | −27.9% |
+| decode tv09 | 84.8 ms | 61.9 ms | −27.0% |
+| decode tv10 | 106.2 ms | 74.3 ms | −30.0% |
+| decode tv11 | 58.1 ms | 45.4 ms | −21.9% |
+| decode tv12 | 24.0 ms | 12.9 ms | −46.0% |
+
+Geometric mean: −25.9% for encoding, −35.0% for decoding, −31.0% over all.
+
+With `-tags purego` (4 runs) encoding takes 10% less time (CELT −5%, hybrid
+−9%, SILK −15%) and decoding 20% less; no row is slower. Allocations per
+operation are the same or lower in every `BenchmarkPerf*` workload.
+
+The comparison with libopus was not repeated. No arm64 timings are recorded;
+most kernels of this phase have no NEON version, so arm64 gains what the Go
+code gains.
+
+## SIMD Kernels & Allocation Cleanup, Phase 8 (2026-12-26)
+
+Commits `5aaafea`..`4ed4241` on `dev` (base `0ae1e94`, the merge of PR #57)
+target the remaining post-phase-7 hotspots on amd64, eliminate per-frame heap
+allocations in the SILK/hybrid encoder, and bring 26 phase-7/8 kernels to
+FMA-free ARM64 NEON. Packets, final ranges, and decoded PCM are bit-identical
+to `0ae1e94` across default amd64, `-tags purego`, and arm64 (verified under
+`qemu-aarch64`).
+
+Median of 5 interleaved runs (`-cpu=1`, `-benchtime=400ms` for encode with
+`-benchmem`, `-benchtime=300ms` for official vectors) on a shared Linux VM
+(`Intel(R) Xeon(R) CPU @ 2.00GHz`, AVX2), Go 1.27.4, comparing `0ae1e94`
+(`base`) against `4ed4241` (`dev`):
+
+### Encode (`BenchmarkPerfDefault` and `BenchmarkPerfDefaultComplexity10`)
+
+| Workload | base | dev | time Δ | allocs (base → dev) |
+|---|---:|---:|---:|---:|
+| `encode/celt/mono/96k` | 86.0 µs | 84.6 µs | −1.62% | 1088 B / 8 → 1088 B / 8 |
+| `encode/celt/stereo/128k` | 118.6 µs | 118.7 µs | +0.11% | 1592 B / 9 → 1593 B / 9 |
+| `encode/hybrid/mono/24k` | 191.5 µs | 183.7 µs | −4.08% | 2587 B / 32 → 128 B / 3 |
+| `encode/hybrid/stereo/36k` | 550.9 µs | 505.2 µs | −8.30% | 22434 B / 87 → 418 B / 3 |
+| `encode/silk/mono/12k` | 323.8 µs | 315.2 µs | −2.67% | 3684 B / 58 → 194 B / 4 |
+| `encode/silk/stereo/12k` | 349.1 µs | 337.4 µs | −3.36% | 3656 B / 57 → 210 B / 4 |
+| `c10 encode/hybrid/mono/24k` | 239.9 µs | 225.5 µs | −6.00% | 2623 B / 32 → 167 B / 3 |
+| `c10 encode/hybrid/stereo/36k` | 627.4 µs | 594.1 µs | −5.30% | 22581 B / 88 → 533 B / 3 |
+| `c10 encode/silk/mono/12k` | 384.8 µs | 354.4 µs | −7.90% | 3648 B / 56 → 231 B / 4 |
+| `c10 encode/silk/stereo/12k` | 430.9 µs | 409.5 µs | −4.95% | 3777 B / 58 → 272 B / 4 |
+
+### Decode (`BenchmarkDecodeOfficialVectors`)
+
+| Vector | base | dev | change |
+|---|---:|---:|---:|
+| `tv01` | 130.9 ms | 122.3 ms | −6.53% |
+| `tv02` | 21.7 ms | 17.7 ms | −18.42% |
+| `tv03` | 20.8 ms | 18.0 ms | −13.39% |
+| `tv04` | 28.1 ms | 24.5 ms | −12.66% |
+| `tv05` | 59.2 ms | 53.1 ms | −10.30% |
+| `tv06` | 59.2 ms | 55.5 ms | −6.24% |
+| `tv07` | 61.0 ms | 60.7 ms | −0.35% |
+| `tv08` | 57.9 ms | 57.2 ms | −1.15% |
+| `tv09` | 106.7 ms | 111.2 ms | +4.26%* |
+| `tv10` | 128.4 ms | 124.6 ms | −2.94% |
+| `tv11` | 78.7 ms | 76.6 ms | −2.70% |
+| `tv12` | 22.1 ms | 20.7 ms | −6.32% |
+
+\* Shared-VM jitter: an 8-round interleaved follow-up on `tv07`–`tv09` measured
+`tv09` min 106.3 ms → 105.3 ms (−0.91%, median +1.58%), `tv08` min −2.56%, and
+`tv07` min −1.57%.
+
+Geometric mean over `0ae1e94`: −3.36% for `BenchmarkPerfDefault`, −6.05% for
+`BenchmarkPerfDefaultComplexity10` (−4.44% across all 10 encode rows), −6.60%
+for `BenchmarkDecodeOfficialVectors`, and −5.62% overall (22 rows). No native
+arm64 hardware timings are recorded; all 26 new NEON kernels were verified
+bit-exact under `qemu-aarch64`.
+
+## SIMD Kernels, Phase 9 (2026-12-27)
+
+Three follow-up commits on `dev` (`37a58f3`..`095f2ad`, base `ce99508`)
+target CELT PVQ decode and block ordering without changing packets, final
+ranges or decoded PCM:
+
+- `37a58f3`: `pvqV` reads the dense PVQ codebook-size tables
+  (`pvqURows`, `pvqUWide`, `pvqUTable`) before the recursive fallback.
+- `797fe12`: `cwrsiRows` unpacks `n == 4, k <= 8` bands directly from
+  `pvqQuads` and skips the `kernels.CWRSI` call for small bands.
+- `095f2ad`: adds `kernels.Interleave` (SSE2 on amd64 for stride 2 and
+  strides divisible by 4; generic loop elsewhere) and uses it with
+  `kernels.Deinterleave` in `deinterleaveHadamard`/`interleaveHadamard`
+  when `hadamard == 0`.
+
+Kernel benchmark (`BenchmarkInterleave`/`BenchmarkDeinterleave`, min of 3
+runs, `-cpu=1`, 960 samples, i7-11700):
+
+| stride | Interleave SSE2 | Interleave generic | Deinterleave SSE2 | Deinterleave generic |
+|---:|---:|---:|---:|---:|
+| 2 | 105.2 ns | 1532 ns | 134.2 ns | 563.6 ns |
+| 4 | 143.4 ns | 1103 ns | 145.1 ns | 607.1 ns |
+| 8 | 176.5 ns | 1024 ns | 127.9 ns | 1207 ns |
+
+End-to-end interleaved A/B of `BenchmarkPerfDefault` and
+`BenchmarkDecodeOfficialVectors` on the shared Windows host could not
+resolve the small expected gains: identical binaries differed by 1-5%
+across runs, so no end-to-end percentage is claimed. Verification:
+`go test -count=1 ./...`, `-tags purego`, race subset, 10 s fuzzing of
+`FuzzKernelsFloat`/`FuzzKernelsFixed`, `go vet` (default/`purego`,
+amd64/arm64), Go 1.24.11 builds, and the FMA scans all pass. No
+`qemu-aarch64` was available; the arm64 path of the new code is the
+generic-Go fallback.

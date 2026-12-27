@@ -26,9 +26,9 @@ func TestFloatToInt16MatchesLibopusFloat2Int16(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			dst := []int16{123}
-			floatToInt16(dst, []float64{tc.lsb / 32768})
+			float32ToInt16(dst, []float32{float32(tc.lsb / 32768)})
 			if dst[0] != tc.want {
-				t.Fatalf("floatToInt16(%g LSB) = %d, want %d", tc.lsb, dst[0], tc.want)
+				t.Fatalf("float32ToInt16(%g LSB) = %d, want %d", tc.lsb, dst[0], tc.want)
 			}
 		})
 	}

@@ -243,3 +243,62 @@ r5block:
 	SUBS $1, R2
 	BNE  r5group
 	RET
+
+// func fftFirst4NEON(f *float32, groups int)
+TEXT ·fftFirst4NEON(SB), NOSPLIT, $0-16
+	MOVD f+0(FP), R0
+	MOVD groups+8(FP), R1
+	VEOR V7.B16, V7.B16, V7.B16
+	MOVD $0x8000000000000000, R2
+	VMOV R2, V7.D[1]             // signs of (im, -re) in the second value
+	MOVD $-1, R2
+	VEOR V6.B16, V6.B16, V6.B16
+	VMOV R2, V6.D[1]
+
+first4:
+	VLD1   (R0), [V0.S4, V1.S4]
+	VFADD  V1.S4, V0.S4, V2.S4   // a0+a2, a1+a3
+	VFSUB  V1.S4, V0.S4, V3.S4   // a0-a2, a1-a3
+	VZIP1  V3.D2, V2.D2, V0.D2
+	VZIP2  V3.D2, V2.D2, V1.D2
+	VREV64 V1.S4, V4.S4
+	VBIT   V6.B16, V4.B16, V1.B16
+	VEOR   V7.B16, V1.B16, V1.B16 // a1+a3, (im, -re) of a1-a3
+	VFADD  V1.S4, V0.S4, V2.S4
+	VFSUB  V1.S4, V0.S4, V3.S4
+	VST1.P [V2.S4, V3.S4], 32(R0)
+	SUBS   $1, R1
+	BNE    first4
+	RET
+
+// func fftRadix2NEON(f *float32, groups int)
+TEXT ·fftRadix2NEON(SB), NOSPLIT, $0-16
+	MOVD f+0(FP), R0
+	MOVD groups+8(FP), R1
+	MOVD $0x8000000000000000, R2
+	VDUP R2, V7.D2
+	MOVD $0x3f3504f3, R2         // float32(0.7071067812)
+	VDUP R2, V6.S4
+
+radix2:
+	VLD1   (R0), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VREV64 V2.S4, V4.S4
+	VEOR   V7.B16, V4.B16, V4.B16
+	VFADD  V4.S4, V2.S4, V4.S4    // (re+im, im-re)
+	VFMUL  V6.S4, V4.S4, V4.S4
+	VMOV   V4.D[1], V2.D[1]       // b0 u1*tw
+	VREV64 V3.S4, V5.S4
+	VEOR   V7.B16, V5.B16, V5.B16 // w = (im, -re)
+	VFADD  V5.S4, V3.S4, V4.S4
+	VREV64 V4.S4, V4.S4
+	VEOR   V7.B16, V4.B16, V4.B16 // (im-re, -(re+im))
+	VFMUL  V6.S4, V4.S4, V4.S4
+	VMOV   V4.D[1], V5.D[1]       // w2 u3*tw
+	VFADD  V2.S4, V0.S4, V16.S4
+	VFADD  V5.S4, V1.S4, V17.S4
+	VFSUB  V2.S4, V0.S4, V18.S4
+	VFSUB  V5.S4, V1.S4, V19.S4
+	VST1.P [V16.S4, V17.S4, V18.S4, V19.S4], 64(R0)
+	SUBS   $1, R1
+	BNE    radix2
+	RET

@@ -55,13 +55,16 @@ func randomInt16s(r *rand.Rand, n int, extreme bool) []int16 {
 func TestFIR8InterpMatchesReference(t *testing.T) {
 	withPaths(t, func(t *testing.T) {
 		r := rand.New(rand.NewSource(10))
-		steps := []int32{10923, 16384, 21846, 32768, 43690, 49152, 65535, 65536, 7, 1 << 17, 98304}
+		steps := []int32{10923, 16384, 21846, 32768, 43690, 43691, 49152, 65535, 65536, 7, 1 << 17, 98304}
 		for trial := 0; trial < 3000; trial++ {
 			extreme := trial%3 == 0
 			table := randomFIR8Table(r, extreme)
 			idxInc := steps[r.Intn(len(steps))]
 			start := int32(r.Intn(1 << 18))
-			n := r.Intn(70)
+			n := r.Intn(200)
+			if trial%2 == 0 {
+				start &^= 0xFFFF // as the resampler does; most ratios are periodic then
+			}
 			last := start + int32(max(n-1, 0))*idxInc
 			buf := randomInt16s(r, int(last>>16)+8, extreme)
 			want := make([]int16, n)
@@ -121,6 +124,11 @@ func BenchmarkFIR8Interp(b *testing.B) {
 	n := 480
 	buf := randomInt16s(r, 2*160+8+8, false)
 	dst := make([]int16, n)
+	b.Run("aperiodic/"+Features(), func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			FIR8Interp(dst, buf, table, 0, idxInc-100)
+		}
+	})
 	b.Run("generic", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			fir8Reference(dst, buf, table, 0, idxInc)

@@ -40,13 +40,35 @@ type stereoLRToMSResult struct {
 	midSideRates [2]int32
 }
 
+// stereoLRToMSScratch holds reusable working buffers for lrToMSInto.
+type stereoLRToMSScratch struct {
+	mid, side      []int16
+	lpMid, hpMid   []int16
+	lpSide, hpSide []int16
+	out            []int16
+}
+
+func growInt16Slice(buf []int16, n int) []int16 {
+	if cap(buf) < n {
+		return make([]int16, n)
+	}
+	return buf[:n]
+}
+
 // lrToMS ports silk_stereo_LR_to_MS. left and right are this frame's
 // samples as they sit at inputBuf + 2 (after the resampler); totalRateBps is
 // the packet's TargetRate_bps, prevSpeechActQ8 the mid channel's previous
 // speech activity, toMono the last-frame-before-mono flag.
 func (s *stereoEncState) lrToMS(left, right []int16, fsKHz, frameLength int, totalRateBps int32, prevSpeechActQ8 int, toMono bool) stereoLRToMSResult {
-	mid := make([]int16, frameLength+2)
-	side := make([]int16, frameLength+2)
+	var sc stereoLRToMSScratch
+	return s.lrToMSInto(&sc, left, right, fsKHz, frameLength, totalRateBps, prevSpeechActQ8, toMono)
+}
+
+func (s *stereoEncState) lrToMSInto(sc *stereoLRToMSScratch, left, right []int16, fsKHz, frameLength int, totalRateBps int32, prevSpeechActQ8 int, toMono bool) stereoLRToMSResult {
+	sc.mid = growInt16Slice(sc.mid, frameLength+2)
+	sc.side = growInt16Slice(sc.side, frameLength+2)
+	mid := sc.mid
+	side := sc.side
 	// Convert to basic mid/side signals (x1[n-2], x2[n-2] for n >= 2; the
 	// two leading samples are replaced by the buffered state below).
 	for n := 2; n < frameLength+2; n++ {
@@ -62,10 +84,11 @@ func (s *stereoEncState) lrToMS(left, right []int16, fsKHz, frameLength int, tot
 	s.sSide[0], s.sSide[1] = side[frameLength], side[frameLength+1]
 
 	// LP and HP filter mid and side signals
-	lpMid := make([]int16, frameLength)
-	hpMid := make([]int16, frameLength)
-	lpSide := make([]int16, frameLength)
-	hpSide := make([]int16, frameLength)
+	sc.lpMid = growInt16Slice(sc.lpMid, frameLength)
+	sc.hpMid = growInt16Slice(sc.hpMid, frameLength)
+	sc.lpSide = growInt16Slice(sc.lpSide, frameLength)
+	sc.hpSide = growInt16Slice(sc.hpSide, frameLength)
+	lpMid, hpMid, lpSide, hpSide := sc.lpMid, sc.hpMid, sc.lpSide, sc.hpSide
 	for n := 0; n < frameLength; n++ {
 		sum := silkRShiftRound(int64(int32(mid[n])+int32(mid[n+2])+int32(mid[n+1])<<1), 2)
 		lpMid[n] = int16(sum)
@@ -188,7 +211,8 @@ func (s *stereoEncState) lrToMS(left, right []int16, fsKHz, frameLength int, tot
 	}
 
 	// Interpolate predictors and subtract prediction from side channel
-	out := make([]int16, frameLength)
+	sc.out = growInt16Slice(sc.out, frameLength)
+	out := sc.out
 	pred0Q13 := -int32(s.predPrevQ13[0])
 	pred1Q13 := -int32(s.predPrevQ13[1])
 	wQ24 := int32(s.widthPrevQ14) << 10

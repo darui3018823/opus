@@ -88,8 +88,12 @@ func (e *Encoder) findLTP(res []float64, frameStart int, lags []int, subfrLen in
 }
 
 func silkFindLTPFLP(res []float64, frameStart int, lags []int, subfrLen, nbSubfr int) ([][ltpOrder * ltpOrder]float64, [][ltpOrder]float64) {
-	XX := make([][ltpOrder * ltpOrder]float64, nbSubfr)
-	xX := make([][ltpOrder]float64, nbSubfr)
+	return silkFindLTPFLPInto(make([][ltpOrder * ltpOrder]float64, nbSubfr), make([][ltpOrder]float64, nbSubfr), res, frameStart, lags, subfrLen, nbSubfr)
+}
+
+func silkFindLTPFLPInto(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float64, res []float64, frameStart int, lags []int, subfrLen, nbSubfr int) ([][ltpOrder * ltpOrder]float64, [][ltpOrder]float64) {
+	XX = XX[:nbSubfr]
+	xX = xX[:nbSubfr]
 	const ltpCorrInvMaxHalf = float64(float32(ltpCorrInvMax) * 0.5)
 	// The residual is read as silk_float many times over; round it once.
 	var resBuf [lpcAnalysisF32Max]float32
@@ -225,6 +229,10 @@ func silkVQWMatEC(xxQ17 *[ltpOrder * ltpOrder]int32, xXQ17 *[ltpOrder]int32, per
 // indices. It returns those, the updated cumulative log gain, and the LTP
 // prediction gain in dB (Q7 value scaled by 1/128 as a float32).
 func silkQuantLTPGains(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float64, subfrLen, nbSubfr int, sumLogGainQ7 int32) (perIdx int, gainIndices []int, newSumLogGainQ7 int32, predGainDB float64) {
+	return silkQuantLTPGainsInto(make([]int, nbSubfr), XX, xX, subfrLen, nbSubfr, sumLogGainQ7)
+}
+
+func silkQuantLTPGainsInto(gainIndices []int, XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float64, subfrLen, nbSubfr int, sumLogGainQ7 int32) (perIdx int, _ []int, newSumLogGainQ7 int32, predGainDB float64) {
 	var xxBuf [silkMaxNbSubfr][ltpOrder * ltpOrder]int32
 	var xXBuf [silkMaxNbSubfr][ltpOrder]int32
 	var tempBuf [silkMaxNbSubfr]int
@@ -251,7 +259,7 @@ func silkQuantLTPGains(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float64
 	minRateDistQ7 := int32(math.MaxInt32)
 	bestSumLogGainQ7 := int32(0)
 	var resNrgQ15 int32
-	gainIndices = make([]int, nbSubfr)
+	gainIndices = gainIndices[:nbSubfr]
 	for k := 0; k < 3; k++ {
 		resNrgQ15Tmp := int32(0)
 		rateDistQ7 := int32(0)
@@ -317,18 +325,15 @@ func (e *Encoder) selectLTPGainsVQWithGain(signal []float64, lpcQ12 []int16, pit
 		} else {
 			res, frameStart = e.lpcResidualInt16Domain(signal, lpcQ12)
 		}
-		XX, xX := e.findLTP(res, frameStart, pitchLags, subfrLen)
-		var r frameLTPResult
+		r := &e.curLTPBuf
 		r.sumLogGainIn = e.ltpSumLogGainQ7
-		r.XX, r.xX = XX, xX
-		r.perIdx, r.gainIndices, r.sumLogGainQ7, r.predGainDB = silkQuantLTPGains(XX, xX, subfrLen, e.nSubframes, e.ltpSumLogGainQ7)
-		r.ltpCoeffsQ14 = ltpCoeffsForPerSubframe(r.perIdx, r.gainIndices)
-		e.curLTP = &r
+		r.XX, r.xX = silkFindLTPFLPInto(r.xxBuf[:], r.xXBuf[:], res, frameStart, pitchLags, subfrLen, e.nSubframes)
+		r.perIdx, r.gainIndices, r.sumLogGainQ7, r.predGainDB = silkQuantLTPGainsInto(r.gainIdxBuf[:], r.XX, r.xX, subfrLen, e.nSubframes, e.ltpSumLogGainQ7)
+		r.ltpCoeffsQ14 = ltpCoeffsForPerSubframeInto(r.coeffsBuf[:], r.perIdx, r.gainIndices)
+		e.curLTP = r
 	}
 	e.ltpSumLogGainQ7 = e.curLTP.sumLogGainQ7
-	coeffs := make([][5]int16, len(e.curLTP.ltpCoeffsQ14))
-	copy(coeffs, e.curLTP.ltpCoeffsQ14)
-	return e.curLTP.perIdx, append([]int(nil), e.curLTP.gainIndices...), coeffs, e.curLTP.predGainDB
+	return e.curLTP.perIdx, e.curLTP.gainIndices, e.curLTP.ltpCoeffsQ14, e.curLTP.predGainDB
 }
 
 // frameLTPResult caches one frame's LTP quantization.
@@ -342,6 +347,11 @@ type frameLTPResult struct {
 	sumLogGainIn int32
 	XX           [][ltpOrder * ltpOrder]float64
 	xX           [][ltpOrder]float64
+	// Fixed backing arrays for the slices above (at most silkMaxNBSubframes subframes).
+	gainIdxBuf [silkMaxNBSubframes]int
+	coeffsBuf  [silkMaxNBSubframes][5]int16
+	xxBuf      [silkMaxNBSubframes][ltpOrder * ltpOrder]float64
+	xXBuf      [silkMaxNBSubframes][ltpOrder]float64
 }
 
 // LTPInputsTrace returns the last frame's LTP quantiser inputs: the
@@ -372,8 +382,12 @@ func (e *Encoder) selectLTPGainsVQ(signal []float64, lpcQ12 []int16, pitchLags [
 // ltpCoeffsForPerSubframe builds the Q14 taps from a per-subframe set of gain
 // indices within one periodicity codebook.
 func ltpCoeffsForPerSubframe(perIdx int, gainIndices []int) [][5]int16 {
+	return ltpCoeffsForPerSubframeInto(make([][5]int16, len(gainIndices)), perIdx, gainIndices)
+}
+
+func ltpCoeffsForPerSubframeInto(out [][5]int16, perIdx int, gainIndices []int) [][5]int16 {
 	cb := ltpGainCodebook(perIdx)
-	out := make([][5]int16, len(gainIndices))
+	out = out[:len(gainIndices)]
 	for sf, idx := range gainIndices {
 		if idx < 0 || idx >= len(cb) {
 			idx = 0

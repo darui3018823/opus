@@ -36,7 +36,7 @@ func TestICWRSRoundtrip(t *testing.T) {
 			// Sanity: ||y||_1 == k.
 			s := 0
 			for _, e := range y {
-				s += abs(e)
+				s += abs(int(e))
 			}
 			if s != c.k {
 				t.Fatalf("n=%d k=%d idx=%d: sum|y|=%d != k", c.n, c.k, idx, s)
@@ -86,13 +86,17 @@ func TestAlgQuantUnquantRoundtrip(t *testing.T) {
 
 			enc := entcode.NewEncoder(256)
 			gain := 1.0
-			maskEnc := algQuant(Xenc, c.n, c.k, c.spread, c.b, enc, gain, nil)
+			ctx := &bandCtx{spread: c.spread, enc: enc, resynth: true, qs: new(quantAllBandsScratch)}
+			maskEnc := algQuant(ctx, Xenc, c.n, c.k, c.b, gain)
+			ctx.rot.flush()
 			enc.Flush()
 			data := enc.Bytes()
 
 			Xdec := make([]float32, c.n)
 			dec := entcode.NewDecoder(data)
-			maskDec := algUnquant(Xdec, c.n, c.k, c.spread, c.b, dec, gain)
+			bd := &bandDecoder{dec: dec, spread: c.spread, qs: new(quantAllBandsScratch)}
+			maskDec := algUnquant(bd, Xdec, c.k, c.b, float32(gain))
+			bd.rot.flush()
 
 			if maskEnc != maskDec {
 				t.Fatalf("cfg%d trial%d (n=%d k=%d B=%d): collapse mask enc=%d dec=%d",
@@ -128,11 +132,11 @@ func TestOpPVQSearchPulseCount(t *testing.T) {
 			for i := range X {
 				X[i] = float32(rng.NormFloat64())
 			}
-			iy := make([]int, n)
+			iy := make([]int32, n)
 			opPVQSearch(X, iy, k, n)
 			s := 0
 			for _, v := range iy {
-				s += abs(v)
+				s += abs(int(v))
 			}
 			if s != k {
 				t.Fatalf("n=%d k=%d: search produced %d pulses", n, k, s)

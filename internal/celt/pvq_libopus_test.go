@@ -20,9 +20,9 @@ func TestCwrsiLibopusCollapseMasks(t *testing.T) {
 			sum := 0
 			for _, v := range y {
 				if v < 0 {
-					sum -= v
+					sum -= int(v)
 				} else {
-					sum += v
+					sum += int(v)
 				}
 			}
 			if sum != tt.k {
@@ -41,7 +41,7 @@ func TestCwrsiLibopusNearUint32Boundary(t *testing.T) {
 		k     = 9
 		index = uint32(2779010792)
 	)
-	want := []int{0, 0, -1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, -1, 0, 0, -1, 1, 0, 0}
+	want := []int32{0, 0, -1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, -1, 0, 0, -1, 1, 0, 0}
 	got := cwrsiLibopus(n, k, index)
 	for i := range want {
 		if got[i] != want[i] {

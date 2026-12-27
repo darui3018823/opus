@@ -34,6 +34,33 @@ c32loop:
 	BNE     c32loop
 	RET
 
+// func f64toI16NEON(dst *int16, src *float64, scale float32, blocks int)
+TEXT ·f64toI16NEON(SB), NOSPLIT, $0-32
+	MOVD  dst+0(FP), R0
+	MOVD  src+8(FP), R1
+	FMOVS scale+16(FP), F16
+	MOVD  blocks+24(FP), R2
+	VDUP  V16.S[0], V16.S4
+
+toint16:
+	VLD1.P   64(R1), [V0.D2, V1.D2, V2.D2, V3.D2]
+	VFCVTN   V0.D2, V0.S2
+	VFCVTN   V2.D2, V2.S2
+	VFCVTN2  V1.D2, V0.S4
+	VFCVTN2  V3.D2, V2.S4
+	VFMUL    V16.S4, V0.S4, V0.S4
+	VFMUL    V16.S4, V2.S4, V2.S4
+	VFRINTN  V0.S4, V0.S4
+	VFRINTN  V2.S4, V2.S4
+	VFCVTZS  V0.S4, V0.S4
+	VFCVTZS  V2.S4, V2.S4
+	VSQXTN   V0.S4, V0.H4
+	VSQXTN2  V2.S4, V0.H8
+	VST1.P   [V0.H8], 16(R0)
+	SUBS     $1, R2
+	BNE      toint16
+	RET
+
 // func float32ToInt16NEON(dst *int16, src *float32, blocks int)
 // Eight samples per pass: scale, clamp with compare masks so NaN goes to
 // -32768 as in the scalar !(x > -32768) test (FMAX/FMIN would keep NaN),

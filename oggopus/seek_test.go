@@ -435,3 +435,50 @@ func TestReaderSeekPCMContinuedPageBeforeTrimmedEOS(t *testing.T) {
 			firstPlayableDiscard, lastDiscardEnd, playable, wantPlayable)
 	}
 }
+
+func TestReaderSeekPCMValidatesEmptyEOSGranule(t *testing.T) {
+	var buf bytes.Buffer
+	headBytes, err := (Head{Version: 1, Channels: 1}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagsBytes, err := (Tags{Vendor: "test"}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := NewPacketWriter(&buf, 1)
+	if err := pw.WritePacket(headBytes, PacketWriteOptions{GranulePosition: 0, Flush: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.WritePacket(tagsBytes, PacketWriteOptions{GranulePosition: 0, Flush: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.WritePacket([]byte{0xf8, 0x01, 0x02}, PacketWriteOptions{GranulePosition: 960, Flush: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WritePage(&buf, Page{
+		Version:         StreamVersion,
+		HeaderType:      HeaderEOS,
+		GranulePosition: 5000, // invalid: does not match previous audio page granule 960
+		Serial:          1,
+		Sequence:        3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SeekPCM(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.NextPacket(); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := r.NextPacket(); !errors.Is(err, ErrInvalidOpusStream) {
+			t.Fatalf("attempt %d after SeekPCM(0): got %v, want ErrInvalidOpusStream", attempt, err)
+		}
+	}
+}

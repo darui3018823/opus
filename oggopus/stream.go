@@ -165,13 +165,10 @@ func (r *Reader) validateLogicalEOS() error {
 		r.haveAudioGranule = true
 		r.packets.haveSkippedGranule = false
 	}
-	if r.haveLinkEnd {
-		return nil
-	}
 	if !r.haveAudioGranule || r.packets.eosGranule != r.previousPageGranule {
 		return fmt.Errorf("%w: empty EOS granule %d, want %d", ErrInvalidOpusStream, r.packets.eosGranule, r.previousPageGranule)
 	}
-	if r.seeker != nil {
+	if !r.haveLinkEnd && r.seeker != nil {
 		offset, err := r.seeker.Seek(0, io.SeekCurrent)
 		if err != nil {
 			return err

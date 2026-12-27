@@ -42,8 +42,9 @@ func TestChaosEncoderCTLOracle(t *testing.T) {
 	fails := 0
 	// Seeds that once differed: prediction disabled across a SILK rate
 	// switch inside a packet (639, 1462), and the temporal VBR state after a
-	// silent frame that looked transient (1392).
-	for _, s := range []int64{639, 1392, 1462} {
+	// silent frame that looked transient (1392), and the Opus layer's voice
+	// activity across a SILK re-initialisation at 6 kb/s CBR (2258, 3537).
+	for _, s := range []int64{639, 1392, 1462, 2258, 3537} {
 		if msg := chaosRun(t, s, 60); msg != "" {
 			fails++
 			t.Errorf("seed %d: %s", s, msg)

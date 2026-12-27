@@ -2480,8 +2480,18 @@ func (e *Encoder) LastStreamSNRVBR() bool {
 // after a reset.
 func (e *Encoder) SetReducedDependency(on bool) { e.reducedDependency = on }
 
-// ReducedDependency reports the SetReducedDependency setting.
-func (e *Encoder) ReducedDependency() bool { return e.reducedDependency }
+// CarryCallSettings copies the settings that are silk_Encode arguments in
+// libopus (activity, encControl->useDTX and reducedDependency) from the
+// encoder that e replaces. They were set for the packet being coded, so a
+// re-initialisation in the middle of it must not lose them.
+func (e *Encoder) CarryCallSettings(src *Encoder) {
+	e.SetReducedDependency(src.reducedDependency)
+	e.SetDTX(src.useDTX)
+	e.SetOpusActivity(VADActivity)
+	if src.opusNoActivity {
+		e.SetOpusActivity(VADNoActivity)
+	}
+}
 
 // SetHybridMode marks subsequent frames as the SILK low band of a hybrid packet
 // (see hybridMode). The hybrid encoder sets it before encoding and clears it

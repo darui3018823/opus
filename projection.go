@@ -279,9 +279,9 @@ func (e *ProjectionEncoder) Encode(pcm []int16, frameSize int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	required := frameSize * e.channels
-	if len(pcm) < required {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
+	required, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 	floatPCM := msScratch(&e.inputBuf, required)
 	for i := range floatPCM {
@@ -300,9 +300,9 @@ func (e *ProjectionEncoder) Encode24(pcm []int32, frameSize int) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	required := frameSize * e.channels
-	if len(pcm) < required {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
+	required, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 	floatPCM := msScratch(&e.inputBuf, required)
 	for i := range floatPCM {
@@ -317,9 +317,9 @@ func (e *ProjectionEncoder) EncodeFloat32(pcm []float32, frameSize int) ([]byte,
 	if err != nil {
 		return nil, err
 	}
-	required := frameSize * e.channels
-	if len(pcm) < required {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
+	required, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 	floatPCM := msScratch(&e.inputBuf, required)
 	for i := range floatPCM {
@@ -334,9 +334,9 @@ func (e *ProjectionEncoder) EncodeFloat(pcm []float64, frameSize int) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	required := frameSize * e.channels
-	if len(pcm) < required {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
+	required, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 	return e.encodeFloatSelected(pcm[:required], frameSize, selectedFrameSize, 24, false)
 }

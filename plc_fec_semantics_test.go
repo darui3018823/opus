@@ -2,6 +2,7 @@ package opus
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -318,5 +319,37 @@ func TestDecoderPitchUnits(t *testing.T) {
 	}
 	if got, want := dec.Pitch(), dec.Pitch48kHz()*rate/48000; got != want {
 		t.Fatalf("Pitch()=%d, want Pitch48kHz()*rate/48000=%d", got, want)
+	}
+}
+
+func TestDecodePLCFECFrameSizeOverflowReturnsBadArg(t *testing.T) {
+	dec, err := NewDecoder(48000, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overflow := (math.MaxInt / 120) * 120
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"DecodePLC", func() error { _, err := dec.DecodePLC(nil, overflow); return err }},
+		{"DecodePLC24", func() error { _, err := dec.DecodePLC24(nil, overflow); return err }},
+		{"DecodePLCFloat32", func() error { _, err := dec.DecodePLCFloat32(overflow); return err }},
+		{"DecodePLCFloat", func() error { _, err := dec.DecodePLCFloat(overflow); return err }},
+		{"DecodeFECWithDuration", func() error { _, err := dec.DecodeFECWithDuration(nil, nil, overflow); return err }},
+		{"DecodeFEC24", func() error { _, err := dec.DecodeFEC24(nil, nil, overflow); return err }},
+		{"DecodeFECFloat32", func() error { _, err := dec.DecodeFECFloat32(nil, overflow); return err }},
+		{"DecodeFECFloat", func() error { _, err := dec.DecodeFECFloat(nil, overflow); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("unexpected panic: %v", r)
+				}
+			}()
+			if err := tc.call(); !errors.Is(err, ErrBadArg) {
+				t.Fatalf("got err=%v, want ErrBadArg", err)
+			}
+		})
 	}
 }

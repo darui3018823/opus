@@ -331,6 +331,9 @@ func TestNSQDelDecAnyState(t *testing.T) {
 				a.PredQ15[j][k], a.ShapeQ14[j][k] = word(), word()
 			}
 			a.Path[0][k], a.Path[1][k] = r.Uint64()&(1<<NSQDelay-1), 0
+			if states > 2 {
+				a.Path[1][k] = r.Uint64() & (1<<NSQDelay - 1)
+			}
 		}
 		words := func(n int) []int32 {
 			s := make([]int32, n)

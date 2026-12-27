@@ -799,7 +799,8 @@ or the build. On amd64 (without the `purego` tag):
   lag its own SSE or AVX lane, with MULPS/ADDPS and no FMA. AVX is chosen
   at init from CPUID and XCR0.
 - `FIR8Interp` (the SILK IIR/FIR resampler's 8-tap interpolation) uses SSE2
-  PMADDWD; the int32 sums wrap like the scalar code.
+  PMADDWD and AVX2 periodic kernels on amd64, and NEON (including periodic
+  48 kHz upsampling kernels) on arm64; the int32 sums wrap like the scalar code.
 - `WarpedAR4`, `LPC4` and `NSQCand4` (the SILK delayed-decision
   quantizer, two or more states) run the warped AR noise-shaping filter, the
   short-term prediction and the residual/candidate step for all states at
@@ -834,7 +835,10 @@ or the build. On amd64 (without the `purego` tag):
   loop when a filter state nears the range where int32 arithmetic would wrap;
   the NEON version wraps like the reference and has no such limit;
   `NLSFSearch`, `LagProducts`, `LagProducts64`, `LPCResidual32`,
-  `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis.
+  `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis,
+  `InnerProductF32`, `EnergyF32`, `NLSFVQErrors` and `VQWMatScores` its sums
+  and codebook searches, and `BiquadMono` the mono input filter.
+  `ResamplerAR2` and `LPCInversePredGainQ12` have a kernel on arm64 only.
 - CELT decoder and output: `Haar`, `StereoMerge`, `Scale`, `ScaleInt32`,
   `TDACWindow`, `Int16ToFloat32`, `InterleaveInt16` and `WithinUnit`.
 - PVQ band order and codebook search: `Deinterleave` (amd64 SSE2 and arm64
@@ -850,9 +854,10 @@ or the build. On amd64 (without the `purego` tag):
 - CELT encoder input (amd64 only): `PreEmphasis`, `PreEmphasisStereo`,
   `DCRejectStereo`, `BiquadStereo`, `StereoEnergies`, `Gain64`, `MDCTFold`
   and `TransientForward`.
-- SILK, amd64 only: `NSQPlain` (the quantizer of complexity 0 and 1),
-  `ScaleQ16`, `ScaleInt16Q16`, and in the decoder `LPCSynth`, `LTPSynth`,
-  `GainToInt16`, `SilkExcitation`, `StereoMSToLR` and `Up2HQ`.
+- SILK: `ScaleQ16`, `ScaleInt16Q16`, and in the decoder `LPCSynth`,
+  `LTPSynth`, `GainToInt16`, `SilkExcitation`, `StereoMSToLR`, `Up2HQ` and
+  `Up2HQ2` have both amd64 (AVX/AVX2) and arm64 (NEON / integer assembly)
+  versions; `NSQPlain` (the quantizer of complexity 0 and 1) is amd64 only.
 - CELT decoder, amd64 only: `Deemphasis2` filters four segments of a stereo
   frame at once and repeats those whose guessed start state was not exact;
   `Exp2s` serves the band energies, `FIR24` and `IIR24` the loss
@@ -860,8 +865,7 @@ or the build. On amd64 (without the `purego` tag):
 
 On arm64 built with Go 1.27 or later (the module's toolchain), the
 kernels have NEON versions with the same contract, apart from those marked
-amd64 only, `DotEstimate32`, `StereoAbsEstimate`, `Burg`,
-`DownmixClamp`, `MaxAbs64`, `EnergyEstimate64` and the load and store of
+amd64 only, `DotEstimate32`, `StereoAbsEstimate`, `DownmixClamp`, `MaxAbs64`, `EnergyEstimate64` and the load and store of
 `PVQSearch`; arm64 with Go 1.24 to
 1.26, other architectures and `-tags purego` builds use the references. The
 SILK decoder's short-term prediction (`silkLPCPredictQ10`) sums its

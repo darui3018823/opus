@@ -82,6 +82,13 @@ func biquadRes(in []float64, bQ28 [3]int32, aQ28 [2]int32, s []float32, out []fl
 	b0 := float32(bQ28[0]) * scale
 	b1 := float32(bQ28[1]) * scale
 	b2 := float32(bQ28[2]) * scale
+	if offset == 0 && stride == 1 {
+		var state [2]float32
+		state[0], state[1] = s[0], s[1]
+		kernels.BiquadMono(out[:n], in[:n], [3]float32{b0, b1, b2}, [2]float32{a0, a1}, hpVerySmall, &state)
+		s[0], s[1] = state[0], state[1]
+		return
+	}
 	s0, s1 := s[0], s[1]
 	for k := 0; k < n; k++ {
 		i := offset + k*stride

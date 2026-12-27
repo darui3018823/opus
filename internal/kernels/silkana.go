@@ -172,3 +172,25 @@ func (b *Burg) Step(n int) {
 		}
 	}
 }
+
+// ResamplerAR2 runs silk_resampler_private_AR2 over in, writing Q8 outputs to
+// outQ8 and updating the two-element IIR state s in place.
+func ResamplerAR2(outQ8 []int32, in []int16, s *[2]int32, a0, a1 int16) {
+	if len(in) == 0 {
+		return
+	}
+	outQ8 = outQ8[:len(in)]
+	if resamplerAR2Arch(outQ8, in, s, a0, a1) {
+		return
+	}
+	ca0, ca1 := int64(a0), int64(a1)
+	s0, s1 := s[0], s[1]
+	for k, v := range in {
+		out32 := s0 + int32(v)<<8
+		outQ8[k] = out32
+		x := int64(out32 << 2)
+		s0 = s1 + int32((x*ca0)>>16)
+		s1 = int32((x * ca1) >> 16)
+	}
+	s[0], s[1] = s0, s1
+}

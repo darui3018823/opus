@@ -1004,3 +1004,39 @@ choice of the state to replace without branches, all of the quantizer in
 integer instructions (195 cycles; the instruction count is the limit, as
 cutting the dependencies between samples changed nothing), an unrolled filter
 loop, and independent work moved before the filter.
+
+## ARM64: SILK Analysis and Decoder Kernels (2026-12-27)
+
+After the section above, the rest of the SILK encoder's analysis and the SILK
+decoder got NEON kernels. Same machine type, tracks and libopus builds, a new
+VM. "Encoder" and "decoder" are two branches measured separately against the
+code of the section above ("before"); this tree contains both, and the sum was
+not measured.
+
+Encoder, SILK-only, seven rounds, median spread 0.2%, largest 0.4%. "Before"
+is 278x (complexity 5) and 192x (complexity 10) real time, libopus with NEON
+288x and 174x, both from a five-round run on the same VM.
+
+| Build | complexity 5 | complexity 10 |
+|---|---:|---:|
+| all encoder kernels, against before | +4.1% | +2.9% |
+| time lost without `VQWMatScores` | 1.0% | 0.9% |
+| without `Burg` | 0.8% | 0.8% |
+| without `ScaleQ16` and `ScaleInt16Q16` | 0.5% | 0.6% |
+| without `NLSFVQErrors` | 0.4% | 0.5% |
+| without `ResamplerAR2` | 0.4% | 0.2% |
+| without `LPCInversePredGainQ12` | 0.3% | 0.2% |
+| without `InnerProductF32` and `EnergyF32` | 0.1% | 0.2% |
+| without `BiquadMono` | 0.0% | 0.2% |
+
+That puts complexity 5 level with libopus NEON (about 1.00) and complexity 10
+at about 1.13. In the synthetic benchmarks SILK and hybrid encoding take 0.7
+to 2.2% less time (six rounds, each p = 0.002).
+
+Decoder: SILK-only decoding of the tracks is 1.2 to 1.5% faster (five rounds)
+and 1.4 times the speed of libopus NEON; synthetic SILK decoding takes 1.6 to
+2.8% less time, hybrid decoding 0.8 to 0.9% (four rounds). CELT is unchanged.
+
+All packets of the cells equal those of v1.9.1. Tried without gain and left
+out: a separate `NSQDelDec` kernel for two states, which changed the tracks by
+0.2% and made the synthetic SILK rows of complexity 5 about 2.4% slower.

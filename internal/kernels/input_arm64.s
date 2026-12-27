@@ -231,3 +231,72 @@ bqloop:
 
 	VST1 [V10.S2, V11.S2], (R3)
 	RET
+
+// BQMONO_STEP runs one sample of the scalar DF-II-T recurrence using precomputed
+// p0=b0*x in F1, p1=b1*x in F2, p2=b2*x in F3 (lane 0), appending y into V4.S[lane].
+// F10 = s0, F11 = s1, F23 = a0, F24 = a1, F25 = tiny.
+#define BQMONO_STEP(lane) \
+	FADDS F1, F10, F7;       \
+	FMULS F23, F7, F8;       \
+	FSUBS F8, F11, F8;       \
+	FADDS F2, F8, F10;       \
+	FNEGS F7, F9;            \
+	FMULS F24, F9, F9;       \
+	FADDS F3, F9, F9;        \
+	FADDS F25, F9, F11;      \
+	VMOV  V7.S[0], V4.S[lane]
+
+// func biquadMonoNEON(dst, src *float64, coef *[6]float32, s *[2]float32, blocks int)
+// Four samples per pass: vectorizes float64->float32, b0/b1/b2 multiplies, and
+// float32->float64 while preserving exact scalar DF-II-T rounding order (no FMA).
+TEXT ·biquadMonoNEON(SB), NOSPLIT, $0-40
+	MOVD  dst+0(FP), R0
+	MOVD  src+8(FP), R1
+	MOVD  coef+16(FP), R2
+	MOVD  s+24(FP), R3
+	MOVD  blocks+32(FP), R4
+
+	MOVWU 0(R2), R5
+	VDUP  R5, V20.S4 // b0
+	MOVWU 4(R2), R5
+	VDUP  R5, V21.S4 // b1
+	MOVWU 8(R2), R5
+	VDUP  R5, V22.S4 // b2
+	FMOVS 12(R2), F23 // a0
+	FMOVS 16(R2), F24 // a1
+	FMOVS 20(R2), F25 // tiny
+	FMOVS 0(R3), F10  // s0
+	FMOVS 4(R3), F11  // s1
+
+bqmloop:
+	VLD1.P  32(R1), [V0.D2, V1.D2]
+	VFCVTN  V0.D2, V0.S2
+	VFCVTN2 V1.D2, V0.S4
+	VFMUL   V20.S4, V0.S4, V1.S4 // b0*x[0..3]
+	VFMUL   V21.S4, V0.S4, V2.S4 // b1*x[0..3]
+	VFMUL   V22.S4, V0.S4, V3.S4 // b2*x[0..3]
+
+	BQMONO_STEP(0)
+	VEXT $4, V1.B16, V1.B16, V1.B16
+	VEXT $4, V2.B16, V2.B16, V2.B16
+	VEXT $4, V3.B16, V3.B16, V3.B16
+	BQMONO_STEP(1)
+	VEXT $4, V1.B16, V1.B16, V1.B16
+	VEXT $4, V2.B16, V2.B16, V2.B16
+	VEXT $4, V3.B16, V3.B16, V3.B16
+	BQMONO_STEP(2)
+	VEXT $4, V1.B16, V1.B16, V1.B16
+	VEXT $4, V2.B16, V2.B16, V2.B16
+	VEXT $4, V3.B16, V3.B16, V3.B16
+	BQMONO_STEP(3)
+
+	VFCVTL  V4.S2, V5.D2
+	VFCVTL2 V4.S4, V6.D2
+	VST1.P  [V5.D2, V6.D2], 32(R0)
+
+	SUBS $1, R4
+	BNE  bqmloop
+
+	FMOVS F10, 0(R3)
+	FMOVS F11, 4(R3)
+	RET

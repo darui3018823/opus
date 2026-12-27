@@ -170,36 +170,12 @@ func silkEnergyFLP32(x []float64) float64 {
 // silkEnergyF32 is silkEnergyFLP32 over float32 samples: the same four-sample
 // grouping and double accumulation. A float32 square is exact in float64.
 func silkEnergyF32(x []float32) float64 {
-	result := 0.0
-	i := 0
-	for ; i < len(x)-3; i += 4 {
-		xs := x[i : i+4 : i+4]
-		x0, x1, x2, x3 := float64(xs[0]), float64(xs[1]), float64(xs[2]), float64(xs[3])
-		// Each product is rounded on its own (float64(...)) so that no
-		// architecture fuses it into a multiply-add.
-		result += float64(x0*x0) + float64(x1*x1) + float64(x2*x2) + float64(x3*x3)
-	}
-	for ; i < len(x); i++ {
-		v := float64(x[i])
-		result += float64(v * v)
-	}
-	return result
+	return kernels.EnergyF32(x)
 }
 
 // silkInnerProductF32 is silkInnerProductFLP32 over float32 samples.
 func silkInnerProductF32(x, y []float32, n int) float64 {
-	result := 0.0
-	i := 0
-	x, y = x[:n], y[:n]
-	for ; i < n-3; i += 4 {
-		xs, ys := x[i:i+4:i+4], y[i:i+4:i+4]
-		result += float64(float64(xs[0])*float64(ys[0])) + float64(float64(xs[1])*float64(ys[1])) +
-			float64(float64(xs[2])*float64(ys[2])) + float64(float64(xs[3])*float64(ys[3]))
-	}
-	for ; i < n; i++ {
-		result += float64(float64(x[i]) * float64(y[i]))
-	}
-	return result
+	return kernels.InnerProductF32(x[:n], y[:n])
 }
 
 // silkAutocorrLagsF32 sets each out[k] to silkInnerProductF32 of x and its

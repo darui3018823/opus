@@ -380,23 +380,7 @@ func silkNLSFVQErrors(target []int16, cb *nlsfCBParams) []int64 {
 
 // silkNLSFVQErrorsInto is silkNLSFVQErrors writing into errs (cb.nEntries).
 func silkNLSFVQErrorsInto(errs []int64, target []int16, cb *nlsfCBParams) []int64 {
-	for idx := 0; idx < cb.nEntries; idx++ {
-		sum := int64(0)
-		predQ24 := int64(0)
-		base := idx * cb.order
-		for m := cb.order - 2; m >= 0; m -= 2 {
-			diffQ15 := int64(int32(target[m+1]) - (int32(cb.cb1Q8[base+m+1]) << 7))
-			diffwQ24 := diffQ15 * int64(cb.cb1WghtQ9[base+m+1])
-			sum += abs64(diffwQ24 - (predQ24 >> 1))
-			predQ24 = diffwQ24
-
-			diffQ15 = int64(int32(target[m]) - (int32(cb.cb1Q8[base+m]) << 7))
-			diffwQ24 = diffQ15 * int64(cb.cb1WghtQ9[base+m])
-			sum += abs64(diffwQ24 - (predQ24 >> 1))
-			predQ24 = diffwQ24
-		}
-		errs[idx] = sum
-	}
+	kernels.NLSFVQErrors(errs[:cb.nEntries], target[:cb.order], cb.cb1Q8, cb.cb1WghtQ9, cb.order)
 	return errs
 }
 

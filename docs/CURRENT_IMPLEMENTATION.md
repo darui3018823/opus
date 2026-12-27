@@ -26,8 +26,8 @@ The `oggopus` subpackage implements Ogg page and Ogg Opus container APIs.
 Constants are in `constants.go` and package-level error values in `errors.go`.
 Public version constants are generated into `version_gen.go` from the
 repository-level `VERSION` file; `go generate ./...` refreshes them and CI
-rejects generated-file drift. `VERSION` holds `1.9.1`, the release candidate
-after `v1.9.0`.
+rejects generated-file drift. `VERSION` holds `1.10.0`, the release candidate
+after `v1.9.1`.
 Release preparation follows [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md),
 and compatibility-breaking cleanup is recorded separately in
 [`docs/V2_API_CANDIDATES.md`](V2_API_CANDIDATES.md).
@@ -1785,7 +1785,14 @@ Behavior changes from the audit fixes that callers can observe:
   cells remain open (a multistream hybrid bitrate jump and a 1e-13
   projection float sample), recorded in
   `.claude/tasks/investigation/v1.8.1-chaos-ctl-hunt-2026-11-23.md`.
-- After v1.9.1: a hybrid packet that follows a SILK-only packet at 8 or
+- v1.10.0 is a minor release with no public API change: many more
+  CPU-specific kernels run by default. On an i7-11700 it takes 61% less time
+  than v1.9.1 (geometric mean over 22 benchmarks); real-audio figures
+  against libopus are in `docs/PERF_BASELINE.md`. It contains the changes
+  below, plus fixes for the SILK state owner after a hybrid range overrun
+  and for the peak energy of input near float32 overflow. Multistream
+  random-CTL seed 183 and one 1e-13 projection float sample remain open.
+- v1.10.0: a hybrid packet that follows a SILK-only packet at 8 or
   12 kHz now carries the SILK encoder state over to 16 kHz like
   `silk_control_encoder`, instead of starting a fresh encoder. Forcing a
   wider bandwidth mid-stream takes this path, and so does a surround bitrate
@@ -1797,7 +1804,7 @@ Behavior changes from the audit fixes that callers can observe:
   `PacketReader` rejects packets over `MaxPacketSize` with
   `ErrPacketTooLarge`; `Head.Validate` rejects family 2 and 3 channel counts
   that are not an Ambisonics layout.
-- Performance after v1.9.1, without any change of packets, final ranges or
+- v1.10.0 performance, without any change of packets, final ranges or
   PCM: on a Linux VM with AVX2, phase 7 reduced encoding time by 26% and
   decoding by 35% over `7d34e5b` (geometric means); phase 8 (`5aaafea`..`4ed4241`)
   adds a further −4.4% encode / −6.6% official-vector decode on amd64, removes
@@ -1805,7 +1812,7 @@ Behavior changes from the audit fixes that callers can observe:
   allocs/op), adds `Up2HQ2` and `CWRSI` kernels, and brings 26 phase-7/8
   kernels to FMA-free ARM64 NEON. Records: phases 7 and 8 in
   `.claude/specs/simd-kernels-v2.md` and `docs/PERF_BASELINE.md`.
-- Performance follow-ups after phase 8 (`37a58f3`..`095f2ad`, 2026-12-27):
+- v1.10.0 performance follow-ups after phase 8 (`37a58f3`..`095f2ad`, 2026-12-27):
   `pvqV` checks the dense PVQ codebook-size tables before the recursive
   fallback, `cwrsiRows` unpacks `n == 4` bands with `k <= 8` directly from
   `pvqQuads` without calling the PVQ kernel, and

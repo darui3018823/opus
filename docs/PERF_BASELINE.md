@@ -862,3 +862,74 @@ across runs, so no end-to-end percentage is claimed. Verification:
 amd64/arm64), Go 1.24.11 builds, and the FMA scans all pass. No
 `qemu-aarch64` was available; the arm64 path of the new code is the
 generic-Go fallback.
+
+## v1.10.0 Against v1.9.1 and libopus (2026-12-27)
+
+i7-11700, Windows 11, Go 1.27.5, code at `e2a1dc7`.
+
+Real audio: a 60 s excerpt from the middle of four 48 kHz stereo tracks (a
+J-POP song and a talk, both decoded from Opus, and two lossless rock tracks),
+unconstrained VBR, complexity 10, 20 ms frames, int16 input. Whole-process
+wall time including file I/O, median of five runs in rotating order, geometric
+mean over the tracks. libopus 1.6.1 is `opus_demo` built with gcc 16.1 -O2,
+as plain C and with its SSE to AVX2 kernels:
+
+| Task (times real time) | v1.9.1 | v1.10.0 | libopus plain C | libopus SIMD | v1.10.0 / v1.9.1 |
+|---|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 94x | 275x | 130x | 167x | 2.92 |
+| encode 64 kb/s | 91x | 250x | 120x | 153x | 2.76 |
+| encode 128 kb/s | 72x | 187x | 96x | 126x | 2.58 |
+| decode 64 kb/s | 385x | 684x | 439x | 464x | 1.78 |
+
+Every v1.10.0 packet matched v1.9.1 and plain-C libopus (12 cells of about
+3,000 packets), and the decoded PCM matched v1.9.1. All tracks are CELT at 64 and
+128 kb/s; at 16 kb/s the talk is all hybrid. No packet was SILK-only;
+the low-bitrate speech runs below cover that mode.
+
+Single runs varied by 4% to 15% in most cells and by up to 80% in a few, so
+small differences mean little. On two of the tracks, `GOMAXPROCS=1` gave the
+same speed, this codec used 31% to 39% fewer CPU cycles than the SIMD
+libopus, and building libopus with `-O3` made it at most 6% faster. Other
+CPUs, compilers and libopus builds can rank differently.
+
+Low-bitrate speech: two mono recordings (a 24 s test clip and 60 s of the talk
+above) at 8 and 12 kb/s, VOIP application, otherwise the same settings and
+method. Each source was repeated to 16 to 23 minutes of audio per run. All
+packets were SILK-only. Geometric mean over the two sources and two bitrates:
+
+| SILK-only task (times real time) | v1.9.1 | v1.10.0 | libopus plain C | libopus SIMD | v1.10.0 / v1.9.1 | v1.10.0 / SIMD |
+|---|---:|---:|---:|---:|---:|---:|
+| encode, complexity 5 | 137x | 313x | 225x | 239x | 2.28 | 1.31 |
+| encode, complexity 10 | 85x | 244x | 121x | 163x | 2.85 | 1.49 |
+| decode the complexity 5 stream | 1407x | 2986x | 1252x | 1293x | 2.12 | 2.31 |
+| decode the complexity 10 stream | 1422x | 2995x | 1289x | 1315x | 2.11 | 2.28 |
+
+The smallest encode lead over the SIMD libopus is at 8 kb/s and complexity 5,
+about 1.2x. Six of these eight conditions are second measurements: other load
+on the PC disturbed the first pass, in which one 8 kb/s, complexity 5 encode
+was level with the SIMD libopus (0.98x). Median spread over the final runs was
+7%, with a maximum of 50%.
+
+Mono at 16 kb/s and stereo at 16 and 20 kb/s came out 92% to 100% hybrid.
+There v1.10.0 encoded 1.40x (complexity 5) and 1.57x (complexity 10) as fast
+as the SIMD libopus. In all 16 conditions, SILK-only and hybrid, every packet
+matched v1.9.1 and plain-C libopus.
+
+Synthetic benchmarks (`go test -bench`, per 20 ms frame, eight interleaved
+rounds against v1.9.1): time -61% in the geometric mean over 22 rows, each
+with p <= 0.01.
+
+| Benchmark | v1.9.1 | v1.10.0 | time | allocs/op |
+|---|---:|---:|---:|---:|
+| encode celt/stereo/128k | 180.0 µs | 67.8 µs | -62% | 13 to 9 |
+| encode silk/mono/12k | 405.1 µs | 182.4 µs | -55% | 88 to 4 |
+| encode hybrid/stereo/36k | 750.2 µs | 287.1 µs | -62% | 137 to 3 |
+| encode silk/stereo/12k, complexity 10 | 772.1 µs | 221.5 µs | -71% | 93 to 4 |
+| encode 5.1 | 680.9 µs | 282.7 µs | -58% | 53 to 49 |
+| decode celt/stereo | 53.6 µs | 26.9 µs | -50% | 0 |
+| decode silk/stereo | 44.8 µs | 15.6 µs | -65% | 0 |
+| decode hybrid/stereo | 77.6 µs | 32.7 µs | -58% | 0 |
+| decode 5.1 | 117.4 µs | 54.2 µs | -54% | 8 |
+| DecodePLC | 218.5 µs | 79.3 µs | -64% | 1 to 4 |
+
+ARM64 speed was not measured.

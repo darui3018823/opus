@@ -1040,3 +1040,42 @@ and 1.4 times the speed of libopus NEON; synthetic SILK decoding takes 1.6 to
 All packets of the cells equal those of v1.9.1. Tried without gain and left
 out: a separate `NSQDelDec` kernel for two states, which changed the tracks by
 0.2% and made the synthetic SILK rows of complexity 5 about 2.4% slower.
+
+## ARM64: SILK Encoder at Complexity 5 and 10 (2026-12-27)
+
+A further pass over the ARM64 SILK encoder, measured against `2d37852`, which
+has everything of the section above. This one ran on GitHub's
+`ubuntu-24.04-arm` runners (Neoverse N2), not on the Neoverse V2 of the
+sections above, so the times do not compare with those; the V2 was not
+measured. Mono downmixes of official vectors 02 and 03, VOIP, unconstrained
+VBR, 20 ms frames, minimum of five interleaved runs. All packets are SILK-only,
+and packets and final ranges equal those of `2d37852`. libopus 1.6.1 is
+`opus_demo -e` from its `configure` with NEON, timed as a whole process.
+
+Microseconds per frame, mean of the two vectors:
+
+| Encode | before | after | gain | libopus NEON | before / NEON | after / NEON |
+|---|---:|---:|---:|---:|---:|---:|
+| complexity 5, 8 kb/s | 51.6 | 46.5 | +10.8% | 53.0 | 1.03 | 1.14 |
+| complexity 5, 12 kb/s | 83.7 | 75.4 | +11.0% | 93.1 | 1.11 | 1.24 |
+| complexity 10, 8 kb/s | 79.1 | 69.4 | +13.9% | 89.2 | 1.13 | 1.29 |
+| complexity 10, 12 kb/s | 127.3 | 112.0 | +13.6% | 152.0 | 1.19 | 1.36 |
+
+("NEON" ratios are speeds, above 1 where this codec is faster.) The runners
+differ: on another one, where the code before took 88.6 µs at complexity 5 and
+12 kb/s, complexity 5 gained 13.6 to 14.2% and complexity 10 14.0 to 14.1%.
+That build still had an `NLSFSearch` variant that was then dropped, as it
+changed the encoder by no more than 0.7% either way.
+
+Kernels on that runner, nanoseconds per call:
+
+| Benchmark | before | after |
+|---|---:|---:|
+| `NSQDelDec`, 2 states | 5547 | 4518 |
+| `NSQDelDec`, 3 states | 8161 | 7126 |
+| `NSQDelDec`, 4 states | 9066 | 7866 |
+| `WarpedAutocorr4`, order 16 | 8599 | 7588 |
+| `WarpedAutocorr4`, order 24 | 12825 | 11253 |
+| `LagProducts64` | 446 | 259 |
+| `BurgModifiedF32` | 4130 | 3307 |
+| `A2NLSF` | 5668 | 4775 |

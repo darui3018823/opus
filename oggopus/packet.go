@@ -43,13 +43,13 @@ type Packet struct {
 
 // PacketReader reconstructs packets from a single logical Ogg bitstream.
 type PacketReader struct {
-	r           io.Reader
-	serial      uint32
-	haveSerial  bool
-	nextSeq     uint32
-	partial     []byte
-	partialBOS  bool
-	queue       []Packet
+	r                  io.Reader
+	serial             uint32
+	haveSerial         bool
+	nextSeq            uint32
+	partial            []byte
+	partialBOS         bool
+	queue              []Packet
 	eos                bool
 	terminalErr        error
 	allowOrphan        bool

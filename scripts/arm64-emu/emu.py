@@ -61,13 +61,17 @@ SYS_GETPID = 172
 SYS_GETTID = 178
 SYS_CLONE = 220
 SYS_MMAP = 222
+SYS_MADVISE = 233
 SYS_GETRANDOM = 278
 SYS_READ = 63
 SYS_FCNTL = 25
 
+MADV_DONTNEED = 4
+MADV_DONTNEED_LOCKED = 24
+
 # Calls that may report success without doing anything: close, epoll and
-# signal setup, tgkill, prlimit, munmap, mprotect, madvise.
-IGNORED = {57, 129, 130, 131, 132, 134, 135, 167, 215, 226, 233, 261}
+# signal setup, tgkill, prlimit, munmap, mprotect.
+IGNORED = {57, 129, 130, 131, 132, 134, 135, 167, 215, 226, 261}
 # There is no file system: openat, faccessat, readlinkat, newfstatat, fstat,
 # getcwd, and epoll_create1, epoll_ctl and eventfd2.
 NO_FILES = {17, 19, 20, 48, 56, 78, 79, 80}
@@ -138,6 +142,15 @@ class Emulator:
                     self.mapped.add(page)
                     page += PAGE
                 self.uc.mem_map(start, page - start)
+
+    def zero(self, addr, size):
+        """Zero mapped pages of [addr, addr+size), leaving them mapped."""
+        page, end = addr & ~(PAGE - 1), page_up(addr + size)
+        zeros = bytes(PAGE)
+        while page < end:
+            if page in self.mapped:
+                self.uc.mem_write(page, zeros)
+            page += PAGE
 
     def setup_stack(self, argv):
         self.map(STACK_BASE, STACK_SIZE)
@@ -257,6 +270,12 @@ class Emulator:
             return 1000
         if call == SYS_FCNTL:
             return 2  # O_RDWR
+        if call == SYS_MADVISE:
+            # The kernel zeroes MADV_DONTNEED pages. Go 1.27 skips clearing
+            # reused scavenged spans because it relies on that.
+            if a[2] in (MADV_DONTNEED, MADV_DONTNEED_LOCKED):
+                self.zero(a[0], a[1])
+            return 0
         if call == SYS_READ or call in IGNORED:
             return 0
         if call in NO_FILES:

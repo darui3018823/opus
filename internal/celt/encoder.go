@@ -811,6 +811,35 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// gain, which are only replaced at the end of the frame.
 	pitchChange := (pf.gain > 0.4 || e.prefilterGain > 0.4) && (!e.analysis.Valid || e.analysis.Tonality > 0.3) &&
 		(float64(pf.pitchIndex) > float64(1.26*float64(e.prefilterPeriod)) || float64(pf.pitchIndex) < float64(0.79*float64(e.prefilterPeriod)))
+	// === Header symbols, in decoder order (decodeCELTRange) ===
+
+	// Post-filter parameters (CELT-only): the flag, and when enabled the
+	// period as octave + mantissa, the quantised gain and the tapset.
+	if !pf.pfOn {
+		if !hybrid && tell0+16 <= totalBits {
+			enc.EncodeBitLogp(false, 1)
+		}
+	} else {
+		enc.EncodeBitLogp(true, 1)
+		pi := uint32(pf.pitchIndex + 1)
+		octave := uint(entcode.ILog(pi) - 5)
+		enc.EncodeUint(uint32(octave), 6)
+		enc.EncodeBits(pi-(16<<octave), 4+octave)
+		enc.EncodeBits(uint32(pf.qg), 3)
+		enc.EncodeIcdf(pf.tapset, tapsetIcdf[:], 2)
+	}
+
+	// A transient whose flag no longer fits is dropped before the band
+	// energies are computed, so that everything derived from them (the
+	// temporal VBR follower too) sees the long block. libopus sets
+	// transient_got_disabled whether or not the frame was transient (a
+	// silent frame too), which advances consec_transient.
+	transientGotDisabled := false
+	if lm == 0 || enc.ECTell()+3 > totalBits {
+		isTransient = false
+		transientGotDisabled = true
+	}
+
 	// Pass 2: forward MDCT (M interleaved short blocks on transients, else one
 	// long block), band energy, and per-band normalisation.
 	//
@@ -1001,38 +1030,10 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 		}
 	}
 
-	// === Header symbols, in decoder order (decodeCELTRange) ===
-
-	// Post-filter parameters (CELT-only): the flag, and when enabled the
-	// period as octave + mantissa, the quantised gain and the tapset.
-	if !pf.pfOn {
-		if !hybrid && tell0+16 <= totalBits {
-			enc.EncodeBitLogp(false, 1)
-		}
-	} else {
-		enc.EncodeBitLogp(true, 1)
-		pi := uint32(pf.pitchIndex + 1)
-		octave := uint(entcode.ILog(pi) - 5)
-		enc.EncodeUint(uint32(octave), 6)
-		enc.EncodeBits(pi-(16<<octave), 4+octave)
-		enc.EncodeBits(uint32(pf.qg), 3)
-		enc.EncodeIcdf(pf.tapset, tapsetIcdf[:], 2)
-	}
-
-	// isTransient (logp 3, LM>0). The decision was made in pass 1 and already
-	// drove the MDCT block size; here we just code it.
-	transientGotDisabled := false
+	// isTransient (logp 3, LM>0). The decision already drove the MDCT block
+	// size; here it is just coded.
 	if lm > 0 && enc.ECTell()+3 <= totalBits {
 		enc.EncodeBitLogp(isTransient, 3)
-	} else {
-		// libopus sets transient_got_disabled whether or not the frame was
-		// transient (a silent frame too), which advances consec_transient.
-		transientGotDisabled = true
-		if isTransient {
-			isTransient = false
-			computeSpectrum(false)
-			copy(logE2, logE)
-		}
 	}
 
 	// Dynamic allocation analysis (libopus dynalloc_analysis) reads the

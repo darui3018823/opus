@@ -3275,8 +3275,15 @@ func (e *Encoder) Reset() error {
 			enc.Reset()
 		}
 	}
-	if e.silkEncoder != nil {
+	if silkRate, ok := silkEncodeSampleRate(e.sampleRate); ok && e.silkSampleRate != silkRate {
+		if err := e.rebuildSILKEncoder(silkRate); err != nil {
+			return err
+		}
+	} else if e.silkEncoder != nil {
 		e.silkEncoder.Reset()
+		for _, r := range e.silkInputResamplers {
+			r.Reset()
+		}
 	}
 	if e.analysis != nil {
 		e.analysis.Reset()
@@ -3288,9 +3295,6 @@ func (e *Encoder) Reset() error {
 	e.libopusMode = framing.ModeHybrid
 	if e.inputResampler != nil {
 		e.inputResampler.Reset()
-	}
-	for _, r := range e.silkInputResamplers {
-		r.Reset()
 	}
 	e.lastDetectedBW = -1
 	e.prevMode = -1

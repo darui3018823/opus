@@ -26,7 +26,7 @@ type lpcInPreConfig struct {
 
 func lpcMinInvGain(ltpPredCodGain, codingQuality float64, firstFrameAfterReset bool) float64 {
 	if firstFrameAfterReset {
-		return 1.0 / maxPredictionPowerGainAfterReset
+		return f32(1.0 / c32(maxPredictionPowerGainAfterReset))
 	}
 	// find_pred_coefs_FLP, in silk_float:
 	//   minInvGain = (silk_float)pow(2, LTPredCodGain / 3) / MAX_PREDICTION_POWER_GAIN;

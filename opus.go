@@ -5341,6 +5341,9 @@ func (d *Decoder) decodePLCFloat(frameSize int) ([]float32, error) {
 		}
 		d.prevMode = framing.ModeCELTOnly
 		d.prevRedundancy = false
+		if d.lastCeltDec != nil {
+			d.lastPitch = d.lastCeltDec.Pitch()
+		}
 		return out, nil
 	}
 
@@ -5743,6 +5746,8 @@ func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32,
 	}
 	out = append(out, silkPCM...)
 
+	d.lastPitch = infoDec.dec.Pitch() * 48 / rateKHz
+	d.silkPitch48 = d.lastPitch
 	d.prevSilkInternalCh = info.channels
 	d.silkPrimaryOwner[ri] = int8(ci + 1)
 	d.lastPacketConfig = config

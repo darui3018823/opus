@@ -353,3 +353,59 @@ func TestDecodePLCFECFrameSizeOverflowReturnsBadArg(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeFECUpdatesPitch(t *testing.T) {
+	enc, err := NewEncoderWithProfile(48000, 1, ApplicationVOIP, EncoderProfileLibopus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.SetBitrate(24000); err != nil {
+		t.Fatal(err)
+	}
+	enc.SetInbandFEC(true)
+	enc.SetPacketLossPerc(30)
+
+	var pkts [][]byte
+	for f := 0; f < 10; f++ {
+		freq := 140.0
+		if f >= 5 {
+			freq = 280.0
+		}
+		pcm := make([]int16, 960)
+		for i := range pcm {
+			t0 := float64(f*960+i) / 48000.0
+			v := 0.4*math.Sin(2*math.Pi*freq*t0) + 0.25*math.Sin(2*math.Pi*2*freq*t0) + 0.15*math.Sin(2*math.Pi*3*freq*t0)
+			pcm[i] = int16(v * 20000)
+		}
+		p, err := enc.Encode(pcm, 960)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkts = append(pkts, p)
+	}
+
+	dec, err := NewDecoder(48000, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]int16, 960)
+	for f := 0; f < 5; f++ {
+		if _, err := dec.Decode(pkts[f], out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := dec.Pitch48kHz()
+	if before == 0 {
+		t.Fatal("expected non-zero pitch before FEC")
+	}
+	if _, err := dec.DecodeFECWithDuration(pkts[9], out, 960); err != nil {
+		t.Fatal(err)
+	}
+	after := dec.Pitch48kHz()
+	if after == 0 || after == before {
+		t.Fatalf("Pitch48kHz did not update after FEC: before=%d after=%d", before, after)
+	}
+	if got := dec.Pitch(); got != after {
+		t.Fatalf("Pitch()=%d at 48 kHz, want Pitch48kHz()=%d", got, after)
+	}
+}

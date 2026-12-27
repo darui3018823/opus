@@ -829,9 +829,10 @@ or the build. On amd64 (without the `purego` tag):
   the tonality analysis (`TonalPhase`, `TonalEnergy`, `GemmAccum`,
   `DownmixClamp`). The pulse search divides instead of cross-multiplying and
   hands every near tie to the scalar step, which decides as libopus does.
-- SILK encoder: `NSQDelDec` (AVX2) runs the whole delayed-decision sample
-  loop, and hands the rest of a subframe back to the Go loop when a filter
-  state nears the range where int32 arithmetic would wrap;
+- SILK encoder: `NSQDelDec` (AVX2, NEON) runs the whole delayed-decision
+  sample loop. The AVX2 version hands the rest of a subframe back to the Go
+  loop when a filter state nears the range where int32 arithmetic would wrap;
+  the NEON version wraps like the reference and has no such limit;
   `NLSFSearch`, `LagProducts`, `LagProducts64`, `LPCResidual32`,
   `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis.
 - CELT decoder and output: `Haar`, `StereoMerge`, `Scale`, `ScaleInt32`,
@@ -859,8 +860,7 @@ or the build. On amd64 (without the `purego` tag):
 
 On arm64 built with Go 1.27 or later (the module's toolchain), the
 kernels have NEON versions with the same contract, apart from those marked
-amd64 only, `DotEstimate32`, `StereoAbsEstimate`, `NSQDelDec`
-(the quantizer uses `WarpedAR4`, `LPC4` and `NSQCand4` there), `Burg`,
+amd64 only, `DotEstimate32`, `StereoAbsEstimate`, `Burg`,
 `DownmixClamp`, `MaxAbs64`, `EnergyEstimate64` and the load and store of
 `PVQSearch`; arm64 with Go 1.24 to
 1.26, other architectures and `-tags purego` builds use the references. The

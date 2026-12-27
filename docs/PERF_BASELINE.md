@@ -954,7 +954,8 @@ runs in rotating order. libopus 1.6.1 is built by its `configure` with gcc 13.3
 | decode SILK-only, complexity 5 | 1537x | 2435x | 1790x | 1804x | 1.58 | 1.35 |
 | decode SILK-only, complexity 10 | 1541x | 2460x | 1803x | 1826x | 1.60 | 1.35 |
 
-SILK-only encoding is the one task where libopus is faster: at complexity 5
+SILK-only encoding is the one task where libopus is faster (see the next
+section for a later kernel): at complexity 5
 also as plain C, at complexity 10 only with NEON. On amd64 this codec leads
 there. In a CPU profile of `BenchmarkPerfDefault*/encode/silk/mono`, 73% of the
 time is in the noise-shaping quantizer.
@@ -972,3 +973,34 @@ the amd64 plain-C libopus. gcc's default on ARM64 fuses multiply and add, so a
 default libopus build codes many packets differently.
 
 Other ARM64 CPUs (Apple, Cortex-A) can rank differently.
+
+## ARM64: Whole-Loop NSQ Kernel (2026-12-27)
+
+After the section above, `NSQDelDec` also got a NEON version, which runs the
+delayed-decision sample loop in one call. With two states (complexity 4 and 5)
+its warped noise-shaping filter uses integer instructions: each row needs the
+one before, and the chain takes 4 cycles a row instead of 8.
+
+Same machine type, tracks and libopus builds, a new VM, median of five runs of
+100 s of audio; median spread 0.2%, largest 3.4%. "Before" is the branch
+without the kernel.
+
+| Task (times real time) | v1.9.1 | before | with the kernel | libopus plain C | libopus NEON | gain | against NEON |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 91x | 198x | 214x | 137x | 162x | 1.08 | 1.32 |
+| encode 64 kb/s | 103x | 238x | 237x | 144x | 157x | 1.00 | 1.51 |
+| encode 128 kb/s | 83x | 178x | 177x | 118x | 128x | 1.00 | 1.39 |
+| encode SILK-only, complexity 5 | 142x | 230x | 279x | 261x | 289x | 1.21 | 0.97 |
+| encode SILK-only, complexity 10 | 89x | 164x | 192x | 139x | 175x | 1.17 | 1.10 |
+
+In the synthetic benchmarks (five interleaved rounds) SILK encoding takes 29 to
+35% less time than before and hybrid encoding 17 to 28% less; against v1.9.1
+the geometric mean of all 22 rows is -50.5%. All packets of the ten cells
+(5,000 each) equal those of v1.9.1.
+
+The kernel takes about 185, 300 and 341 cycles per sample with 2, 3 and 4
+states (`BenchmarkNSQDelDec`, 3.0 GHz). Tried for two states without gain: the
+choice of the state to replace without branches, all of the quantizer in
+integer instructions (195 cycles; the instruction count is the limit, as
+cutting the dependencies between samples changed nothing), an unrolled filter
+loop, and independent work moved before the filter.

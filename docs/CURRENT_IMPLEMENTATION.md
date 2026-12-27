@@ -1791,13 +1791,26 @@ Behavior changes from the audit fixes that callers can observe:
   against libopus are in `docs/PERF_BASELINE.md`. It contains the changes
   below, plus fixes for the SILK state owner after a hybrid range overrun
   and for the peak energy of input near float32 overflow. Multistream
-  random-CTL seed 183 and one 1e-13 projection float sample remain open.
+  random-CTL seed 183 and one 1e-13 projection float sample were still open
+  in that release.
 - v1.10.0: a hybrid packet that follows a SILK-only packet at 8 or
   12 kHz now carries the SILK encoder state over to 16 kHz like
   `silk_control_encoder`, instead of starting a fresh encoder. Forcing a
   wider bandwidth mid-stream takes this path, and so does a surround bitrate
   change; it was the multistream bitrate jump listed under v1.9.1. Gate:
   `TestAuditHybridRateSwitch`.
+- Unreleased (after v1.10.0): the two differences left open in v1.10.0 are
+  fixed, together with others found while tracing them. Encoder: a redundant
+  frame in a hybrid packet is sized after its flags are coded; the prediction
+  gain limit after a SILK reset is rounded to float32; prediction disabled,
+  the voice activity decision and DTX survive a SILK re-initialisation inside
+  a packet; a CELT transient whose flag does not fit is dropped before the
+  band analysis. Decoder: `denormaliseBands` has no lower limit on the gain,
+  which was the 1e-13 projection sample. 30,000 single-stream and 4,000
+  multistream random-CTL seeds match plain-C libopus 1.6.1. Gates:
+  `TestAuditCELTToHybridTightBudget`, `TestChaosEncoderCTLOracle`,
+  `TestChaosMultistreamCTLOracle`, `TestLPCMinInvGainFormula` and
+  `TestDenormaliseBandsHasNoGainFloor`.
 - `oggopus`: `PacketWriter` keeps the granule of a packet completed on a page
   that ends inside the next packet (it wrote -1, which `Reader` rejected);
   `Writer.Close` before any audio packet returns `ErrInvalidOpusStream`;

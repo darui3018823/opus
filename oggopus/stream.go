@@ -28,6 +28,8 @@ type Reader struct {
 	linkEndOffset       int64
 	linkFinalGranule    int64
 	haveLinkEnd         bool
+	linkStartGranule    int64
+	haveLinkStart       bool
 	linkIndex           int
 	physicalEOF         bool
 	terminalErr         error
@@ -212,6 +214,8 @@ func (r *Reader) advanceLink() error {
 	r.seekDiscardActive = false
 	r.atEnd = false
 	r.haveLinkEnd = false
+	r.linkStartGranule = 0
+	r.haveLinkStart = false
 	if r.seeker != nil {
 		r.audioOffset, err = r.seeker.Seek(0, io.SeekCurrent)
 		if err != nil {
@@ -254,6 +258,7 @@ func (r *Reader) readAudioPage() error {
 	for i := range pagePackets {
 		pageDuration += int64(pagePackets[i].Duration48k)
 	}
+	hadAudioGranule := r.haveAudioGranule
 	if !r.haveAudioGranule && r.packets.haveSkippedGranule {
 		r.previousPageGranule = r.packets.skippedGranule
 		r.haveAudioGranule = true
@@ -289,6 +294,10 @@ func (r *Reader) readAudioPage() error {
 		pageStart = r.previousPageGranule
 	} else if granule >= pageDuration {
 		pageStart = granule - pageDuration
+	}
+	if !hadAudioGranule && !r.haveLinkStart && !r.seekDiscardActive {
+		r.linkStartGranule = max(pageStart, int64(r.Head.PreSkip))
+		r.haveLinkStart = true
 	}
 	if !r.haveAudioGranule && pageStart > 0 && r.preSkipRemaining > 0 {
 		alreadySkipped := min(int64(r.preSkipRemaining), pageStart)

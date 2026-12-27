@@ -315,6 +315,29 @@ func (v *a2nlsfEval) grid(which, k int) int32 {
 	return v.y[(4*which+k&3)&7]
 }
 
+// skip passes the blocks of the grid from entry k on in which polynomial
+// which keeps the sign of ylo, its value at entry k-1. It returns the entry
+// to go on with and the value before that.
+func (v *a2nlsfEval) skip(which, k int, ylo int32) (int, int32) {
+	if !kernels.HasSILKAnalysis() {
+		return k, ylo
+	}
+	for k&3 == 0 && k < lsfCosTabSz {
+		if k>>2 != v.block {
+			v.block = k >> 2
+			kernels.PolyQ16(&v.y, &v.PQ[0], &v.PQ[1], &a2nlsfGrid[v.block], v.dd)
+		}
+		y := (*[4]int32)(v.y[4*which&7:])
+		least := min(ylo, y[0], y[1], y[2], y[3])
+		greatest := max(ylo, y[0], y[1], y[2], y[3])
+		if least <= 0 && greatest >= 0 {
+			break
+		}
+		k, ylo = k+4, y[3]
+	}
+	return k, ylo
+}
+
 // bisect prepares mid for the division of the interval from xlo to xhi.
 func (v *a2nlsfEval) bisect(which int, xlo, xhi int32) {
 	half := func(a, b int32) int32 { return silkRShiftRound(int64(a+b), 1) }
@@ -362,6 +385,10 @@ func silkA2NLSF(NLSF []int16, aQ16 []int32, d int) {
 	iter := 0
 	var thr int32
 	for {
+		if thr == 0 {
+			k, ylo = ev.skip(p, k, ylo)
+			xlo = silkLSFCosTabFixQ12[k-1]
+		}
 		xhi := silkLSFCosTabFixQ12[k]
 		yhi := ev.grid(p, k)
 

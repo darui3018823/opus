@@ -135,10 +135,14 @@ func (e *SurroundEncoder) SetBitrate(bitrate int) error {
 // Bitrate returns the configured aggregate surround bitrate policy.
 func (e *SurroundEncoder) Bitrate() int { return e.bitrate }
 
-// SetBandwidth forces a coded bandwidth on every elementary stream. Pass
-// BandwidthAuto to restore the surround bitrate-derived policy. The setting is
-// retained separately because automatic surround preparation updates the child
-// encoders immediately before every encode.
+// SetBandwidth sets the coded bandwidth request on every elementary stream.
+// Under ModePolicyLibopus (the default), Vorbis surround layouts above two
+// channels recompute each stream's bandwidth from the aggregate bitrate and
+// channel count on every encode, matching libopus's
+// opus_multistream_encode_native and overriding this setting. Under
+// ModePolicyLegacy (or non-surround layouts), an explicit bandwidth overrides
+// the bitrate-derived surround policy, and BandwidthAuto restores automatic
+// selection.
 func (e *SurroundEncoder) SetBandwidth(bandwidth int) error {
 	if err := e.MultistreamEncoder.SetBandwidth(bandwidth); err != nil {
 		return err

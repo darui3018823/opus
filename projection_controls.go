@@ -103,5 +103,6 @@ func (e *ProjectionEncoder) Lookahead() int { return e.multistream.Lookahead() }
 // MultistreamEncoder.SetMaxPacketSize.
 func (e *ProjectionEncoder) SetMaxPacketSize(n int) error { return e.multistream.SetMaxPacketSize(n) }
 
-// MaxPacketSize returns the SetMaxPacketSize value, or 0 when none is set.
+// MaxPacketSize returns the SetMaxPacketSize value, or the default of
+// 1500 bytes per elementary stream.
 func (e *ProjectionEncoder) MaxPacketSize() int { return e.multistream.MaxPacketSize() }

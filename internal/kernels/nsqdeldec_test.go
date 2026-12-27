@@ -1,6 +1,7 @@
 package kernels
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"runtime"
@@ -422,6 +423,13 @@ func TestWarpedGrowth(t *testing.T) {
 }
 
 func BenchmarkNSQDelDec(b *testing.B) {
+	// The settings of complexity 4 and 5, 6 and 7, and 8 to 10.
+	for _, c := range []struct{ states, order int }{{2, 16}, {3, 20}, {4, 24}} {
+		b.Run(fmt.Sprintf("%dstates", c.states), func(b *testing.B) { benchmarkNSQDelDec(b, c.states, c.order) })
+	}
+}
+
+func benchmarkNSQDelDec(b *testing.B, states, order int) {
 	if !hasNSQDelDec() {
 		b.Skip("no kernel")
 	}
@@ -429,7 +437,7 @@ func BenchmarkNSQDelDec(b *testing.B) {
 	var d NSQDelDec
 	d.Reset()
 	s := NSQSubframe{
-		X: make([]int32, 80), States: 4, Delay: 32, OutFrom: 80, AQ12: make([]int16, 16), ARQ13: make([]int16, 24),
+		X: make([]int32, 80), States: states, Delay: 32, OutFrom: 80, AQ12: make([]int16, 16), ARQ13: make([]int16, order),
 		WarpQ16: 9000, GainQ10: 1 << 10, OffsetQ10: 100, LambdaQ10: 1000,
 	}
 	for i := range s.X {

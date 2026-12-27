@@ -799,7 +799,8 @@ or the build. On amd64 (without the `purego` tag):
   lag its own SSE or AVX lane, with MULPS/ADDPS and no FMA. AVX is chosen
   at init from CPUID and XCR0.
 - `FIR8Interp` (the SILK IIR/FIR resampler's 8-tap interpolation) uses SSE2
-  PMADDWD; the int32 sums wrap like the scalar code.
+  PMADDWD and AVX2 periodic kernels on amd64, and NEON (including periodic
+  48 kHz upsampling kernels) on arm64; the int32 sums wrap like the scalar code.
 - `WarpedAR4`, `LPC4` and `NSQCand4` (the SILK delayed-decision
   quantizer, two or more states) run the warped AR noise-shaping filter, the
   short-term prediction and the residual/candidate step for all states at
@@ -850,9 +851,10 @@ or the build. On amd64 (without the `purego` tag):
 - CELT encoder input (amd64 only): `PreEmphasis`, `PreEmphasisStereo`,
   `DCRejectStereo`, `BiquadStereo`, `StereoEnergies`, `Gain64`, `MDCTFold`
   and `TransientForward`.
-- SILK, amd64 only: `NSQPlain` (the quantizer of complexity 0 and 1),
-  `ScaleQ16`, `ScaleInt16Q16`, and in the decoder `LPCSynth`, `LTPSynth`,
-  `GainToInt16`, `SilkExcitation`, `StereoMSToLR` and `Up2HQ`.
+- SILK: `ScaleQ16`, `ScaleInt16Q16`, and in the decoder `LPCSynth`,
+  `LTPSynth`, `GainToInt16`, `SilkExcitation`, `StereoMSToLR`, `Up2HQ` and
+  `Up2HQ2` have both amd64 (AVX/AVX2) and arm64 (NEON / integer assembly)
+  versions; `NSQPlain` (the quantizer of complexity 0 and 1) is amd64 only.
 - CELT decoder, amd64 only: `Deemphasis2` filters four segments of a stereo
   frame at once and repeats those whose guessed start state was not exact;
   `Exp2s` serves the band energies, `FIR24` and `IIR24` the loss

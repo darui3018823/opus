@@ -835,7 +835,10 @@ or the build. On amd64 (without the `purego` tag):
   loop when a filter state nears the range where int32 arithmetic would wrap;
   the NEON version wraps like the reference and has no such limit;
   `NLSFSearch`, `LagProducts`, `LagProducts64`, `LPCResidual32`,
-  `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis.
+  `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis,
+  `InnerProductF32`, `EnergyF32`, `NLSFVQErrors` and `VQWMatScores` its sums
+  and codebook searches, and `BiquadMono` the mono input filter.
+  `ResamplerAR2` and `LPCInversePredGainQ12` have a kernel on arm64 only.
 - CELT decoder and output: `Haar`, `StereoMerge`, `Scale`, `ScaleInt32`,
   `TDACWindow`, `Int16ToFloat32`, `InterleaveInt16` and `WithinUnit`.
 - PVQ band order and codebook search: `Deinterleave` (amd64 SSE2 and arm64
@@ -862,8 +865,7 @@ or the build. On amd64 (without the `purego` tag):
 
 On arm64 built with Go 1.27 or later (the module's toolchain), the
 kernels have NEON versions with the same contract, apart from those marked
-amd64 only, `DotEstimate32`, `StereoAbsEstimate`, `Burg`,
-`DownmixClamp`, `MaxAbs64`, `EnergyEstimate64` and the load and store of
+amd64 only, `DotEstimate32`, `StereoAbsEstimate`, `DownmixClamp`, `MaxAbs64`, `EnergyEstimate64` and the load and store of
 `PVQSearch`; arm64 with Go 1.24 to
 1.26, other architectures and `-tags purego` builds use the references. The
 SILK decoder's short-term prediction (`silkLPCPredictQ10`) sums its

@@ -80,6 +80,11 @@ func TestChaosMultistreamCTLOracle(t *testing.T) {
 		base = v
 	}
 	fails := 0
+	// Seed 183 once differed: a hybrid packet whose redundant frame is clamped.
+	if msg := chaosMSRun(t, 183); msg != "" {
+		fails++
+		t.Errorf("seed 183: %s", msg)
+	}
 	for s := base; s < base+int64(seeds) && fails < 8; s++ {
 		if msg := chaosMSRun(t, s); msg != "" {
 			fails++

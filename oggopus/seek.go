@@ -46,7 +46,14 @@ func (r *Reader) SeekPCM(sample int64) (err error) {
 		}
 		r.haveLinkEnd = true
 	}
-	playable := r.linkFinalGranule - int64(r.Head.PreSkip)
+	if !r.haveLinkStart {
+		r.linkStartGranule, err = r.findLogicalStreamStart()
+		if err != nil {
+			return err
+		}
+		r.haveLinkStart = true
+	}
+	playable := r.linkFinalGranule - r.linkStartGranule
 	if sample < 0 || sample > playable {
 		return fmt.Errorf("%w: sample %d outside [0,%d]", ErrSeekOutOfRange, sample, playable)
 	}
@@ -66,12 +73,12 @@ func (r *Reader) SeekPCM(sample int64) (err error) {
 		return nil
 	}
 
-	targetGranule := sample + int64(r.Head.PreSkip)
+	targetGranule := sample + r.linkStartGranule
 	searchGranule := targetGranule - seekPreRoll48k
 	startOffset := r.audioOffset
 	startSequence := uint32(0)
 	allowOrphan := false
-	if searchGranule > int64(r.Head.PreSkip) {
+	if searchGranule > r.linkStartGranule {
 		page, offset, found, err := bisectPageAtOrBefore(r.seeker, r.audioOffset, r.linkEndOffset, r.Serial(), searchGranule)
 		if err != nil {
 			return err
@@ -102,6 +109,65 @@ func (r *Reader) SeekPCM(sample int64) (err error) {
 	r.terminalErr = nil
 	restore = false
 	return nil
+}
+
+// findLogicalStreamStart determines the granule position of playable sample 0
+// for the current link, accounting for any non-zero initial granule offset
+// (RFC 7845 section 4.2) as well as PreSkip.
+func (r *Reader) findLogicalStreamStart() (int64, error) {
+	if _, err := r.seeker.Seek(r.audioOffset, io.SeekStart); err != nil {
+		return 0, err
+	}
+	packets := NewPacketReader(r.seeker)
+	packets.allowOrphan = true
+	var pageDuration int64
+	var last Packet
+	havePacket := false
+	for {
+		packet, err := packets.Next()
+		if err != nil {
+			if errors.Is(err, io.EOF) && packets.haveEOS {
+				if packets.haveSerial && packets.serial != r.Serial() {
+					return 0, fmt.Errorf("%w: got %d, want %d", ErrSerial, packets.serial, r.Serial())
+				}
+				if packets.haveSkippedGranule {
+					return max(packets.skippedGranule, int64(r.Head.PreSkip)), nil
+				}
+				return int64(r.Head.PreSkip), nil
+			}
+			return 0, err
+		}
+		if packet.Serial != r.Serial() {
+			return 0, fmt.Errorf("%w: got %d, want %d", ErrSerial, packet.Serial, r.Serial())
+		}
+		if len(packet.Data) == 0 {
+			return 0, fmt.Errorf("%w: zero-length audio packet", ErrInvalidOpusStream)
+		}
+		duration, err := r.packetDuration(packet.Data)
+		if err != nil {
+			return 0, fmt.Errorf("%w: packet duration: %v", ErrInvalidOpusStream, err)
+		}
+		pageDuration += int64(duration)
+		last = packet
+		havePacket = true
+		if packet.LastPacketOnPage {
+			break
+		}
+	}
+	if !havePacket {
+		return int64(r.Head.PreSkip), nil
+	}
+	if packets.haveSkippedGranule {
+		return max(packets.skippedGranule, int64(r.Head.PreSkip)), nil
+	}
+	if last.GranulePosition < 0 {
+		return 0, fmt.Errorf("%w: completed audio page has no granule position", ErrInvalidOpusStream)
+	}
+	firstPageStart := int64(0)
+	if last.GranulePosition >= pageDuration {
+		firstPageStart = last.GranulePosition - pageDuration
+	}
+	return max(firstPageStart, int64(r.Head.PreSkip)), nil
 }
 
 func findLogicalStreamEnd(rs io.ReadSeeker, start, end int64, serial uint32) (int64, int64, error) {

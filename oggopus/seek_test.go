@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"testing"
+
+	opus "github.com/darui3018823/opus"
 )
 
 const seekTestPacketDuration = 960
@@ -367,4 +369,203 @@ func TestReaderSeekBisectionConverges(t *testing.T) {
 			t.Errorf("SeekPCM(%d): %d seeks, read %d of %d bytes", target, src.seeks, src.read, len(data))
 		}
 	}
+}
+
+func TestReaderSeekPCMContinuedPageBeforeTrimmedEOS(t *testing.T) {
+	var buf bytes.Buffer
+	w, err := NewWriter(&buf, 1, Head{Version: 1, Channels: 1, PreSkip: 312}, Tags{Vendor: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkt := []byte{0xf8, 0x01, 0x02}
+	bigPkt, err := opus.PacketPad(pkt, 70000) // spans 2 pages; second page holds only the continued tail
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var granule int64
+	for range 4 {
+		granule += 960
+		if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: granule, Flush: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	granule += 960 // 4800
+	if err := w.WritePacket(bigPkt, PacketWriteOptions{GranulePosition: granule, Flush: true}); err != nil {
+		t.Fatal(err)
+	}
+	for range 9 {
+		granule += 960
+		if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: granule}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	granule += 960 - 760 // EOS page with 760 samples end trim
+	if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: granule, EOS: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SeekPCM(9000); err != nil {
+		t.Fatal(err)
+	}
+	var firstPlayableDiscard, lastDiscardEnd, playable int
+	foundFirst := false
+	for {
+		p, err := r.NextPacket()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !foundFirst && p.DiscardStart < p.Duration48k {
+			firstPlayableDiscard = p.DiscardStart
+			foundFirst = true
+		}
+		playable += p.Duration48k - p.DiscardStart - p.DiscardEnd
+		lastDiscardEnd = p.DiscardEnd
+	}
+	wantPlayable := int(granule - 312 - 9000)
+	if firstPlayableDiscard != 672 || lastDiscardEnd != 760 || playable != wantPlayable {
+		t.Fatalf("after SeekPCM(9000): firstPlayableDiscard=%d (want 672), lastDiscardEnd=%d (want 760), playable=%d (want %d)",
+			firstPlayableDiscard, lastDiscardEnd, playable, wantPlayable)
+	}
+}
+
+func TestReaderSeekPCMValidatesEmptyEOSGranule(t *testing.T) {
+	var buf bytes.Buffer
+	headBytes, err := (Head{Version: 1, Channels: 1}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagsBytes, err := (Tags{Vendor: "test"}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := NewPacketWriter(&buf, 1)
+	if err := pw.WritePacket(headBytes, PacketWriteOptions{GranulePosition: 0, Flush: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.WritePacket(tagsBytes, PacketWriteOptions{GranulePosition: 0, Flush: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.WritePacket([]byte{0xf8, 0x01, 0x02}, PacketWriteOptions{GranulePosition: 960, Flush: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WritePage(&buf, Page{
+		Version:         StreamVersion,
+		HeaderType:      HeaderEOS,
+		GranulePosition: 5000, // invalid: does not match previous audio page granule 960
+		Serial:          1,
+		Sequence:        3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SeekPCM(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.NextPacket(); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := r.NextPacket(); !errors.Is(err, ErrInvalidOpusStream) {
+			t.Fatalf("attempt %d after SeekPCM(0): got %v, want ErrInvalidOpusStream", attempt, err)
+		}
+	}
+}
+
+func TestReaderSeekPCMNonzeroInitialGranule(t *testing.T) {
+	t.Run("OffsetExceedsPreSkip", func(t *testing.T) {
+		var buf bytes.Buffer
+		w, err := NewWriter(&buf, 1, Head{Version: 1, Channels: 1, PreSkip: 312}, Tags{Vendor: "live"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt := []byte{0xf8, 0x01, 0x02}
+		const packets = 10
+		for i := range packets {
+			opts := PacketWriteOptions{
+				GranulePosition: int64(48000 + (i+1)*960),
+				Flush:           i < packets-1,
+				EOS:             i == packets-1,
+			}
+			if err := w.WritePacket(pkt, opts); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		r, err := NewReader(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		totalPlayable := int64(packets * 960)
+		if err := r.SeekPCM(totalPlayable + 1); !errors.Is(err, ErrSeekOutOfRange) {
+			t.Fatalf("SeekPCM(%d) = %v, want ErrSeekOutOfRange", totalPlayable+1, err)
+		}
+		for _, target := range []int64{0, 1000, 8000} {
+			if err := r.SeekPCM(target); err != nil {
+				t.Fatalf("SeekPCM(%d): %v", target, err)
+			}
+			playable := int64(0)
+			for {
+				p, err := r.NextPacket()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("SeekPCM(%d) NextPacket: %v", target, err)
+				}
+				playable += int64(p.Duration48k - p.DiscardStart - p.DiscardEnd)
+			}
+			want := totalPlayable - target
+			if playable != want {
+				t.Fatalf("SeekPCM(%d): got %d playable samples, want %d", target, playable, want)
+			}
+		}
+		if err := r.SeekPCM(totalPlayable); err != nil {
+			t.Fatalf("SeekPCM(end): %v", err)
+		}
+		if _, err := r.NextPacket(); !errors.Is(err, io.EOF) {
+			t.Fatalf("after SeekPCM(end): got %v, want EOF", err)
+		}
+	})
+
+	t.Run("OffsetPartiallyConsumesPreSkip", func(t *testing.T) {
+		var buf bytes.Buffer
+		w, err := NewWriter(&buf, 2, Head{Version: 1, Channels: 1, PreSkip: 1200}, Tags{Vendor: "live"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt := []byte{0xf8, 0x01, 0x02}
+		// Initial offset = 600 (granule 1560 for 960-sample packet); remaining pre-skip = 600, playable = 360.
+		if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: 1560, EOS: true}); err != nil {
+			t.Fatal(err)
+		}
+		r, err := NewReader(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.SeekPCM(361); !errors.Is(err, ErrSeekOutOfRange) {
+			t.Fatalf("SeekPCM(361) = %v, want ErrSeekOutOfRange", err)
+		}
+		if err := r.SeekPCM(100); err != nil {
+			t.Fatal(err)
+		}
+		p, err := r.NextPacket()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.Duration48k - p.DiscardStart - p.DiscardEnd; got != 260 {
+			t.Fatalf("SeekPCM(100): playable=%d, want 260 (discardStart=%d)", got, p.DiscardStart)
+		}
+	})
 }

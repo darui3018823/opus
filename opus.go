@@ -516,6 +516,28 @@ func (e *Encoder) syncSignalType() {
 	}
 }
 
+// checkPCMInputLen verifies that a PCM input slice of length have holds at
+// least frameSize*channels samples without overflowing int.
+func checkPCMInputLen(have, frameSize, channels int) (int, error) {
+	if frameSize < 0 || channels <= 0 {
+		return 0, fmt.Errorf("%w: insufficient PCM data: got %d, need %d frames of %d channels", ErrBadArg, have, frameSize, channels)
+	}
+	if frameSize <= math.MaxInt/255 {
+		required := frameSize * channels
+		if have < required {
+			return 0, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, have, required)
+		}
+		return required, nil
+	}
+	if frameSize > have/channels {
+		if frameSize <= math.MaxInt/channels {
+			return 0, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, have, frameSize*channels)
+		}
+		return 0, fmt.Errorf("%w: insufficient PCM data: got %d, need %d frames of %d channels", ErrBadArg, have, frameSize, channels)
+	}
+	return frameSize * channels, nil
+}
+
 // Encode encodes PCM audio samples
 //
 // pcm contains interleaved 16-bit PCM samples (left, right, left, right, ...)
@@ -527,9 +549,9 @@ func (e *Encoder) Encode(pcm []int16, frameSize int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	expectedSize := frameSize * e.channels
-	if len(pcm) < expectedSize {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), expectedSize)
+	expectedSize, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 
 	// Convert int16 to float64 in a reused buffer: the encoder copies
@@ -561,9 +583,9 @@ func (e *Encoder) Encode24(pcm []int32, frameSize int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	expectedSize := frameSize * e.channels
-	if len(pcm) < expectedSize {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), expectedSize)
+	expectedSize, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 	floatPCM := e.inputScratch(expectedSize)
 	for i := range floatPCM {
@@ -583,9 +605,9 @@ func (e *Encoder) EncodeFloat(pcm []float64, frameSize int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	expectedSize := frameSize * e.channels
-	if len(pcm) < expectedSize {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), expectedSize)
+	expectedSize, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 
 	e.inputLSBDepth, e.inputIntegerAPI = 24, false
@@ -600,9 +622,9 @@ func (e *Encoder) EncodeFloat32(pcm []float32, frameSize int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	expectedSize := frameSize * e.channels
-	if len(pcm) < expectedSize {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), expectedSize)
+	expectedSize, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 	floatPCM := e.inputScratch(expectedSize)
 	kernels.Float32sToFloat64s(floatPCM, pcm[:expectedSize])
@@ -2207,10 +2229,13 @@ func (e *Encoder) validateFrameSize(frameSize int) (int, error) {
 	if base <= 0 || frameSize <= 0 {
 		return 0, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, e.sampleRate)
 	}
-	for _, divisor := range []int{8, 4, 2} {
-		if frameSize*divisor == base {
-			return 1, nil
+	if frameSize < base {
+		for _, divisor := range []int{8, 4, 2} {
+			if frameSize*divisor == base {
+				return 1, nil
+			}
 		}
+		return 0, fmt.Errorf("%w: %w: frameSize %d is not a valid Opus duration at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, e.sampleRate)
 	}
 	if frameSize%base != 0 {
 		return 0, fmt.Errorf("%w: %w: frameSize %d is not a valid Opus duration at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, e.sampleRate)
@@ -2245,6 +2270,9 @@ func frameSizeSelect(application Application, frameSize int, duration ExpertFram
 	}
 	if newSize > frameSize {
 		return bad("selected duration longer than the input")
+	}
+	if newSize <= 0 || newSize > 6*(fs/50) {
+		return bad("not a valid Opus duration")
 	}
 	if 400*newSize != fs && 200*newSize != fs && 100*newSize != fs &&
 		50*newSize != fs && 25*newSize != fs && 50*newSize != 3*fs &&
@@ -3244,8 +3272,15 @@ func (e *Encoder) Reset() error {
 			enc.Reset()
 		}
 	}
-	if e.silkEncoder != nil {
+	if silkRate, ok := silkEncodeSampleRate(e.sampleRate); ok && e.silkSampleRate != silkRate {
+		if err := e.rebuildSILKEncoder(silkRate); err != nil {
+			return err
+		}
+	} else if e.silkEncoder != nil {
 		e.silkEncoder.Reset()
+		for _, r := range e.silkInputResamplers {
+			r.Reset()
+		}
 	}
 	if e.analysis != nil {
 		e.analysis.Reset()
@@ -3257,9 +3292,6 @@ func (e *Encoder) Reset() error {
 	e.libopusMode = framing.ModeHybrid
 	if e.inputResampler != nil {
 		e.inputResampler.Reset()
-	}
-	for _, r := range e.silkInputResamplers {
-		r.Reset()
 	}
 	e.lastDetectedBW = -1
 	e.prevMode = -1
@@ -5310,6 +5342,9 @@ func (d *Decoder) decodePLCFloat(frameSize int) ([]float32, error) {
 		}
 		d.prevMode = framing.ModeCELTOnly
 		d.prevRedundancy = false
+		if d.lastCeltDec != nil {
+			d.lastPitch = d.lastCeltDec.Pitch()
+		}
 		return out, nil
 	}
 
@@ -5420,8 +5455,9 @@ func (d *Decoder) decodeCELTPLCFrame(frameSize int, accum bool) ([]float32, erro
 func isValidLossFrameSize(frameSize, sampleRate int) bool {
 	quantum := sampleRate / 400
 	// opus_decode_native conceals any multiple of 2.5 ms, looping over
-	// opus_decode_frame calls of at most st->frame_size.
-	return quantum > 0 && frameSize > 0 && frameSize%quantum == 0
+	// opus_decode_frame calls of at most st->frame_size. Guard against
+	// frameSize*channels*sizeof(float64) overflowing int.
+	return quantum > 0 && frameSize > 0 && frameSize <= math.MaxInt/16 && frameSize%quantum == 0
 }
 
 func float32ToInt24(dst []int32, src []float32) {
@@ -5711,6 +5747,8 @@ func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32,
 	}
 	out = append(out, silkPCM...)
 
+	d.lastPitch = infoDec.dec.Pitch() * 48 / rateKHz
+	d.silkPitch48 = d.lastPitch
 	d.prevSilkInternalCh = info.channels
 	d.silkPrimaryOwner[ri] = int8(ci + 1)
 	d.lastPacketConfig = config

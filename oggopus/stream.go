@@ -28,6 +28,8 @@ type Reader struct {
 	linkEndOffset       int64
 	linkFinalGranule    int64
 	haveLinkEnd         bool
+	linkStartGranule    int64
+	haveLinkStart       bool
 	linkIndex           int
 	physicalEOF         bool
 	terminalErr         error
@@ -160,13 +162,15 @@ func (r *Reader) validateLogicalEOS() error {
 	if !r.packets.haveEOS {
 		return fmt.Errorf("%w: missing EOS page metadata", ErrInvalidOpusStream)
 	}
-	if r.haveLinkEnd {
-		return nil
+	if !r.haveAudioGranule && r.packets.haveSkippedGranule {
+		r.previousPageGranule = r.packets.skippedGranule
+		r.haveAudioGranule = true
+		r.packets.haveSkippedGranule = false
 	}
 	if !r.haveAudioGranule || r.packets.eosGranule != r.previousPageGranule {
 		return fmt.Errorf("%w: empty EOS granule %d, want %d", ErrInvalidOpusStream, r.packets.eosGranule, r.previousPageGranule)
 	}
-	if r.seeker != nil {
+	if !r.haveLinkEnd && r.seeker != nil {
 		offset, err := r.seeker.Seek(0, io.SeekCurrent)
 		if err != nil {
 			return err
@@ -182,7 +186,9 @@ func (r *Reader) advanceLink() error {
 	packets := NewPacketReader(r.source)
 	headPacket, head, tags, err := readLinkHeaders(packets)
 	if err != nil {
-		if errors.Is(err, io.EOF) {
+		// Only a clean EOF before any page of a new link marks physical end;
+		// EOF after reading OpusHead or an empty BOS+EOS page is a truncated link.
+		if errors.Is(err, io.EOF) && !packets.haveSerial {
 			r.physicalEOF = true
 			return io.EOF
 		}
@@ -208,6 +214,8 @@ func (r *Reader) advanceLink() error {
 	r.seekDiscardActive = false
 	r.atEnd = false
 	r.haveLinkEnd = false
+	r.linkStartGranule = 0
+	r.haveLinkStart = false
 	if r.seeker != nil {
 		r.audioOffset, err = r.seeker.Seek(0, io.SeekCurrent)
 		if err != nil {
@@ -250,6 +258,16 @@ func (r *Reader) readAudioPage() error {
 	for i := range pagePackets {
 		pageDuration += int64(pagePackets[i].Duration48k)
 	}
+	hadAudioGranule := r.haveAudioGranule
+	if !r.haveAudioGranule && r.packets.haveSkippedGranule {
+		r.previousPageGranule = r.packets.skippedGranule
+		r.haveAudioGranule = true
+		r.packets.haveSkippedGranule = false
+		if r.previousPageGranule > 0 && r.preSkipRemaining > 0 {
+			alreadySkipped := min(int64(r.preSkipRemaining), r.previousPageGranule)
+			r.preSkipRemaining -= int(alreadySkipped)
+		}
+	}
 
 	naturalEnd := pageDuration
 	if r.haveAudioGranule {
@@ -276,6 +294,10 @@ func (r *Reader) readAudioPage() error {
 		pageStart = r.previousPageGranule
 	} else if granule >= pageDuration {
 		pageStart = granule - pageDuration
+	}
+	if !hadAudioGranule && !r.haveLinkStart && !r.seekDiscardActive {
+		r.linkStartGranule = max(pageStart, int64(r.Head.PreSkip))
+		r.haveLinkStart = true
 	}
 	if !r.haveAudioGranule && pageStart > 0 && r.preSkipRemaining > 0 {
 		alreadySkipped := min(int64(r.preSkipRemaining), pageStart)

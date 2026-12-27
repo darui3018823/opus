@@ -3,33 +3,33 @@
 package kernels
 
 //go:noescape
-func scaleQ16NEON(x *int32, gain int32, blocks int)
+func scaleQ16NEON(x *int32, gain int32, n int)
 
 //go:noescape
-func scaleInt16Q16NEON(dst *int32, src *int16, gain int32, blocks int)
+func scaleInt16Q16NEON(dst *int32, src *int16, gain int32, n int)
 
 func scaleQ16Arch(x []int32, gain int32) int {
-	blocks := len(x) / 4
-	if !useNEON || blocks == 0 {
+	n := len(x) &^ 3
+	if !useNEON || n == 0 {
 		return 0
 	}
-	scaleQ16NEON(&x[0], gain, blocks)
-	return blocks * 4
+	scaleQ16NEON(&x[0], gain, n)
+	return n
 }
 
 func scaleRowsQ16Arch(rows [][4]int32, gain int32) int {
 	if !useNEON || len(rows) == 0 {
 		return 0
 	}
-	scaleQ16NEON(&rows[0][0], gain, len(rows))
+	scaleQ16NEON(&rows[0][0], gain, len(rows)*4)
 	return len(rows)
 }
 
 func scaleInt16Q16Arch(dst []int32, src []int16, gain int32) int {
-	blocks := len(src) / 8
-	if !useNEON || blocks == 0 {
+	n := len(src) &^ 3
+	if !useNEON || n == 0 {
 		return 0
 	}
-	scaleInt16Q16NEON(&dst[0], &src[0], gain, blocks)
-	return blocks * 8
+	scaleInt16Q16NEON(&dst[0], &src[0], gain, n)
+	return n
 }

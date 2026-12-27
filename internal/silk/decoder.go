@@ -2481,9 +2481,8 @@ func (d *Decoder) synthesize(
 				if sf == 0 {
 					invGainQ31 = silkSMULWB(invGainQ31, ltpScaleQ14) << 2
 				}
-				for i := 0; i < lag+2 && i < filterLen; i++ {
-					sLTPQ15[sLTPBufIdx-i-1] = silkSMULWB(invGainQ31, sLTP[filterLen-i-1])
-				}
+				nScale := min(lag+2, filterLen)
+				kernels.ScaleInt16Q16(sLTPQ15[sLTPBufIdx-nScale:sLTPBufIdx], sLTP[filterLen-nScale:filterLen], invGainQ31)
 			} else if gainAdjQ16 != 1<<16 {
 				kernels.ScaleQ16(sLTPQ15[max(sLTPBufIdx-lag-2, 0):sLTPBufIdx], gainAdjQ16)
 			}

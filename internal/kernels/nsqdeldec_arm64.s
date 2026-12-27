@@ -56,6 +56,11 @@ GLOBL nsqnConst<>(SB), RODATA|NOPTR, $192
 #define wB 240       // LTP coefficients 4 to 1
 #define wLambda 256  // int16(Lambda_Q10)
 #define wLanes 272   // scratch
+#define wSave 288    // registers during warp2
+#define wSrc 368     // where warp2 finds the filter state of each lane
+#define wDst 400     // where it writes the next one
+#define wWarp 408    // the warping
+#define wBuf 416     // two times two filter states of 24 words
 
 // func nsqDelDecNEON(d *NSQDelDec, c *nsqCall) (done int)
 //
@@ -76,6 +81,11 @@ GLOBL nsqnConst<>(SB), RODATA|NOPTR, $192
 // values at once in these; V31 is the VTBL index that does the same to the
 // rows of SAR2_Q14 and SLPC_Q14 (but the newest) when the next sample loads
 // them.
+//
+// Rows of the warped filter need the row before, and that chain bounds the
+// speed. With two states, integer instructions run it in half the time of
+// vectors: R10 is 1 then, SAR2_Q14 is in wBuf, one state after the other, and
+// a state that is replaced takes over the address in wSrc.
 TEXT ·nsqDelDecNEON(SB), NOSPLIT, $0-24
 	MOVD d+0(FP), R0
 	MOVD c+8(FP), R1
@@ -139,6 +149,7 @@ filllpc:
 	FMOVQ F0, wLambda(R26)
 	MOVD  nsqCall_negWarp(R1), R12
 	NEG   R12, R12
+	MOVD  R12, wWarp(R26)
 	LSLW  $15, R12
 	VDUP  R12, V30.S4
 	LSR   $1, R11 // pairs of rows
@@ -217,6 +228,28 @@ initar:
 	SUBS    $1, R14
 	BNE     initar
 
+	VMOV V20.S[2], R12
+	CMPW $0, R12
+	CSET EQ, R10
+	CBZ  R10, initslpc
+	ADD  $NSQStates_SAR2Q14, R0, R12
+	ADD  $wBuf, R26, R13
+	MOVD R13, (wSrc+0)(R26)
+	ADD  $96, R13, R14
+	MOVD R14, (wSrc+8)(R26)
+	ADD  $192, R13, R14
+	MOVD R14, wDst(R26)
+	LSL  $1, R11, R14
+
+initbuf:
+	LDPW   (R12), (R15, R16)
+	ADD    $16, R12
+	MOVW   R16, 96(R13)
+	MOVW.P R15, 4(R13)
+	SUBS   $1, R14
+	BNE    initbuf
+
+initslpc:
 	ADD  $NSQDelDec_SLPCQ14, R0, R6
 	MOVD R6, R12
 	MOVD $8, R14
@@ -372,6 +405,8 @@ lpcnewest:
 	VADD V2.S4, V0.S4, V0.S4
 	VSHL $4, V0.S4, V10.S4
 
+	CBNZ R10, warp2
+
 	// The warped filter, see warpedWarpMax: V1 = t[j-1], V2 = s[j-1] or Diff
 	VEOR  V1.B16, V1.B16, V1.B16
 	VORR  V23.B16, V23.B16, V2.B16
@@ -401,6 +436,7 @@ warp:
 	SUBS    $1, R14
 	BNE     warp
 
+shaped:
 	// V11 = n_AR_Q14, V12 = n_LF_Q14
 	FMOVQ   wTilt(R26), F4
 	WORD $0x4ea4b704 // SQDMULH V4.S4, V24.S4, V4.S4
@@ -603,6 +639,10 @@ ranked:
 	RBIT   R13, R13
 	CLZ    R13, R13
 	LSR    $4, R13
+	ADD    R13<<3, R26, R16
+	ADD    R12<<3, R26, R17
+	MOVD   wSrc(R16), R16
+	MOVD   R16, wSrc(R17)
 	VDUP   R12, V6.S4
 	VDUP   R13, V8.S4
 	VCMEQ  V20.S4, V6.S4, V6.S4 // the lanes to replace
@@ -757,7 +797,8 @@ store:
 	LSR   $4, R4
 	MOVD  R4, nsqCall_index(R1)
 
-	ADD $NSQStates_SAR2Q14, R0, R12
+	ADD  $NSQStates_SAR2Q14, R0, R12
+	CBNZ R10, lastbuf
 
 lastar:
 	FLDPQ   (R12), (F0, F1)
@@ -766,7 +807,9 @@ lastar:
 	FSTPQ.P (F0, F1), 32(R12)
 	SUBS    $1, R11
 	BNE     lastar
-	MOVD    $15, R14
+
+lastrows:
+	MOVD $15, R14
 
 lastlpc:
 	FMOVQ   (R6), F0
@@ -816,3 +859,100 @@ winner:
 	ADD   R23<<2, R26, R12
 	MOVWU wLanes(R12), R19
 	B     output
+
+warp2:
+	// The same for two states: R7 and R12 are s[j-1] or Diff, R8 and R15
+	// t[j-1], R19 and R23 the sums. Words in 64-bit registers, whose upper
+	// halves do not matter.
+	STP   (R2, R3), (wSave+0)(R26)
+	STP   (R4, R5), (wSave+16)(R26)
+	STP   (R7, R8), (wSave+32)(R26)
+	STP   (R9, R20), (wSave+48)(R26)
+	STP   (R21, R22), (wSave+64)(R26)
+	MOVD  (wSrc+0)(R26), R2
+	MOVD  (wSrc+8)(R26), R3
+	MOVD  wDst(R26), R4
+	MOVD  wWarp(R26), R5
+	ADD   $(2*wBuf+192), R26, R13
+	ADD   R26, R13
+	SUB   R4, R13
+	MOVD  R13, wDst(R26)
+	MOVD  R4, (wSrc+0)(R26)
+	ADD   $96, R4, R13
+	MOVD  R13, (wSrc+8)(R26)
+	ADD   $wAR, R26, R13
+	MOVD  R11, R14
+	MOVD  R11, R19 // half the order
+	MOVD  R11, R23
+	VMOV  V23.D[0], R7
+	LSR   $32, R7, R12
+	MOVD  ZR, R8
+	MOVD  ZR, R15
+
+pair:
+	LDPW.P 8(R13), (R20, R21)
+	LDPW.P 8(R2), (R9, R10)
+	SUBW   R8, R9, R22
+	LSL    $16, R7
+	SMADDL R5, R7, R22, R8
+	ASR    $16, R8
+	SMULL  R20, R8, R22
+	ASR    $31, R22
+	ADDW   R22, R19
+	SUBW   R8, R10, R22
+	LSL    $16, R9
+	SMADDL R5, R9, R22, R7
+	ASR    $16, R7
+	SMULL  R21, R7, R22
+	ASR    $31, R22
+	ADDW   R22, R19
+	STPW   (R8, R7), 0(R4)
+	MOVD   R7, R8
+	MOVD   R10, R7
+	LDPW.P 8(R3), (R16, R17)
+	SUBW   R15, R16, R22
+	LSL    $16, R12
+	SMADDL R5, R12, R22, R15
+	ASR    $16, R15
+	SMULL  R20, R15, R22
+	ASR    $31, R22
+	ADDW   R22, R23
+	SUBW   R15, R17, R22
+	LSL    $16, R16
+	SMADDL R5, R16, R22, R12
+	ASR    $16, R12
+	SMULL  R21, R12, R22
+	ASR    $31, R22
+	ADDW   R22, R23
+	STPW   (R15, R12), 96(R4)
+	MOVD   R12, R15
+	MOVD   R17, R12
+	ADD    $8, R4
+	SUBS   $1, R14
+	BNE    pair
+
+	MOVWU R19, R19
+	ORR   R23<<32, R19
+	VDUP  R19, V3.D2
+	MOVD  $1, R10
+	LDP   (wSave+0)(R26), (R2, R3)
+	LDP   (wSave+16)(R26), (R4, R5)
+	LDP   (wSave+32)(R26), (R7, R8)
+	LDP   (wSave+48)(R26), (R9, R20)
+	LDP   (wSave+64)(R26), (R21, R22)
+	B     shaped
+
+lastbuf:
+	MOVD (wSrc+0)(R26), R13
+	MOVD (wSrc+8)(R26), R14
+	LSL  $1, R11, R17
+
+lastpair:
+	MOVWU.P 4(R13), R15
+	MOVWU.P 4(R14), R16
+	ORR     R16<<32, R15
+	VDUP    R15, V0.D2
+	FMOVQ.P F0, 16(R12)
+	SUBS    $1, R17
+	BNE     lastpair
+	B       lastrows

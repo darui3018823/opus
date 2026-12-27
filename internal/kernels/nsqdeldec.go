@@ -13,7 +13,7 @@ type NSQDelDec struct {
 	NSQStates
 	SLPCQ14 [LPCRows][4]int32 // the newest sample is row 15 between subframes
 
-	work [nsqWorkSize]byte
+	work [nsqWorkSize]byte // the kernel's working copies, laid out in its source
 }
 
 // NSQStates are the states apart from the synthesized speech.
@@ -51,10 +51,6 @@ func (d *NSQDelDec) Restore(s *NSQDelDecSaved) {
 	d.NSQStates = s.states
 	copy(d.SLPCQ14[:], s.slpc[:])
 }
-
-// nsqWorkSize is the size of the kernel's working copies, whose layout is in
-// nsqdeldec_amd64.s, and what it takes to align them.
-const nsqWorkSize = 2784 + 32
 
 // The paths of states that are not replaced: lane k at every sample.
 var nsqOwnPath = [2][4]uint64{{0, 1<<NSQDelay - 1, 0, 1<<NSQDelay - 1}, {0, 0, 1<<NSQDelay - 1, 1<<NSQDelay - 1}}
@@ -160,7 +156,7 @@ func (d *NSQDelDec) Run(s *NSQSubframe) int {
 	}
 	c := nsqCall{
 		x: &s.X[0], length: n, index: s.Index, from: from, delay: s.Delay,
-		order: len(s.ARQ13), ar: &s.ARQ13[0], lpcOrder: len(s.AQ12), aq12: &s.AQ12[0],
+		states: s.States, order: len(s.ARQ13), ar: &s.ARQ13[0], lpcOrder: len(s.AQ12), aq12: &s.AQ12[0],
 		tail: max(0, (len(s.ARQ13)+3)>>2-headRows/4), gain: s.GainQ10, prevGain: s.PrevGainQ10,
 	}
 	if from < n {
@@ -227,6 +223,7 @@ type nsqCall struct {
 	predLag, shpLag       *int32 // nil without LTP and harmonic shaping
 	ar, aq12              *int16
 	length, delay, index  int
+	states                int
 	from, order, lpcOrder int
 	tail                  int // groups of four rows of the warped filter after the first headRows
 	harmLo, harmHi, b0    int64

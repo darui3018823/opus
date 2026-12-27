@@ -20,6 +20,9 @@ func gain64NEON(x *float64, gain float32, blocks int)
 //go:noescape
 func biquadStereoNEON(dst, src *float64, coef *[6]float32, s *[4]float32, pairs int)
 
+//go:noescape
+func biquadMonoNEON(dst, src *float64, coef *[6]float32, s *[2]float32, blocks int)
+
 func preEmphasisArch(dst []float32, src []float64, coef float32, mem *float32) int {
 	blocks := len(dst) / 4
 	if !useNEON || blocks == 0 {
@@ -72,4 +75,13 @@ func biquadStereoArch(dst, src []float64, coef *[6]float32, s *[4]float32) int {
 	}
 	biquadStereoNEON(&dst[0], &src[0], coef, s, pairs)
 	return pairs
+}
+
+func biquadMonoArch(dst, src []float64, coef *[6]float32, s *[2]float32) int {
+	blocks := len(src) / 4
+	if !useNEON || blocks == 0 {
+		return 0
+	}
+	biquadMonoNEON(&dst[0], &src[0], coef, s, blocks)
+	return blocks * 4
 }

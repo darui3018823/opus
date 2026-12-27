@@ -1,6 +1,10 @@
 package silk
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // LTP gain quantisation (silk_find_LTP_FLP + silk_quant_LTP_gains / VQ_WMat_EC).
 //
@@ -145,6 +149,24 @@ func silkAddPosSat32(a, b int32) int32 {
 	return sum
 }
 
+// ltpGainVQCols holds the three LTP gain codebooks transposed in groups of
+// eight entries for kernels.VQWMatScores.
+var ltpGainVQCols = func() (t [3][][5][8]int32) {
+	cbs := [3][][5]int8{silkLTPGainVQ0[:], silkLTPGainVQ1[:], silkLTPGainVQ2[:]}
+	for p, cb := range cbs {
+		groups := (len(cb) + 7) / 8
+		cols := make([][5][8]int32, groups)
+		for k, row := range cb {
+			g, l := k/8, k%8
+			for r := 0; r < 5; r++ {
+				cols[g][r][l] = int32(row[r])
+			}
+		}
+		t[p] = cols
+	}
+	return t
+}()
+
 // silkVQWMatEC ports silk_VQ_WMat_EC_c: the entropy-constrained,
 // matrix-weighted 5-tap codebook search for one subframe in Q17/Q15/Q8
 // fixed point. It returns the best index, residual energy, rate-distortion
@@ -158,55 +180,20 @@ func silkVQWMatEC(xxQ17 *[ltpOrder * ltpOrder]int32, xXQ17 *[ltpOrder]int32, per
 	for i := range negxXQ24 {
 		negxXQ24[i] = -(xXQ17[i] << 7)
 	}
+	var scoresBuf [40]int32
+	cols := ltpGainVQCols[perIdx]
+	scores := scoresBuf[:8*len(cols)]
+	kernels.VQWMatScores(scores, xxQ17, &negxXQ24, cols)
+
 	rateDistQ8 = math.MaxInt32
 	resNrgQ15 = math.MaxInt32
 	ind = 0
-	mla := func(a, b int32, c int8) int32 { return a + b*int32(c) }
 	for k := range cb {
-		row := cb[k]
-		gainTmpQ7 := int32(cbGain[k])
-		// Quantization error: 1 - 2 * xX * cb + cb' * XX * cb.
-		sum1Q15 := int32(32801) // SILK_FIX_CONST(1.001, 15)
-
-		// Penalty for too large gain.
-		penalty := silkMax32(gainTmpQ7-maxGainQ7, 0) << 11
-
-		// First row of XX_Q17.
-		sum2Q24 := mla(negxXQ24[0], xxQ17[1], row[1])
-		sum2Q24 = mla(sum2Q24, xxQ17[2], row[2])
-		sum2Q24 = mla(sum2Q24, xxQ17[3], row[3])
-		sum2Q24 = mla(sum2Q24, xxQ17[4], row[4])
-		sum2Q24 <<= 1
-		sum2Q24 = mla(sum2Q24, xxQ17[0], row[0])
-		sum1Q15 = silkSMLAWB(sum1Q15, sum2Q24, int16(row[0]))
-
-		// Second row.
-		sum2Q24 = mla(negxXQ24[1], xxQ17[7], row[2])
-		sum2Q24 = mla(sum2Q24, xxQ17[8], row[3])
-		sum2Q24 = mla(sum2Q24, xxQ17[9], row[4])
-		sum2Q24 <<= 1
-		sum2Q24 = mla(sum2Q24, xxQ17[6], row[1])
-		sum1Q15 = silkSMLAWB(sum1Q15, sum2Q24, int16(row[1]))
-
-		// Third row.
-		sum2Q24 = mla(negxXQ24[2], xxQ17[13], row[3])
-		sum2Q24 = mla(sum2Q24, xxQ17[14], row[4])
-		sum2Q24 <<= 1
-		sum2Q24 = mla(sum2Q24, xxQ17[12], row[2])
-		sum1Q15 = silkSMLAWB(sum1Q15, sum2Q24, int16(row[2]))
-
-		// Fourth row.
-		sum2Q24 = mla(negxXQ24[3], xxQ17[19], row[4])
-		sum2Q24 <<= 1
-		sum2Q24 = mla(sum2Q24, xxQ17[18], row[3])
-		sum1Q15 = silkSMLAWB(sum1Q15, sum2Q24, int16(row[3]))
-
-		// Last row.
-		sum2Q24 = negxXQ24[4] << 1
-		sum2Q24 = mla(sum2Q24, xxQ17[24], row[4])
-		sum1Q15 = silkSMLAWB(sum1Q15, sum2Q24, int16(row[4]))
-
+		sum1Q15 := scores[k]
 		if sum1Q15 >= 0 {
+			gainTmpQ7 := int32(cbGain[k])
+			// Penalty for too large gain.
+			penalty := silkMax32(gainTmpQ7-maxGainQ7, 0) << 11
 			// Translate residual energy to bits using the high-rate
 			// assumption (6 dB ==> 1 bit/sample).
 			bitsResQ8 := silkSMULBB(int32(subfrLen), silkLin2Log(sum1Q15+penalty)-(15<<7))

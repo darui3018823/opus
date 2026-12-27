@@ -125,6 +125,8 @@ func polyQ16Arch(y *[8]int32, p, q *[9]int32, x *[8]int32, dd int) bool { return
 
 func burgStepArch(b *Burg, n int) bool { return false }
 
+func resamplerAR2Arch(outQ8 []int32, in []int16, s *[2]int32, a0, a1 int16) bool { return false }
+
 func fftFirst4Arch(f []float32, groups int) int { return 0 }
 
 func fftRadix2Arch(f []float32, groups int) int { return 0 }
@@ -154,6 +156,20 @@ func absSumRowsArch(rows *[5][176]float32, blocks int, sums *[5]float32) bool { 
 func gain64Arch(x []float64, g float32) int { return 0 }
 
 func biquadStereoArch(dst, src []float64, coef *[6]float32, s *[4]float32) int { return 0 }
+
+func biquadMonoArch(dst, src []float64, coef *[6]float32, s *[2]float32) int { return 0 }
+
+func innerProductF32Arch(x, y []float32) (int, float64) { return 0, 0 }
+
+func energyF32Arch(x []float32) (int, float64) { return 0, 0 }
+
+func nlsfVQErrorsArch(errs []int64, target []int16, cb1Q8 []uint8, cb1WghtQ9 []int16, order int) bool {
+	return false
+}
+
+func vqwmatScoresArch(out []int32, xxQ17 *[25]int32, negxXQ24 *[5]int32, cbCols [][5][8]int32) bool {
+	return false
+}
 
 func dotEstimateArch(x, y []float32, sums *[2]float32) int { return 0 }
 

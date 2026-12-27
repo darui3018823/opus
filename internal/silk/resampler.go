@@ -518,18 +518,7 @@ func (s *Resampler) downFIR(out []int16, in []int16) []int16 {
 
 // ar2 mirrors silk_resampler_private_AR2; A_Q14 are s.coefs[0:2].
 func (s *Resampler) ar2(outQ8 []int32, in []int16) {
-	a0, a1 := int64(s.coefs[0]), int64(s.coefs[1])
-	s0, s1 := s.sIIR[0], s.sIIR[1]
-	outQ8 = outQ8[:len(in)]
-	for k, v := range in {
-		out32 := s0 + int32(v)<<8
-		outQ8[k] = out32
-		x := int64(out32 << 2)
-		// silk_SMLAWB(s1, x, a0) and silk_SMULWB(x, a1)
-		s0 = s1 + int32((x*a0)>>16)
-		s1 = int32((x * a1) >> 16)
-	}
-	s.sIIR[0], s.sIIR[1] = s0, s1
+	kernels.ResamplerAR2(outQ8, in, (*[2]int32)(s.sIIR[:2]), s.coefs[0], s.coefs[1])
 }
 
 func downFIRInterpol(out []int16, buf []int32, fold *kernels.FIRFold, firCoefs []int16, firOrder, firFracs int, maxIndexQ16, idxInc int32) []int16 {

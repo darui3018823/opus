@@ -97,3 +97,24 @@ func BiquadStereo(dst, src []float64, b [3]float32, a [2]float32, tiny float32, 
 	}
 	*s = [4]float32{l0, r0, l1, r1}
 }
+
+// BiquadMono runs silk_biquad_res (direct form II transposed) over one channel
+// of contiguous float64 samples:
+//
+//	y = s0 + b0*x;  s0 = (s1 - y*a0) + b1*x;  s1 = (-y*a1 + b2*x) + tiny
+//
+// dst may be src.
+func BiquadMono(dst, src []float64, b [3]float32, a [2]float32, tiny float32, s *[2]float32) {
+	dst = dst[:len(src)]
+	coef := [6]float32{b[0], b[1], b[2], a[0], a[1], tiny}
+	done := biquadMonoArch(dst, src, &coef, s)
+	s0, s1 := s[0], s[1]
+	for i := done; i < len(src); i++ {
+		x := float32(src[i])
+		y := float32(s0 + float32(b[0]*x))
+		s0 = float32(float32(s1-float32(y*a[0])) + float32(b[1]*x))
+		s1 = float32(float32(float32(-y*a[1])+float32(b[2]*x)) + tiny)
+		dst[i] = float64(y)
+	}
+	s[0], s[1] = s0, s1
+}

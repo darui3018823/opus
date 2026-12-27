@@ -48,3 +48,5 @@ func burgStepArch(b *Burg, n int) bool {
 	burgStepAVX(b, n)
 	return true
 }
+
+func resamplerAR2Arch(outQ8 []int32, in []int16, s *[2]int32, a0, a1 int16) bool { return false }

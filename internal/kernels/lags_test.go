@@ -34,7 +34,7 @@ func checkLagProducts(t *testing.T, r *rand.Rand, trial int) {
 func TestLagProducts64MatchGeneric(t *testing.T) { runTrials(t, 62, 600, checkLagProducts64) }
 
 func checkLagProducts64(t *testing.T, r *rand.Rand, trial int) {
-	groups, k := r.Intn(30), r.Intn(20)
+	groups, k := r.Intn(110), r.Intn(20)
 	x, y := make([]float32, 4*groups), make([]float32, 4*groups+k)
 	fillFloat32(r, x, trial%4 == 0)
 	fillFloat32(r, y, trial%4 == 0)
@@ -49,6 +49,20 @@ func checkLagProducts64(t *testing.T, r *rand.Rand, trial int) {
 		if math.Float64bits(a[i]) != math.Float64bits(b[i]) && !(a[i] != a[i] && b[i] != b[i]) {
 			t.Fatalf("trial %d groups %d: sum %d of %d got %v want %v", trial, groups, i, k, a[i], b[i])
 		}
+	}
+}
+
+func BenchmarkLagProducts64(b *testing.B) {
+	// One subframe of the Burg analysis at 16 kHz.
+	r := rand.New(rand.NewSource(64))
+	x := make([]float32, 96)
+	for i := range x {
+		x[i] = float32(r.NormFloat64() * 3000)
+	}
+	var sums [16]float64
+	for range b.N {
+		LagProducts64(x, x[1:], 20, sums[:8])
+		LagProducts64(x, x[9:], 18, sums[8:])
 	}
 }
 

@@ -9,6 +9,9 @@ func lag8NEON(x, y *float32, lags *int, blocks int, sums *float32)
 func lag64x4NEON(x, y *float32, groups int, sums *float64)
 
 //go:noescape
+func lag64x8NEON(x, y *float32, groups int, sums *float64)
+
+//go:noescape
 func lpcRes16NEON(dst, s, coef *float32, order, blocks int)
 
 func lagProductsArch(x, y []float32, lags []int, sums []float32) int {
@@ -32,8 +35,12 @@ func lagProducts64Arch(x, y []float32, groups int, sums []float64) int {
 		return 0
 	}
 	k := 0
-	for ; k+4 <= len(sums); k += 4 {
+	for ; k+8 <= len(sums); k += 8 {
+		lag64x8NEON(&x[0], &y[k], groups, &sums[k])
+	}
+	if k+4 <= len(sums) {
 		lag64x4NEON(&x[0], &y[k], groups, &sums[k])
+		k += 4
 	}
 	return k
 }

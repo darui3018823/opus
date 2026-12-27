@@ -3,6 +3,7 @@ package kernels
 import (
 	"math"
 	"math/rand"
+	"runtime"
 	"testing"
 )
 
@@ -293,10 +294,87 @@ func TestNSQDelDecRejects(t *testing.T) {
 			t.Errorf("%s: did %d samples", name, n)
 		}
 	}
+	if runtime.GOARCH != "amd64" {
+		return // the other kernels take all states
+	}
 	d.RDQ10[1] = 1 << 29
 	if s := good; d.Run(&s) != 0 {
 		t.Error("cost out of range accepted")
 	}
+}
+
+// TestNSQDelDecAnyState runs states and inputs that use all 32 bits. A kernel
+// may stop early, but what it did must be right.
+func TestNSQDelDecAnyState(t *testing.T) {
+	if !hasNSQDelDec() {
+		t.Skip("no kernel")
+	}
+	r := rand.New(rand.NewSource(73))
+	done := 0
+	for trial := range 300 {
+		word := func() int32 { return int32(r.Uint32()) >> r.Intn(12) }
+		states, order, lpcOrder, delay := 2+r.Intn(3), 4+2*r.Intn(11), []int{10, 16}[r.Intn(2)], 1+r.Intn(NSQDelay)
+		n := 1 + r.Intn(LPCRows-16)
+		var a NSQDelDec
+		a.Reset()
+		for k := range a.Seed {
+			a.Seed[k], a.LFARQ14[k], a.DiffQ14[k], a.RDQ10[k] = word(), word(), word(), word()
+			for j := range a.SAR2Q14 {
+				a.SAR2Q14[j][k] = word()
+			}
+			for j := range 16 {
+				a.SLPCQ14[j][k] = word()
+			}
+			for j := range a.RandState {
+				a.RandState[j][k], a.Pulse[j][k], a.XQQ14[j][k] = r.Int31n(2), word(), word()
+				a.PredQ15[j][k], a.ShapeQ14[j][k] = word(), word()
+			}
+			a.Path[0][k], a.Path[1][k] = r.Uint64()&(1<<NSQDelay-1), 0
+		}
+		words := func(n int) []int32 {
+			s := make([]int32, n)
+			for i := range s {
+				s[i] = word()
+			}
+			return s
+		}
+		halves := func(n int) []int16 {
+			s := make([]int16, n)
+			for i := range s {
+				s[i] = int16(word())
+			}
+			return s
+		}
+		s := NSQSubframe{
+			X: words(n), States: states, Index: r.Intn(NSQDelay), Delay: delay,
+			Pulses: make([]int16, n), XQ: make([]int16, n), ShpQ14: words(600), ShpBase: 300, PredQ15: words(600), PredBase: 300,
+			Voiced: r.Intn(2) == 0, Lag: 100, ShpLag: 101, PredLag: 102,
+			BQ14: halves(5), AQ12: halves(lpcOrder), ARQ13: halves(order), WarpQ16: int16(r.Intn(2*warpedWarpMax+1) - warpedWarpMax),
+			HarmQ14: word(), TiltQ14: word(), LFQ14: word(), GainQ10: r.Int31(), PrevGainQ10: r.Int31(),
+			OffsetQ10: r.Int31n(401), LambdaQ10: r.Int31n(5000),
+		}
+		b, ref := a, s
+		ref.Pulses, ref.XQ = make([]int16, n), make([]int16, n)
+		ref.ShpQ14, ref.PredQ15 = append([]int32(nil), s.ShpQ14...), append([]int32(nil), s.PredQ15...)
+		m := a.Run(&s)
+		done += m
+		if m != n && runtime.GOARCH != "amd64" {
+			t.Fatalf("trial %d: did %d of %d samples", trial, m, n)
+		}
+		ref.X = ref.X[:m]
+		nsqReference(&b, &ref)
+		va, vb := a.view(states, order, m, s.Index, delay), b.view(states, order, m, ref.Index, delay)
+		for k := range va {
+			if i := diffInt32(va[k], vb[k]); i >= 0 {
+				t.Fatalf("trial %d: state %d differs at %d: %d, want %d", trial, k, i, va[k][i], vb[k][i])
+			}
+		}
+		if diffInt16(s.Pulses, ref.Pulses) >= 0 || diffInt16(s.XQ, ref.XQ) >= 0 ||
+			diffInt32(s.ShpQ14, ref.ShpQ14) >= 0 || diffInt32(s.PredQ15, ref.PredQ15) >= 0 {
+			t.Fatalf("trial %d: output differs", trial)
+		}
+	}
+	t.Logf("%d samples", done)
 }
 
 // TestWarpedGrowth computes the largest t that states and inputs of magnitude

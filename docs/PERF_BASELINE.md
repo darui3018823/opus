@@ -967,9 +967,10 @@ fixes made after v1.10.0 changed the mean by 0.1%.
 
 Every packet of the ten cells (3,000 each) matched v1.9.1. It also matched a
 plain-C libopus built on the VM with `-ffp-contract=off`, except for four
-packets of the song at 128 kb/s. There the ARM64 libopus is the one that
-differs: this codec gave the same packets on amd64 and ARM64, and they equal
-the amd64 plain-C libopus. gcc's default on ARM64 fuses multiply and add, so a
+packets of the song at 128 kb/s. Those four come from libopus's `FLOAT_APPROX`,
+which its `configure` turns on for x86 and ARM: with `--disable-float-approx`
+that cell matches too, on ARM64 and on amd64 (checked on 2026-12-28; this
+section first blamed the ARM64 build). gcc's default on ARM64 fuses multiply and add, so a
 default libopus build codes many packets differently.
 
 Other ARM64 CPUs (Apple, Cortex-A) can rank differently.
@@ -1079,3 +1080,63 @@ Kernels on that runner, nanoseconds per call:
 | `LagProducts64` | 446 | 259 |
 | `BurgModifiedF32` | 4130 | 3307 |
 | `A2NLSF` | 5668 | 4775 |
+
+## Three Cloud Machines, AMD and ARM64 (2026-12-28)
+
+The section above, repeated on machines that others can rent: AMD EPYC Genoa
+(Zen 4, `c3d-standard-4`), Arm Neoverse V2 (`c4a-standard-4`) and Arm Neoverse
+N1 (`t2a-standard-4`). Same tracks and method as the ARM64 sections: 100 s of
+audio, median of five rounds, one process at a time, Go 1.27.5. libopus 1.6.1
+is its `configure` default with gcc 13.3 `-O2`: SIMD with run-time detection
+and float approximations. (The libopus builds of the i7-11700 sections had no
+float approximations.) "Now" is `5586344`, the code of the section above, and
+"before" is `2d37852`. Numbers are times real time.
+
+AMD EPYC Genoa (Zen 4):
+
+| Task | v1.9.1 | v1.10.0 | before | now | libopus plain C | libopus SIMD | now / before | now / SIMD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 79x | 263x | 264x | 270x | 111x | 148x | 1.02 | 1.82 |
+| encode 64 kb/s | 83x | 252x | 251x | 254x | 122x | 155x | 1.01 | 1.63 |
+| encode 128 kb/s | 67x | 185x | 184x | 186x | 99x | 128x | 1.01 | 1.46 |
+| encode SILK-only, complexity 5 | 143x | 329x | 339x | 354x | 203x | 219x | 1.04 | 1.61 |
+| encode SILK-only, complexity 10 | 84x | 262x | 268x | 279x | 108x | 150x | 1.04 | 1.85 |
+| decode 64 kb/s | 409x | 814x | 821x | 815x | 531x | 554x | 0.99 | 1.47 |
+| decode SILK-only, complexity 5 | 1184x | 2419x | 2455x | 2418x | 1169x | 1171x | 0.98 | 2.07 |
+| decode SILK-only, complexity 10 | 1188x | 2459x | 2533x | 2451x | 1180x | 1179x | 0.97 | 2.08 |
+
+Median spread 0.7%, largest 5.8%.
+
+Arm Neoverse V2:
+
+| Task | v1.9.1 | v1.10.0 | before | now | libopus plain C | libopus SIMD | now / before | now / SIMD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 91x | 197x | 215x | 233x | 137x | 162x | 1.08 | 1.44 |
+| encode 64 kb/s | 103x | 237x | 236x | 236x | 144x | 157x | 1.00 | 1.51 |
+| encode 128 kb/s | 83x | 177x | 177x | 177x | 118x | 127x | 1.00 | 1.39 |
+| encode SILK-only, complexity 5 | 142x | 229x | 289x | 336x | 260x | 288x | 1.16 | 1.17 |
+| encode SILK-only, complexity 10 | 88x | 164x | 197x | 237x | 139x | 174x | 1.20 | 1.36 |
+| decode 64 kb/s | 467x | 786x | 784x | 799x | 663x | 682x | 1.02 | 1.17 |
+| decode SILK-only, complexity 5 | 1557x | 2486x | 2517x | 2601x | 1803x | 1828x | 1.03 | 1.42 |
+| decode SILK-only, complexity 10 | 1564x | 2521x | 2557x | 2630x | 1819x | 1840x | 1.03 | 1.43 |
+
+Median spread 0.4%, largest 2.6%.
+
+Arm Neoverse N1:
+
+| Task | v1.9.1 | v1.10.0 | before | now | libopus plain C | libopus SIMD | now / before | now / SIMD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 57x | 118x | 129x | 133x | 98x | 111x | 1.03 | 1.20 |
+| encode 64 kb/s | 67x | 145x | 144x | 145x | 110x | 118x | 1.01 | 1.22 |
+| encode 128 kb/s | 54x | 111x | 110x | 111x | 90x | 96x | 1.00 | 1.15 |
+| encode SILK-only, complexity 5 | 88x | 150x | 187x | 217x | 173x | 188x | 1.16 | 1.16 |
+| encode SILK-only, complexity 10 | 57x | 110x | 134x | 146x | 95x | 113x | 1.09 | 1.29 |
+| decode 64 kb/s | 280x | 498x | 502x | 500x | 425x | 430x | 0.99 | 1.16 |
+| decode SILK-only, complexity 5 | 819x | 1506x | 1532x | 1522x | 1007x | 1042x | 0.99 | 1.46 |
+| decode SILK-only, complexity 10 | 824x | 1527x | 1538x | 1541x | 1011x | 1049x | 1.00 | 1.47 |
+
+Median spread 1.0%, largest 2.8%.
+
+On all three machines the packets of the ten cells (5,000 each) equal those of
+v1.9.1. The decoder did not change between "before" and "now"; the differences
+of up to 3% in the decode rows are probably due to code placement.

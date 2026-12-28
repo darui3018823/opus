@@ -176,7 +176,9 @@ amd64 benchmark で平均約 13%、デコードは最大 22% 速くなりまし�
 float 入力のエンコード結果を plain-C libopus と一致させました。v1.10.0 は記録済み amd64
 benchmark で v1.9.1 の約 2.5 倍速く、実音源 4 曲の測定では SIMD 版 libopus 1.6.1 を
 上回りました。SILK-only から別レートの hybrid へ移るときの SILK 状態の引き継ぎも
-修正しました。これらは回帰用
+修正しました。v1.11.0 は ARM64 の 2 機種で SILK-only 音声のエンコードが v1.10.0 の
+1.3〜1.5 倍速くなり、plain-C libopus との既知の差分をすべて解消し、Ogg Opus の
+読み書きとシークの不具合も修正しました。これらは回帰用
 fixture とローカル測定であり、一般的な品質・性能保証ではありません。条件と数値は
 [real-corpus scoreboard](docs/REAL_CORPUS_SCOREBOARD.md) と
 [performance baseline](docs/PERF_BASELINE.md) を参照してください。

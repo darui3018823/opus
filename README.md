@@ -193,7 +193,10 @@ unchanged; `-tags purego` keeps the pure Go paths. v1.9.1 makes float input
 containing NaN encode like plain-C libopus. v1.10.0 is about 2.5x as fast as
 v1.9.1 in the recorded amd64 benchmarks, faster than a SIMD build of libopus
 1.6.1 on four real-audio tracks, and carries the SILK state over when a
-stream moves from SILK-only to hybrid at another rate. These are regression fixtures and local measurements,
+stream moves from SILK-only to hybrid at another rate. v1.11.0 encodes
+SILK-only speech 1.3x to 1.5x as fast as v1.10.0 on two ARM64 machines, fixes
+the last known differences from plain-C libopus, and fixes several Ogg Opus
+reading, writing and seeking bugs. These are regression fixtures and local measurements,
 not universal quality or performance guarantees; see
 [the real-corpus scoreboard](docs/REAL_CORPUS_SCOREBOARD.md) and
 [the performance baseline](docs/PERF_BASELINE.md) for conditions and values.

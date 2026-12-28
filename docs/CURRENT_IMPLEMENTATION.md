@@ -26,8 +26,8 @@ The `oggopus` subpackage implements Ogg page and Ogg Opus container APIs.
 Constants are in `constants.go` and package-level error values in `errors.go`.
 Public version constants are generated into `version_gen.go` from the
 repository-level `VERSION` file; `go generate ./...` refreshes them and CI
-rejects generated-file drift. `VERSION` holds `1.10.0`, the release candidate
-after `v1.9.1`.
+rejects generated-file drift. `VERSION` holds `1.11.0`, the release candidate
+after `v1.10.0`.
 Release preparation follows [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md),
 and compatibility-breaking cleanup is recorded separately in
 [`docs/V2_API_CANDIDATES.md`](V2_API_CANDIDATES.md).
@@ -1804,7 +1804,21 @@ Behavior changes from the audit fixes that callers can observe:
   wider bandwidth mid-stream takes this path, and so does a surround bitrate
   change; it was the multistream bitrate jump listed under v1.9.1. Gate:
   `TestAuditHybridRateSwitch`.
-- Unreleased (after v1.10.0): the two differences left open in v1.10.0 are
+- v1.11.0 is a minor release with no public API change: the ARM64 SILK encoder
+  and decoder run many more NEON kernels. SILK-only encoding of real audio is
+  1.33x to 1.47x as fast as v1.10.0 on Neoverse V2 and N1, and 1.06x to 1.08x
+  on Zen 4 (`docs/PERF_BASELINE.md`). It contains the libopus differences of
+  the next item and these API and container fixes. `PacketPad`,
+  `MultistreamPacketPad`, `MultistreamPacketGetNumSamples`, the projection
+  encoder and the frame size arguments return an error for sizes that no
+  packet or frame can have, instead of a panic or a huge allocation;
+  `Pitch()` follows a packet recovered by FEC; `Encoder.Reset` restores the
+  initial SILK rate under `ModePolicyLegacy`. `oggopus`: flushing inside a
+  packet no longer marks the next page as continued, the granule survives
+  pages that only continue a dropped packet, `SeekPCM` honours a stream that
+  does not start at granule 0 and still checks the last page, and a truncated
+  chained stream is an error instead of a clean end.
+- v1.11.0: the two differences left open in v1.10.0 are
   fixed, together with others found while tracing them. Encoder: a redundant
   frame in a hybrid packet is sized after its flags are coded; the prediction
   gain limit after a SILK reset is rounded to float32; prediction disabled,

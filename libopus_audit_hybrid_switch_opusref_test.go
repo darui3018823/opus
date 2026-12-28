@@ -90,3 +90,47 @@ func TestAuditHybridRateSwitch(t *testing.T) {
 		})
 	}
 }
+
+// TestAuditCELTToHybridTightBudget alternates 5 ms packets, which are always
+// CELT-only, with 10 and 20 ms hybrid packets, so every hybrid run starts with
+// a leading redundant CELT frame. At these rates SILK often leaves less room
+// than the redundancy asks for, and libopus clamps its size with the bits left
+// after the two redundancy flags.
+func TestAuditCELTToHybridTightBudget(t *testing.T) {
+	auditSkip(t)
+	for _, rate := range []int{24000, 48000} {
+		for _, ch := range []int{1, 2} {
+			for _, ms := range []int{10, 20} {
+				for br := 20000; br <= 48000; br += 2000 {
+					for _, mode := range []string{"vbr", "cbr", "cbr-fec"} {
+						name := fmt.Sprintf("%dk/ch%d/%dms/br%d/%s", rate/1000, ch, ms, br, mode)
+						t.Run(name, func(t *testing.T) {
+							t.Parallel()
+							c := aCfg{name: name, rate: rate, ch: ch, app: "voip"}
+							c.steps = []aStep{{op: 'q'}, cs("bitrate", br), cs("complexity", 5), cs("signal", 3001), cs("bw", 1104), cs("vbr", 1)}
+							if mode != "vbr" {
+								c.steps = append(c.steps, cs("vbr", 0))
+							}
+							if mode == "cbr-fec" {
+								c.steps = append(c.steps, cs("fec", 1), cs("loss", 50))
+							}
+							samples := 0
+							add := func(n int) {
+								c.steps = append(c.steps, aStep{op: 'e', val: n})
+								samples += n
+							}
+							for i := 0; i < 40; i++ {
+								add(rate / 200)
+								for j := 0; j <= i%3; j++ {
+									add(rate * ms / 1000)
+								}
+							}
+							c.pcm = auditSpeech(rate, ch, samples)
+							auditReport(t, c)
+						})
+					}
+				}
+			}
+		}
+	}
+}

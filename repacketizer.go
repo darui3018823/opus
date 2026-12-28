@@ -1,6 +1,9 @@
 package opus
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // Repacketizer combines Opus frames with matching TOC configurations without
 // decoding and re-encoding their audio, like libopus's OpusRepacketizer. The
@@ -63,7 +66,8 @@ func (r *Repacketizer) OutRange(begin, end int) ([]byte, error) {
 // packet padding, like opus_packet_pad: the encoded Opus frames are not
 // modified, extensions in the packet's padding are kept, and the returned slice
 // is caller-owned. A newLen equal to len(packet) returns a copy without
-// parsing the packet; a smaller one, or an empty packet, returns ErrBadArg.
+// parsing the packet; a smaller one, one above math.MaxInt32 (the limit of the
+// C API), or an empty packet, returns ErrBadArg.
 func PacketPad(packet []byte, newLen int) ([]byte, error) {
 	if len(packet) < 1 {
 		return nil, fmt.Errorf("%w: empty packet", ErrBadArg)
@@ -73,6 +77,9 @@ func PacketPad(packet []byte, newLen int) ([]byte, error) {
 	}
 	if newLen < len(packet) {
 		return nil, fmt.Errorf("%w: padded length %d is smaller than packet length %d", ErrBadArg, newLen, len(packet))
+	}
+	if newLen > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: padded length %d does not fit in 32 bits", ErrBadArg, newLen)
 	}
 	var toc byte
 	var framesize int
@@ -112,7 +119,8 @@ func unpadPacket(packet []byte, maxlen int, selfDelimited bool) ([]byte, error) 
 // exactly newLen bytes, like opus_multistream_packet_pad: the first
 // streams-1 self-delimited packets are kept as they are and the final
 // elementary packet is padded with PacketPad. A newLen equal to len(packet)
-// returns a copy; a smaller one, or an empty packet, returns ErrBadArg.
+// returns a copy; a smaller one, one above math.MaxInt32, or an empty packet,
+// returns ErrBadArg.
 func MultistreamPacketPad(packet []byte, streams, newLen int) ([]byte, error) {
 	if len(packet) < 1 {
 		return nil, fmt.Errorf("%w: empty packet", ErrBadArg)
@@ -122,6 +130,9 @@ func MultistreamPacketPad(packet []byte, streams, newLen int) ([]byte, error) {
 	}
 	if newLen < len(packet) {
 		return nil, fmt.Errorf("%w: padded length %d is smaller than packet length %d", ErrBadArg, newLen, len(packet))
+	}
+	if newLen > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: padded length %d does not fit in 32 bits", ErrBadArg, newLen)
 	}
 	amount := newLen - len(packet)
 	offset := 0

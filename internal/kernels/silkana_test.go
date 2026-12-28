@@ -147,3 +147,34 @@ func checkBurgStep(t *testing.T, r *rand.Rand, trial int) {
 		}
 	}
 }
+
+func TestResamplerAR2MatchesScalar(t *testing.T) { runTrials(t, 104, 400, checkResamplerAR2) }
+
+func checkResamplerAR2(t *testing.T, r *rand.Rand, trial int) {
+	n := r.Intn(200)
+	in := make([]int16, n)
+	for i := range in {
+		in[i] = int16(r.Uint32())
+	}
+	a0, a1 := int16(r.Uint32()), int16(r.Uint32())
+	s := [2]int32{int32(r.Uint32()) >> 4, int32(r.Uint32()) >> 4}
+	wantS := s
+	want := make([]int32, n)
+	for k, v := range in {
+		out32 := wantS[0] + int32(v)<<8
+		want[k] = out32
+		x := int64(out32 << 2)
+		wantS[0] = wantS[1] + int32((x*int64(a0))>>16)
+		wantS[1] = int32((x * int64(a1)) >> 16)
+	}
+	got := make([]int32, n)
+	ResamplerAR2(got, in, &s, a0, a1)
+	if s != wantS {
+		t.Fatalf("trial %d n %d: state %v, want %v", trial, n, s, wantS)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("trial %d n %d: out[%d] = %d, want %d", trial, n, i, got[i], want[i])
+		}
+	}
+}

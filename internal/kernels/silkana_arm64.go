@@ -11,6 +11,12 @@ func decimateFoldNEON(dst *int16, buf *int32, f *FIRFold, n int, incQ16 int)
 //go:noescape
 func polyQ16NEON(y *[8]int32, p, q *[9]int32, x *[8]int32, dd int)
 
+//go:noescape
+func burgStepNEON(b *Burg, n int)
+
+//go:noescape
+func resamplerAR2ARM64(outQ8 *int32, in *int16, s *[2]int32, a0, a1 int64, n int)
+
 func ltpResidual32Arch(dst, x, past []float32, b *[5]float32, gain float32) int {
 	blocks := len(dst) / 4
 	if !useNEON || blocks == 0 {
@@ -38,4 +44,18 @@ func polyQ16Arch(y *[8]int32, p, q *[9]int32, x *[8]int32, dd int) bool {
 	return true
 }
 
-func burgStepArch(b *Burg, n int) bool { return false }
+func burgStepArch(b *Burg, n int) bool {
+	if !useNEON {
+		return false
+	}
+	burgStepNEON(b, n)
+	return true
+}
+
+func resamplerAR2Arch(outQ8 []int32, in []int16, s *[2]int32, a0, a1 int16) bool {
+	if !useNEON {
+		return false
+	}
+	resamplerAR2ARM64(&outQ8[0], &in[0], s, int64(a0), int64(a1), len(in))
+	return true
+}

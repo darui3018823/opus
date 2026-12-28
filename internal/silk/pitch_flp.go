@@ -21,8 +21,7 @@ const (
 	peMinLagMs = 2
 	peMaxLag   = peMaxLagMs * peMaxFsKHz // 288
 
-	peDSrchLength  = 24
-	peNbStage3Lags = 5
+	peDSrchLength = 24
 
 	peNbCbksStage2    = 3
 	peNbCbksStage2Ext = 11

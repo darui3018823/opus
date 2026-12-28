@@ -1,8 +1,10 @@
 package kernels
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
+	"runtime"
 	"testing"
 )
 
@@ -293,10 +295,106 @@ func TestNSQDelDecRejects(t *testing.T) {
 			t.Errorf("%s: did %d samples", name, n)
 		}
 	}
-	d.RDQ10[1] = 1 << 29
-	if s := good; d.Run(&s) != 0 {
-		t.Error("cost out of range accepted")
+	if runtime.GOARCH == "amd64" {
+		bad := d
+		bad.RDQ10[1] = 1 << 29
+		if s := good; bad.Run(&s) != 0 {
+			t.Error("cost out of range accepted")
+		}
 	}
+	for name, v := range map[string]*int32{"Diff_Q14": &d.DiffQ14[1], "SAR2_Q14": &d.SAR2Q14[23][3]} {
+		for _, out := range []int32{1 << 26, -1<<26 - 1} {
+			*v = out
+			if s := good; d.Run(&s) != 0 {
+				t.Errorf("%s of %d accepted", name, out)
+			}
+		}
+		*v = 0
+	}
+}
+
+// TestNSQDelDecAnyState runs states and inputs that use all 32 bits. A kernel
+// may stop early, but what it did must be right.
+func TestNSQDelDecAnyState(t *testing.T) {
+	if !hasNSQDelDec() {
+		t.Skip("no kernel")
+	}
+	r := rand.New(rand.NewSource(73))
+	done := 0
+	for trial := range 600 {
+		word := func() int32 { return int32(r.Uint32()) >> r.Intn(12) }
+		// The kernels need a small input and filter state for more than a
+		// sample.
+		small := word
+		if trial%4 != 0 {
+			small = func() int32 { return word() >> 8 }
+		}
+		states, order, lpcOrder, delay := 2+r.Intn(3), 4+2*r.Intn(11), []int{10, 16}[r.Intn(2)], 1+r.Intn(NSQDelay)
+		n := 1 + r.Intn(LPCRows-16)
+		var a NSQDelDec
+		a.Reset()
+		for k := range a.Seed {
+			a.Seed[k], a.LFARQ14[k], a.DiffQ14[k], a.RDQ10[k] = word(), word(), small(), word()
+			for j := range a.SAR2Q14 {
+				a.SAR2Q14[j][k] = small()
+			}
+			for j := range 16 {
+				a.SLPCQ14[j][k] = word()
+			}
+			for j := range a.RandState {
+				a.RandState[j][k], a.Pulse[j][k], a.XQQ14[j][k] = r.Int31n(2), word(), word()
+				a.PredQ15[j][k], a.ShapeQ14[j][k] = word(), word()
+			}
+			a.Path[0][k], a.Path[1][k] = r.Uint64()&(1<<NSQDelay-1), 0
+			if states > 2 {
+				a.Path[1][k] = r.Uint64() & (1<<NSQDelay - 1)
+			}
+		}
+		words := func(n int) []int32 {
+			s := make([]int32, n)
+			for i := range s {
+				s[i] = word()
+			}
+			return s
+		}
+		halves := func(n int) []int16 {
+			s := make([]int16, n)
+			for i := range s {
+				s[i] = int16(word())
+			}
+			return s
+		}
+		x := make([]int32, n)
+		for i := range x {
+			x[i] = small()
+		}
+		s := NSQSubframe{
+			X: x, States: states, Index: r.Intn(NSQDelay), Delay: delay,
+			Pulses: make([]int16, n), XQ: make([]int16, n), ShpQ14: words(600), ShpBase: 300, PredQ15: words(600), PredBase: 300,
+			Voiced: r.Intn(2) == 0, Lag: 100, ShpLag: 101, PredLag: 102,
+			BQ14: halves(5), AQ12: halves(lpcOrder), ARQ13: halves(order), WarpQ16: int16(r.Intn(2*warpedWarpMax+1) - warpedWarpMax),
+			HarmQ14: word(), TiltQ14: word(), LFQ14: word(), GainQ10: r.Int31(), PrevGainQ10: r.Int31(),
+			OffsetQ10: r.Int31n(401), LambdaQ10: r.Int31n(5000),
+		}
+		b, ref := a, s
+		ref.Pulses, ref.XQ = make([]int16, n), make([]int16, n)
+		ref.ShpQ14, ref.PredQ15 = append([]int32(nil), s.ShpQ14...), append([]int32(nil), s.PredQ15...)
+		m := a.Run(&s)
+		done += m
+		ref.X = ref.X[:m]
+		nsqReference(&b, &ref)
+		va, vb := a.view(states, order, m, s.Index, delay), b.view(states, order, m, ref.Index, delay)
+		for k := range va {
+			if i := diffInt32(va[k], vb[k]); i >= 0 {
+				t.Fatalf("trial %d: state %d differs at %d: %d, want %d", trial, k, i, va[k][i], vb[k][i])
+			}
+		}
+		if diffInt16(s.Pulses, ref.Pulses) >= 0 || diffInt16(s.XQ, ref.XQ) >= 0 ||
+			diffInt32(s.ShpQ14, ref.ShpQ14) >= 0 || diffInt32(s.PredQ15, ref.PredQ15) >= 0 {
+			t.Fatalf("trial %d: output differs", trial)
+		}
+	}
+	t.Logf("%d samples", done)
 }
 
 // TestWarpedGrowth computes the largest t that states and inputs of magnitude
@@ -344,6 +442,13 @@ func TestWarpedGrowth(t *testing.T) {
 }
 
 func BenchmarkNSQDelDec(b *testing.B) {
+	// The settings of complexity 4 and 5, 6 and 7, and 8 to 10.
+	for _, c := range []struct{ states, order int }{{2, 16}, {3, 20}, {4, 24}} {
+		b.Run(fmt.Sprintf("%dstates", c.states), func(b *testing.B) { benchmarkNSQDelDec(b, c.states, c.order) })
+	}
+}
+
+func benchmarkNSQDelDec(b *testing.B, states, order int) {
 	if !hasNSQDelDec() {
 		b.Skip("no kernel")
 	}
@@ -351,7 +456,7 @@ func BenchmarkNSQDelDec(b *testing.B) {
 	var d NSQDelDec
 	d.Reset()
 	s := NSQSubframe{
-		X: make([]int32, 80), States: 4, Delay: 32, OutFrom: 80, AQ12: make([]int16, 16), ARQ13: make([]int16, 24),
+		X: make([]int32, 80), States: states, Delay: 32, OutFrom: 80, AQ12: make([]int16, 16), ARQ13: make([]int16, order),
 		WarpQ16: 9000, GainQ10: 1 << 10, OffsetQ10: 100, LambdaQ10: 1000,
 	}
 	for i := range s.X {

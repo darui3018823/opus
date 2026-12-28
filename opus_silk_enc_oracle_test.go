@@ -580,7 +580,7 @@ func stageDiffs(g silk.FrameTrace, c encOracleStages) []string {
 			diffs = append(diffs, fmt.Sprintf("LPC_in_pre[%d] (Go %.9g, C %.9g; len Go %d C %d)", i, gv, cv, len(g.LPCInPre), len(c.lpcInPre)))
 		}
 	}
-	if !eqI16(g.NLSFTargetQ15, c.nlsfTargetQ15) || g.InterpFactor != c.nlsfInterp || math.Float32bits(float32(g.MinInvGain)) != math.Float32bits(c.findLPCMinInv) {
+	if !eqI16(g.NLSFTargetQ15, c.nlsfTargetQ15) || g.InterpFactor != c.nlsfInterp || g.MinInvGain != float64(c.findLPCMinInv) {
 		diffs = append(diffs, fmt.Sprintf("find_LPC (target Go %v C %v; interp Go %d C %d; minInvGain Go %.9g C %.9g)", g.NLSFTargetQ15, c.nlsfTargetQ15, g.InterpFactor, c.nlsfInterp, g.MinInvGain, c.findLPCMinInv))
 	}
 	if !eqI16(g.NLSFQ15, c.nlsfQuantQ15) {

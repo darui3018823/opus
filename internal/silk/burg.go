@@ -170,36 +170,12 @@ func silkEnergyFLP32(x []float64) float64 {
 // silkEnergyF32 is silkEnergyFLP32 over float32 samples: the same four-sample
 // grouping and double accumulation. A float32 square is exact in float64.
 func silkEnergyF32(x []float32) float64 {
-	result := 0.0
-	i := 0
-	for ; i < len(x)-3; i += 4 {
-		xs := x[i : i+4 : i+4]
-		x0, x1, x2, x3 := float64(xs[0]), float64(xs[1]), float64(xs[2]), float64(xs[3])
-		// Each product is rounded on its own (float64(...)) so that no
-		// architecture fuses it into a multiply-add.
-		result += float64(x0*x0) + float64(x1*x1) + float64(x2*x2) + float64(x3*x3)
-	}
-	for ; i < len(x); i++ {
-		v := float64(x[i])
-		result += float64(v * v)
-	}
-	return result
+	return kernels.EnergyF32(x)
 }
 
 // silkInnerProductF32 is silkInnerProductFLP32 over float32 samples.
 func silkInnerProductF32(x, y []float32, n int) float64 {
-	result := 0.0
-	i := 0
-	x, y = x[:n], y[:n]
-	for ; i < n-3; i += 4 {
-		xs, ys := x[i:i+4:i+4], y[i:i+4:i+4]
-		result += float64(float64(xs[0])*float64(ys[0])) + float64(float64(xs[1])*float64(ys[1])) +
-			float64(float64(xs[2])*float64(ys[2])) + float64(float64(xs[3])*float64(ys[3]))
-	}
-	for ; i < n; i++ {
-		result += float64(float64(x[i]) * float64(y[i]))
-	}
-	return result
+	return kernels.InnerProductF32(x[:n], y[:n])
 }
 
 // silkAutocorrLagsF32 sets each out[k] to silkInnerProductF32 of x and its
@@ -339,6 +315,29 @@ func (v *a2nlsfEval) grid(which, k int) int32 {
 	return v.y[(4*which+k&3)&7]
 }
 
+// skip passes the blocks of the grid from entry k on in which polynomial
+// which keeps the sign of ylo, its value at entry k-1. It returns the entry
+// to go on with and the value before that.
+func (v *a2nlsfEval) skip(which, k int, ylo int32) (int, int32) {
+	if !kernels.HasSILKAnalysis() {
+		return k, ylo
+	}
+	for k&3 == 0 && k < lsfCosTabSz {
+		if k>>2 != v.block {
+			v.block = k >> 2
+			kernels.PolyQ16(&v.y, &v.PQ[0], &v.PQ[1], &a2nlsfGrid[v.block], v.dd)
+		}
+		y := (*[4]int32)(v.y[4*which&7:])
+		least := min(ylo, y[0], y[1], y[2], y[3])
+		greatest := max(ylo, y[0], y[1], y[2], y[3])
+		if least <= 0 && greatest >= 0 {
+			break
+		}
+		k, ylo = k+4, y[3]
+	}
+	return k, ylo
+}
+
 // bisect prepares mid for the division of the interval from xlo to xhi.
 func (v *a2nlsfEval) bisect(which int, xlo, xhi int32) {
 	half := func(a, b int32) int32 { return silkRShiftRound(int64(a+b), 1) }
@@ -386,6 +385,10 @@ func silkA2NLSF(NLSF []int16, aQ16 []int32, d int) {
 	iter := 0
 	var thr int32
 	for {
+		if thr == 0 {
+			k, ylo = ev.skip(p, k, ylo)
+			xlo = silkLSFCosTabFixQ12[k-1]
+		}
 		xhi := silkLSFCosTabFixQ12[k]
 		yhi := ev.grid(p, k)
 

@@ -2,6 +2,7 @@ package kernels
 
 import (
 	"bytes"
+	"math"
 	"unsafe"
 )
 
@@ -20,6 +21,16 @@ func Float32sToFloat64s(dst []float64, src []float32) {
 	done := f32to64Arch(dst, src)
 	for i := done; i < len(src); i++ {
 		dst[i] = float64(src[i])
+	}
+}
+
+// Float64sToInt16s sets dst[i] to float32(src[i])*scale for i < len(src),
+// rounded to the nearest integer, ties to even, and saturated.
+func Float64sToInt16s(dst []int16, src []float64, scale float32) {
+	dst = dst[:len(src)]
+	for i := f64toI16Arch(dst, src, scale); i < len(src); i++ {
+		v := int32(math.RoundToEven(float64(float32(src[i]) * scale)))
+		dst[i] = int16(min(max(v, -32768), 32767))
 	}
 }
 

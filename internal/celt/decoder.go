@@ -548,10 +548,8 @@ func (d *Decoder) denormaliseBands(quantLogE []float64, start, end int) {
 		}
 		celtExp2s(gains[start:end])
 		for i := start; i < end; i++ {
-			// Floor of the band energy g*g at 1e-20.
-			g := max(gains[i], 1e-10)
 			band := X[int(EBands48000[i])<<lm : int(EBands48000[i+1])<<lm]
-			kernels.Scale(band, band, g)
+			kernels.Scale(band, band, gains[i])
 		}
 	}
 }

@@ -225,3 +225,69 @@ bqloop:
 	MOVSD X6, 0(DX)
 	MOVSD X7, 8(DX)
 	RET
+
+// BQM_STEP runs one sample of mono DF-II-T using lane 0 of X1=b0*x, X2=b1*x, X0=b2*x.
+// X6=s0, X7=s1, X11=a0, X12=a1, X13=tiny, X14=signbit (-0.0).
+// 3-operand AVX eliminates all MOVSS partial-register stalls.
+#define BQM_STEP(off) \
+	VADDSS    X1, X6, X3;   \
+	VMULSS    X11, X3, X4;  \
+	VSUBSS    X4, X7, X6;   \
+	VADDSS    X2, X6, X6;   \
+	VXORPS    X14, X3, X4;  \
+	VMULSS    X12, X4, X4;  \
+	VADDSS    X0, X4, X4;   \
+	VADDSS    X13, X4, X7;  \
+	VCVTSS2SD X3, X3, X5;   \
+	VMOVSD    X5, off(DI)
+
+// func biquadMonoAVX(dst, src *float64, blocks int, coef *[6]float32, s *[2]float32)
+TEXT ·biquadMonoAVX(SB), NOSPLIT, $0-40
+	MOVQ         dst+0(FP), DI
+	MOVQ         src+8(FP), SI
+	MOVQ         blocks+16(FP), CX
+	MOVQ         coef+24(FP), AX
+	MOVQ         s+32(FP), DX
+	VBROADCASTSS 0(AX), X8
+	VBROADCASTSS 4(AX), X9
+	VBROADCASTSS 8(AX), X10
+	VMOVSS       12(AX), X11 // a0
+	VMOVSS       16(AX), X12 // a1
+	VMOVSS       20(AX), X13 // tiny
+	MOVL         $0x80000000, R8
+	VMOVD        R8, X14     // -0.0 sign bit
+	VMOVSS       0(DX), X6   // s0
+	VMOVSS       4(DX), X7   // s1
+
+bqmloop:
+	VCVTPD2PSY (SI), X0      // 4 float64 -> 4 float32 in 1 instruction
+	VMULPS     X8, X0, X1    // b0*x[0..3]
+	VMULPS     X9, X0, X2    // b1*x[0..3]
+	VMULPS     X10, X0, X0   // b2*x[0..3]
+
+	BQM_STEP(0)
+	VSHUFPS $0x39, X1, X1, X1
+	VSHUFPS $0x39, X2, X2, X2
+	VSHUFPS $0x39, X0, X0, X0
+
+	BQM_STEP(8)
+	VSHUFPS $0x39, X1, X1, X1
+	VSHUFPS $0x39, X2, X2, X2
+	VSHUFPS $0x39, X0, X0, X0
+
+	BQM_STEP(16)
+	VSHUFPS $0x39, X1, X1, X1
+	VSHUFPS $0x39, X2, X2, X2
+	VSHUFPS $0x39, X0, X0, X0
+
+	BQM_STEP(24)
+
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ  bqmloop
+
+	VMOVSS X6, 0(DX)
+	VMOVSS X7, 4(DX)
+	VZEROUPPER
+	RET

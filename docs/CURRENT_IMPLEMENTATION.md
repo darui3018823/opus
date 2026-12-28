@@ -26,8 +26,8 @@ The `oggopus` subpackage implements Ogg page and Ogg Opus container APIs.
 Constants are in `constants.go` and package-level error values in `errors.go`.
 Public version constants are generated into `version_gen.go` from the
 repository-level `VERSION` file; `go generate ./...` refreshes them and CI
-rejects generated-file drift. `VERSION` holds `1.10.0`, the release candidate
-after `v1.9.1`.
+rejects generated-file drift. `VERSION` holds `1.11.0`, the release candidate
+after `v1.10.0`.
 Release preparation follows [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md),
 and compatibility-breaking cleanup is recorded separately in
 [`docs/V2_API_CANDIDATES.md`](V2_API_CANDIDATES.md).
@@ -799,7 +799,8 @@ or the build. On amd64 (without the `purego` tag):
   lag its own SSE or AVX lane, with MULPS/ADDPS and no FMA. AVX is chosen
   at init from CPUID and XCR0.
 - `FIR8Interp` (the SILK IIR/FIR resampler's 8-tap interpolation) uses SSE2
-  PMADDWD; the int32 sums wrap like the scalar code.
+  PMADDWD and AVX2 periodic kernels on amd64, and NEON (including periodic
+  48 kHz upsampling kernels) on arm64; the int32 sums wrap like the scalar code.
 - `WarpedAR4`, `LPC4` and `NSQCand4` (the SILK delayed-decision
   quantizer, two or more states) run the warped AR noise-shaping filter, the
   short-term prediction and the residual/candidate step for all states at
@@ -829,11 +830,16 @@ or the build. On amd64 (without the `purego` tag):
   the tonality analysis (`TonalPhase`, `TonalEnergy`, `GemmAccum`,
   `DownmixClamp`). The pulse search divides instead of cross-multiplying and
   hands every near tie to the scalar step, which decides as libopus does.
-- SILK encoder: `NSQDelDec` (AVX2) runs the whole delayed-decision sample
-  loop, and hands the rest of a subframe back to the Go loop when a filter
-  state nears the range where int32 arithmetic would wrap;
+- SILK encoder: `NSQDelDec` (AVX2, NEON) runs the whole delayed-decision
+  sample loop. Both hand the rest of a subframe back to the Go loop when a
+  filter state or `Diff_Q14` nears the range where int32 arithmetic would wrap;
   `NLSFSearch`, `LagProducts`, `LagProducts64`, `LPCResidual32`,
-  `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis.
+  `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis,
+  `InnerProductF32`, `EnergyF32`, `NLSFVQErrors` and `VQWMatScores` its sums
+  and codebook searches, and `BiquadMono` the mono input filter.
+  `ResamplerAR2`, `LPCInversePredGainQ12`, `ShapeLPC4` and `ShapeWindow4` (the
+  shaping filters of four subframes at once) and `Float64sToInt16s` have a
+  kernel on arm64 only.
 - CELT decoder and output: `Haar`, `StereoMerge`, `Scale`, `ScaleInt32`,
   `TDACWindow`, `Int16ToFloat32`, `InterleaveInt16` and `WithinUnit`.
 - PVQ band order and codebook search: `Deinterleave` (amd64 SSE2 and arm64
@@ -849,9 +855,10 @@ or the build. On amd64 (without the `purego` tag):
 - CELT encoder input (amd64 only): `PreEmphasis`, `PreEmphasisStereo`,
   `DCRejectStereo`, `BiquadStereo`, `StereoEnergies`, `Gain64`, `MDCTFold`
   and `TransientForward`.
-- SILK, amd64 only: `NSQPlain` (the quantizer of complexity 0 and 1),
-  `ScaleQ16`, `ScaleInt16Q16`, and in the decoder `LPCSynth`, `LTPSynth`,
-  `GainToInt16`, `SilkExcitation`, `StereoMSToLR` and `Up2HQ`.
+- SILK: `ScaleQ16`, `ScaleInt16Q16`, and in the decoder `LPCSynth`,
+  `LTPSynth`, `GainToInt16`, `SilkExcitation`, `StereoMSToLR`, `Up2HQ` and
+  `Up2HQ2` have both amd64 (AVX/AVX2) and arm64 (NEON / integer assembly)
+  versions; `NSQPlain` (the quantizer of complexity 0 and 1) is amd64 only.
 - CELT decoder, amd64 only: `Deemphasis2` filters four segments of a stereo
   frame at once and repeats those whose guessed start state was not exact;
   `Exp2s` serves the band energies, `FIR24` and `IIR24` the loss
@@ -859,9 +866,7 @@ or the build. On amd64 (without the `purego` tag):
 
 On arm64 built with Go 1.27 or later (the module's toolchain), the
 kernels have NEON versions with the same contract, apart from those marked
-amd64 only, `DotEstimate32`, `StereoAbsEstimate`, `NSQDelDec`
-(the quantizer uses `WarpedAR4`, `LPC4` and `NSQCand4` there), `Burg`,
-`DownmixClamp`, `MaxAbs64`, `EnergyEstimate64` and the load and store of
+amd64 only, `DotEstimate32`, `StereoAbsEstimate`, `DownmixClamp`, `MaxAbs64`, `EnergyEstimate64` and the load and store of
 `PVQSearch`; arm64 with Go 1.24 to
 1.26, other architectures and `-tags purego` builds use the references. The
 SILK decoder's short-term prediction (`silkLPCPredictQ10`) sums its
@@ -1791,13 +1796,40 @@ Behavior changes from the audit fixes that callers can observe:
   against libopus are in `docs/PERF_BASELINE.md`. It contains the changes
   below, plus fixes for the SILK state owner after a hybrid range overrun
   and for the peak energy of input near float32 overflow. Multistream
-  random-CTL seed 183 and one 1e-13 projection float sample remain open.
+  random-CTL seed 183 and one 1e-13 projection float sample were still open
+  in that release.
 - v1.10.0: a hybrid packet that follows a SILK-only packet at 8 or
   12 kHz now carries the SILK encoder state over to 16 kHz like
   `silk_control_encoder`, instead of starting a fresh encoder. Forcing a
   wider bandwidth mid-stream takes this path, and so does a surround bitrate
   change; it was the multistream bitrate jump listed under v1.9.1. Gate:
   `TestAuditHybridRateSwitch`.
+- v1.11.0 is a minor release with no public API change: the ARM64 SILK encoder
+  and decoder run many more NEON kernels. SILK-only encoding of real audio is
+  1.33x to 1.47x as fast as v1.10.0 on Neoverse V2 and N1, and 1.06x to 1.08x
+  on Zen 4 (`docs/PERF_BASELINE.md`). It contains the libopus differences of
+  the next item and these API and container fixes. `PacketPad`,
+  `MultistreamPacketPad`, `MultistreamPacketGetNumSamples`, the projection
+  encoder and the frame size arguments return an error for sizes that no
+  packet or frame can have, instead of a panic or a huge allocation;
+  `Pitch()` follows a packet recovered by FEC; `Encoder.Reset` restores the
+  initial SILK rate under `ModePolicyLegacy`. `oggopus`: flushing inside a
+  packet no longer marks the next page as continued, the granule survives
+  pages that only continue a dropped packet, `SeekPCM` honours a stream that
+  does not start at granule 0 and still checks the last page, and a truncated
+  chained stream is an error instead of a clean end.
+- v1.11.0: the two differences left open in v1.10.0 are
+  fixed, together with others found while tracing them. Encoder: a redundant
+  frame in a hybrid packet is sized after its flags are coded; the prediction
+  gain limit after a SILK reset is rounded to float32; prediction disabled,
+  the voice activity decision and DTX survive a SILK re-initialisation inside
+  a packet; a CELT transient whose flag does not fit is dropped before the
+  band analysis. Decoder: `denormaliseBands` has no lower limit on the gain,
+  which was the 1e-13 projection sample. 30,000 single-stream and 4,000
+  multistream random-CTL seeds match plain-C libopus 1.6.1. Gates:
+  `TestAuditCELTToHybridTightBudget`, `TestChaosEncoderCTLOracle`,
+  `TestChaosMultistreamCTLOracle`, `TestLPCMinInvGainFormula` and
+  `TestDenormaliseBandsHasNoGainFloor`.
 - `oggopus`: `PacketWriter` keeps the granule of a packet completed on a page
   that ends inside the next packet (it wrote -1, which `Reader` rejected);
   `Writer.Close` before any audio packet returns `ErrInvalidOpusStream`;

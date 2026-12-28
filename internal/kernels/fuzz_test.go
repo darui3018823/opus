@@ -108,7 +108,7 @@ var floatChecks = []kernelCheck{
 	checkDownmixClamp, checkDeemphasis2, checkDeinterleave, checkInterleave, checkExp2s, checkAddFloat32,
 	checkFIR24, checkIIR24,
 	checkPVQLoadAndPulses, checkFFTSmallStages, checkInt16Conversions,
-	checkLagProducts, checkLagProducts64, checkLPCResidual32,
+	checkLagProducts, checkLagProducts64, checkLPCResidual32, checkShapeLPC4, checkShapeWindow4,
 	checkMDCTRotations, checkTDACWindow, checkHalfBand2, checkFIRInPlace32,
 	checkMaxAbs64, checkAbsSumEstimate32, checkLTPResidual32, checkBurgStep, checkGemmAccum,
 	func(t *testing.T, r *rand.Rand, trial int) {
@@ -130,7 +130,7 @@ var floatChecks = []kernelCheck{
 
 var fixedChecks = []kernelCheck{
 	checkDecimateFold, checkPolyQ16, checkScaleQ16, checkLPCSynth, checkLTPSynth, checkSynthGain,
-	checkUp2HQ, checkUp2HQ2, checkSilkExcitation, checkStereoMSToLR, checkCWRSI,
+	checkUp2HQ, checkUp2HQ2, checkSilkExcitation, checkStereoMSToLR, checkCWRSI, checkFloat64sToInt16s,
 	func(t *testing.T, r *rand.Rand, _ int) { checkNLSFSearch(t, r.Intn) },
 	func(t *testing.T, r *rand.Rand, _ int) { checkNSQDelDec(t, r) },
 	func(t *testing.T, r *rand.Rand, _ int) { checkNSQPlain(t, r) },

@@ -162,3 +162,52 @@ func TestSetModePolicyMidStreamResets(t *testing.T) {
 		}
 	})
 }
+
+func TestEncoderResetRestoresSilkSampleRateInLegacyPolicy(t *testing.T) {
+	pcm := make([]int16, 960)
+	for i := range pcm {
+		pcm[i] = int16(12000 * math.Sin(float64(i)*0.05))
+	}
+
+	resetEnc, err := newLegacyEncoder(48000, 1, ApplicationVOIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resetEnc.SetBitrate(8000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resetEnc.Encode(pcm, 960); err != nil {
+		t.Fatal(err)
+	}
+	if err := resetEnc.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if err := resetEnc.SetBitrate(64000); err != nil {
+		t.Fatal(err)
+	}
+	pktReset, err := resetEnc.Encode(pcm, 960)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	freshEnc, err := newLegacyEncoder(48000, 1, ApplicationVOIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := freshEnc.SetBitrate(64000); err != nil {
+		t.Fatal(err)
+	}
+	pktFresh, err := freshEnc.Encode(pcm, 960)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	modeReset, _ := PacketGetMode(pktReset)
+	bwReset, _ := PacketGetBandwidth(pktReset)
+	modeFresh, _ := PacketGetMode(pktFresh)
+	bwFresh, _ := PacketGetBandwidth(pktFresh)
+	if modeReset != modeFresh || bwReset != bwFresh || !bytes.Equal(pktReset, pktFresh) || resetEnc.FinalRange() != freshEnc.FinalRange() {
+		t.Fatalf("after Reset: mode=%d bw=%d range=%08x; fresh: mode=%d bw=%d range=%08x",
+			modeReset, bwReset, resetEnc.FinalRange(), modeFresh, bwFresh, freshEnc.FinalRange())
+	}
+}

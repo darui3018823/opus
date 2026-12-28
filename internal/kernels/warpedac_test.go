@@ -1,6 +1,7 @@
 package kernels
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"testing"
@@ -57,4 +58,23 @@ func TestWarpedAutocorr4MatchesScalar(t *testing.T) {
 			}
 		}
 	})
+}
+
+func BenchmarkWarpedAutocorr4(b *testing.B) {
+	// Complexity 5 and 10, one 20 ms frame at 16 kHz.
+	for _, order := range []int{16, 24} {
+		b.Run(fmt.Sprintf("order%d", order), func(b *testing.B) {
+			r := rand.New(rand.NewSource(32))
+			x := make([][4]float64, 240)
+			for i := range x {
+				for k := range x[i] {
+					x[i][k] = r.NormFloat64() * 3000
+				}
+			}
+			for range b.N {
+				var c [MaxShapeOrder + 1][4]float64
+				WarpedAutocorr4(&c, x, order, 0.24)
+			}
+		})
+	}
 }

@@ -153,4 +153,33 @@ func checkInputFilters(t *testing.T, r *rand.Rand, trial int) {
 	if i := sameSlices(s[:], wantS[:]); i >= 0 {
 		t.Fatalf("biquad n %d: state %v, want %v", len(src), s, wantS)
 	}
+
+	// Mono biquad, out of place and in place, including non-multiples of 4.
+	monoSrc := make([]float64, r.Intn(80))
+	for i := range monoSrc {
+		monoSrc[i] = r.NormFloat64()
+	}
+	sMono := [2]float32{float32(r.NormFloat64()), float32(r.NormFloat64())}
+	wantMonoS := sMono
+	wantMono := make([]float64, len(monoSrc))
+	for i, v := range monoSrc {
+		x := float32(v)
+		y := float32(wantMonoS[0] + float32(b[0]*x))
+		wantMonoS[0] = float32(float32(wantMonoS[1]-float32(y*a[0])) + float32(b[1]*x))
+		wantMonoS[1] = float32(float32(float32(-y*a[1])+float32(b[2]*x)) + tiny)
+		wantMono[i] = float64(y)
+	}
+	monoDst := make([]float64, len(monoSrc))
+	if trial%2 == 1 {
+		monoDst = monoSrc
+	}
+	BiquadMono(monoDst, monoSrc, b, a, tiny, &sMono)
+	for i := range wantMono {
+		if !sameBits(float32(monoDst[i]), float32(wantMono[i])) {
+			t.Fatalf("biquadMono n %d: [%d] = %v, want %v", len(monoSrc), i, monoDst[i], wantMono[i])
+		}
+	}
+	if i := sameSlices(sMono[:], wantMonoS[:]); i >= 0 {
+		t.Fatalf("biquadMono n %d: state %v, want %v", len(monoSrc), sMono, wantMonoS)
+	}
 }

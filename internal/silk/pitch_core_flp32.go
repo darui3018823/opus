@@ -21,9 +21,7 @@ func silkFloat2Int16Even(x float64) int16 {
 }
 
 func silkFloat2ShortArray32(out []int16, in []float64) {
-	for i := range out {
-		out[i] = silkFloat2Int16Even(in[i])
-	}
+	kernels.Float64sToInt16s(out, in[:len(out)], 1)
 }
 
 // silkLog2FLP mirrors silk_log2: (silk_float)(3.32192809488736 * log10(x)).
@@ -190,9 +188,9 @@ type pitchAnalysisScratch struct {
 	pitchL, pitchOut               []int
 	frame8kHz, frame4kHz           []float64
 	frame8FIX, frame4FIX, frameFIX []int16
-	c0, xcorr, ccArr               []float64
+	c0, xcorr, squares             []float64
 	dSrch, dComp, dCompOut         []int
-	cc                             [peMaxNbSubfr][peCBufLen]float64
+	cc                             [peMaxNbSubfr][peCBufLen]float32
 	// float32 copies of the silk_float frames for the float32 kernels.
 	frame4F32, stage2F32, frameF32, xcorr32, wsig32 []float32
 	window                                          sineWindow32
@@ -207,9 +205,7 @@ func float32Copy(buf *[]float32, src []float64) []float32 {
 		*buf = make([]float32, len(src))
 	}
 	dst := (*buf)[:len(src)]
-	for i, v := range src {
-		dst[i] = float32(v)
-	}
+	kernels.Float64sToFloat32s(dst, src)
 	return dst
 }
 
@@ -230,6 +226,9 @@ func pitchXcorr32Into(s *pitchAnalysisScratch, x, y []float32, xcorr []float64, 
 		xcorr[i] = float64(v)
 	}
 }
+
+// stage2Run is how many adjacent lags the second stage correlates at once.
+const stage2Run = 16
 
 // scratchSlice returns (*buf)[:n] cleared, growing *buf when needed.
 func scratchSlice[T any](buf *[]T, n int) []T {
@@ -290,11 +289,12 @@ func silkPitchAnalysisCoreFLP32Scratch(
 		filtState[i] = 0
 	}
 	silkResamplerDown2(filtState[:2], frame4FIX, frame8FIX)
-	silkShort2FloatArray(frame4kHz, frame4FIX)
 
-	// Low-pass filter: silk_ADD_SAT16 on int16-valued floats.
-	for i := frameLength4kHz - 1; i > 0; i-- {
-		frame4kHz[i] = float64(silkSAT16(int32(frame4kHz[i]) + int32(frame4kHz[i-1])))
+	// Low-pass filter: silk_ADD_SAT16 on the samples, then to float.
+	last := int32(0)
+	for i, v := range frame4FIX {
+		frame4kHz[i] = float64(silkSAT16(int32(v) + last))
+		last = int32(v)
 	}
 
 	frame4F32 := float32Copy(&s.frame4F32, frame4kHz)
@@ -383,18 +383,41 @@ func silkPitchAnalysisCoreFLP32Scratch(
 	}
 	stage2Off := peLtpMemLengthMs * 8
 	stage2F := float32Copy(&s.stage2F32, stage2[:stage2Off+nbSubfr*sfLength8kHz])
+	// Above 8 kHz the samples are integers of 16 bits. Sums of their squares
+	// are exact, so energies are differences of running sums.
+	var squares []float64
+	if fsKHz > 8 {
+		squares = scratchSlice(&s.squares, len(stage2F)+1)
+		sum := 0.0
+		for i, v := range stage2F {
+			sum += float64(float64(v) * float64(v))
+			squares[i+1] = sum
+		}
+	}
+	energyAt := func(from int) float64 {
+		if squares != nil {
+			return squares[from+sfLength8kHz] - squares[from]
+		}
+		return silkEnergyF32(stage2F[from : from+sfLength8kHz])
+	}
 	for k := 0; k < nbSubfr; k++ {
 		base := stage2Off + k*sfLength8kHz
-		energyTmp := silkEnergyF32(stage2F[base:base+sfLength8kHz]) + 1.0
-		for j := 0; j < lengthDComp; j++ {
-			d := dCompOut[j]
-			crossCorr := silkInnerProductF32(stage2F[base-d:], stage2F[base:], sfLength8kHz)
-			if crossCorr > 0.0 {
-				energy := silkEnergyF32(stage2F[base-d : base-d+sfLength8kHz])
-				cc[k][d] = f32(2 * crossCorr / (energy + energyTmp))
-			} else {
-				cc[k][d] = 0.0
+		energyTmp := energyAt(base) + 1.0
+		for lags := dCompOut[:lengthDComp]; len(lags) > 0; {
+			// Runs of adjacent lags share their correlation loop.
+			n := 1
+			for n < len(lags) && n < stage2Run && lags[n] == lags[0]+n {
+				n++
 			}
+			var corr [stage2Run]float64
+			last := lags[n-1]
+			kernels.LagProducts64(stage2F[base:base+sfLength8kHz], stage2F[base-last:], sfLength8kHz/4, corr[:(n+3)&^3])
+			for i, d := range lags[:n] {
+				if crossCorr := corr[n-1-i]; crossCorr > 0.0 {
+					cc[k][d] = float32(2 * crossCorr / (energyAt(base-d) + energyTmp))
+				}
+			}
+			lags = lags[n:]
 		}
 	}
 
@@ -415,7 +438,7 @@ func silkPitchAnalysisCoreFLP32Scratch(
 	}
 
 	var nbCbkSearch int
-	cbStage2 := func(i, j int) int { return silkCBLagsStage2[i][j] }
+	cbStage2 := func(i int) []int { return silkCBLagsStage2[i][:] }
 	if nbSubfr == peMaxNbSubfr {
 		if fsKHz == 8 && complexity > silkPEMinComplex {
 			nbCbkSearch = peNbCbksStage2Ext
@@ -423,28 +446,29 @@ func silkPitchAnalysisCoreFLP32Scratch(
 			nbCbkSearch = peNbCbksStage2
 		}
 	} else {
-		cbStage2 = func(i, j int) int { return silkCBLagsStage2_10ms[i][j] }
+		cbStage2 = func(i int) []int { return silkCBLagsStage2_10ms[i][:] }
 		nbCbkSearch = peNbCbksStage2_10
 	}
 
-	ccArr := scratchSlice(&s.ccArr, peNbCbksStage2Ext)
 	nbSubfrF := float64(nbSubfr)
 	shortlagBias := f32(f32(peShortlagBias) * nbSubfrF)
 	prevlagBias := f32(f32(pePrevlagBias) * nbSubfrF)
 	thres2 := f32(nbSubfrF * searchThres2)
 	for k := 0; k < lengthDSrch; k++ {
 		d := dSrch[k]
-		for j := 0; j < nbCbkSearch; j++ {
-			ccArr[j] = 0.0
-			for i := 0; i < nbSubfr; i++ {
-				ccArr[j] = f32(ccArr[j] + cc[i][d+cbStage2(i, j)])
+		var ccArr [peNbCbksStage2Ext]float32
+		sums := ccArr[:nbCbkSearch]
+		for i := 0; i < nbSubfr; i++ {
+			lags := cbStage2(i)[:len(sums)]
+			for j, l := range lags {
+				sums[j] += cc[i][d+l]
 			}
 		}
 		ccmaxNew := -1000.0
 		cbimaxNew := 0
-		for i := 0; i < nbCbkSearch; i++ {
-			if ccArr[i] > ccmaxNew {
-				ccmaxNew = ccArr[i]
+		for i, v := range sums {
+			if float64(v) > ccmaxNew {
+				ccmaxNew = float64(v)
 				cbimaxNew = i
 			}
 		}
@@ -483,30 +507,26 @@ func silkPitchAnalysisCoreFLP32Scratch(
 		cbimax = 0
 		ccmax = -1000.0
 
-		corrSt3 := silkPAnaCalcCorrSt3F32(s, float32Copy(&s.frameF32, frame[:frameLength]), startLag, sfLength, nbSubfr, complexity)
-		energiesSt3 := silkPAnaCalcEnergySt3FLP32(frame, startLag, sfLength, nbSubfr, complexity)
+		frameF := float32Copy(&s.frameF32, frame[:frameLength])
+		var stage3 pitchStage3
+		stage3.init(nbSubfr, complexity)
+		stage3.calcCorr(s, frameF, startLag, sfLength)
+		stage3.calcEnergy(frame, frameF, startLag, sfLength)
 
 		contourBias := f32(f32(peFlatcontourBias) / float64(lag))
 
-		var nbCbk int
-		cbStage3 := func(k, i int) int { return silkCBLagsStage3[k][i] }
-		if nbSubfr == peMaxNbSubfr {
-			nbCbk = silkNbCbkSearchsStage3[complexity]
-		} else {
-			nbCbk = peNbCbksStage3_10
-			cbStage3 = func(k, i int) int { return silkCBLagsStage3_10ms[k][i] }
-		}
-
 		targetOff := peLtpMemLengthMs * fsKHz
-		energyTmp := silkEnergyFLP32(frame[targetOff:targetOff+nbSubfr*sfLength]) + 1.0
+		energyTmp := silkEnergyF32(frameF[targetOff:targetOff+nbSubfr*sfLength]) + 1.0
 		lagCounter := 0
 		for d := startLag; d <= endLag; d++ {
-			for j := 0; j < nbCbk; j++ {
+			for j := 0; j < stage3.nbCbk; j++ {
 				crossCorr := 0.0
 				energy := energyTmp
-				for k := 0; k < nbSubfr; k++ {
-					crossCorr += corrSt3[k][j][lagCounter]
-					energy += energiesSt3[k][j][lagCounter]
+				for k := range stage3.subfr[:nbSubfr] {
+					sf := &stage3.subfr[k]
+					at := sf.cb[j] - sf.lagLow + lagCounter
+					crossCorr += sf.corr[at]
+					energy += sf.energy[at]
 				}
 				var ccmaxNew float64
 				if crossCorr > 0.0 {
@@ -524,13 +544,13 @@ func silkPitchAnalysisCoreFLP32Scratch(
 		}
 
 		for k := 0; k < nbSubfr; k++ {
-			pitchOut[k] = clampInt(lagNew+cbStage3(k, cbimax), minLag, peMaxLagMs*fsKHz)
+			pitchOut[k] = clampInt(lagNew+stage3.subfr[k].cb[cbimax], minLag, peMaxLagMs*fsKHz)
 		}
 		lagIndex = lagNew - minLag
 		contourIndex = cbimax
 	} else {
 		for k := 0; k < nbSubfr; k++ {
-			pitchOut[k] = clampInt(lag+cbStage2(k, cbimax), minLag8kHz, peMaxLagMs*8)
+			pitchOut[k] = clampInt(lag+cbStage2(k)[cbimax], minLag8kHz, peMaxLagMs*8)
 		}
 		lagIndex = lag - minLag8kHz
 		contourIndex = cbimax
@@ -538,93 +558,73 @@ func silkPitchAnalysisCoreFLP32Scratch(
 	return pitchOut, lagIndex, contourIndex, true
 }
 
-// silkPAnaCalcCorrSt3F32 ports silk_P_Ana_calc_corr_st3 on the float32 frame.
-func silkPAnaCalcCorrSt3F32(s *pitchAnalysisScratch, frame []float32, startLag, sfLength, nbSubfr, complexity int) [peMaxNbSubfr][peNbCbksStage3Max][peNbStage3Lags]float64 {
-	var crossCorr [peMaxNbSubfr][peNbCbksStage3Max][peNbStage3Lags]float64
-	var lagRange func(k, col int) int
-	var lagCB func(k, i int) int
-	var nbCbkSearch int
-	if nbSubfr == peMaxNbSubfr {
-		lagRange = func(k, col int) int { return silkLagRangeStage3[complexity][k][col] }
-		lagCB = func(k, i int) int { return silkCBLagsStage3[k][i] }
-		nbCbkSearch = silkNbCbkSearchsStage3[complexity]
-	} else {
-		lagRange = func(k, col int) int { return silkLagRangeStage3_10ms[k][col] }
-		lagCB = func(k, i int) int { return silkCBLagsStage3_10ms[k][i] }
-		nbCbkSearch = peNbCbksStage3_10
+// pitchStage3 holds the correlations and energies of the third stage. The C
+// code spreads them over codebook entries and lags; here they stay by lag:
+// those of entry j and lag number i are at cb[j]-lagLow+i.
+type pitchStage3 struct {
+	nbCbk, nbSubfr int
+	subfr          [peMaxNbSubfr]struct {
+		cb              []int // lag of each codebook entry
+		lagLow, lagHigh int
+		corr, energy    [stage3Lags]float64
 	}
-
-	const scratchSize = 22
-	var scratch [scratchSize]float64
-	var xcorrArr [scratchSize]float64
-	xcorr := xcorrArr[:]
-	target := sfLength << 2
-	for k := 0; k < nbSubfr; k++ {
-		lagCounter := 0
-		lagLow := lagRange(k, 0)
-		lagHigh := lagRange(k, 1)
-		pitchXcorr32Into(s, frame[target:], frame[target-startLag-lagHigh:], xcorr, sfLength, lagHigh-lagLow+1)
-		for j := lagLow; j <= lagHigh; j++ {
-			scratch[lagCounter] = xcorr[lagHigh-j]
-			lagCounter++
-		}
-		delta := lagRange(k, 0)
-		for i := 0; i < nbCbkSearch; i++ {
-			idx := lagCB(k, i) - delta
-			for j := 0; j < peNbStage3Lags; j++ {
-				crossCorr[k][i][j] = scratch[idx+j]
-			}
-		}
-		target += sfLength
-	}
-	return crossCorr
 }
 
-// silkPAnaCalcEnergySt3FLP32 ports silk_P_Ana_calc_energy_st3: the energies
-// are computed recursively in double with float32 snapshots.
-func silkPAnaCalcEnergySt3FLP32(frame []float64, startLag, sfLength, nbSubfr, complexity int) [peMaxNbSubfr][peNbCbksStage3Max][peNbStage3Lags]float64 {
-	var energies [peMaxNbSubfr][peNbCbksStage3Max][peNbStage3Lags]float64
-	var lagRange func(k, col int) int
-	var lagCB func(k, i int) int
-	var nbCbkSearch int
+// stage3Lags is SCRATCH_SIZE, the most lags of a subframe.
+const stage3Lags = 22
+
+func (p *pitchStage3) init(nbSubfr, complexity int) {
+	p.nbSubfr = nbSubfr
+	p.nbCbk = peNbCbksStage3_10
 	if nbSubfr == peMaxNbSubfr {
-		lagRange = func(k, col int) int { return silkLagRangeStage3[complexity][k][col] }
-		lagCB = func(k, i int) int { return silkCBLagsStage3[k][i] }
-		nbCbkSearch = silkNbCbkSearchsStage3[complexity]
-	} else {
-		lagRange = func(k, col int) int { return silkLagRangeStage3_10ms[k][col] }
-		lagCB = func(k, i int) int { return silkCBLagsStage3_10ms[k][i] }
-		nbCbkSearch = peNbCbksStage3_10
+		p.nbCbk = silkNbCbkSearchsStage3[complexity]
 	}
-
-	const scratchSize = 22
-	var scratch [scratchSize]float64
-	target := sfLength << 2
-	for k := 0; k < nbSubfr; k++ {
-		lagCounter := 0
-		basis := target - (startLag + lagRange(k, 0))
-		energy := silkEnergyFLP32(frame[basis:basis+sfLength]) + 1e-3
-		scratch[lagCounter] = f32(energy)
-		lagCounter++
-
-		lagDiff := lagRange(k, 1) - lagRange(k, 0) + 1
-		for i := 1; i < lagDiff; i++ {
-			energy -= float64(frame[basis+sfLength-i] * frame[basis+sfLength-i])
-			energy += float64(frame[basis-i] * frame[basis-i])
-			scratch[lagCounter] = f32(energy)
-			lagCounter++
+	for k := range p.subfr[:nbSubfr] {
+		sf := &p.subfr[k]
+		var lags [2]int
+		if nbSubfr == peMaxNbSubfr {
+			sf.cb, lags = silkCBLagsStage3[k][:], silkLagRangeStage3[complexity][k]
+		} else {
+			sf.cb, lags = silkCBLagsStage3_10ms[k][:], silkLagRangeStage3_10ms[k]
 		}
+		sf.lagLow, sf.lagHigh = lags[0], lags[1]
+	}
+}
 
-		delta := lagRange(k, 0)
-		for i := 0; i < nbCbkSearch; i++ {
-			idx := lagCB(k, i) - delta
-			for j := 0; j < peNbStage3Lags; j++ {
-				energies[k][i][j] = scratch[idx+j]
-			}
+// calcCorr ports silk_P_Ana_calc_corr_st3 on the float32 frame.
+func (p *pitchStage3) calcCorr(s *pitchAnalysisScratch, frame []float32, startLag, sfLength int) {
+	var xcorr [stage3Lags]float64
+	target := sfLength << 2
+	for k := range p.subfr[:p.nbSubfr] {
+		sf := &p.subfr[k]
+		n := sf.lagHigh - sf.lagLow + 1
+		pitchXcorr32Into(s, frame[target:], frame[target-startLag-sf.lagHigh:], xcorr[:], sfLength, n)
+		for i, v := range xcorr[:n] {
+			sf.corr[n-1-i] = v
 		}
 		target += sfLength
 	}
-	return energies
+}
+
+// calcEnergy ports silk_P_Ana_calc_energy_st3: the energies are computed
+// recursively in double with float32 snapshots. frameF is a copy of frame.
+func (p *pitchStage3) calcEnergy(frame []float64, frameF []float32, startLag, sfLength int) {
+	target := sfLength << 2
+	for k := range p.subfr[:p.nbSubfr] {
+		sf := &p.subfr[k]
+		n := sf.lagHigh - sf.lagLow + 1
+		basis := target - (startLag + sf.lagLow)
+		energy := silkEnergyF32(frameF[basis:basis+sfLength]) + 1e-3
+		sf.energy[0] = f32(energy)
+		first, last := frame[basis-n+1:basis], frame[basis+sfLength-n+1:basis+sfLength]
+		for i := 1; i < n; i++ {
+			out, in := last[len(last)-i], first[len(first)-i]
+			energy -= float64(out * out)
+			energy += float64(in * in)
+			sf.energy[i] = f32(energy)
+		}
+		target += sfLength
+	}
 }
 
 // findPitchLagsResult collects the checkpoints of silkFindPitchLagsFLP32.

@@ -447,9 +447,9 @@ func (e *MultistreamEncoder) Encode(pcm []int16, frameSize int) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	required := frameSize * e.channels
-	if len(pcm) < required {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
+	required, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 	floatPCM := msScratch(&e.inputBuf, required)
 	for i := range floatPCM {
@@ -464,9 +464,9 @@ func (e *MultistreamEncoder) Encode24(pcm []int32, frameSize int) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	required := frameSize * e.channels
-	if len(pcm) < required {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
+	required, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 	floatPCM := msScratch(&e.inputBuf, required)
 	for i := range floatPCM {
@@ -481,9 +481,9 @@ func (e *MultistreamEncoder) EncodeFloat32(pcm []float32, frameSize int) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	required := frameSize * e.channels
-	if len(pcm) < required {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
+	required, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
+	if err != nil {
+		return nil, err
 	}
 	floatPCM := msScratch(&e.inputBuf, required)
 	for i := range floatPCM {
@@ -494,11 +494,11 @@ func (e *MultistreamEncoder) EncodeFloat32(pcm []float32, frameSize int) ([]byte
 
 // EncodeFloat encodes interleaved float64 PCM.
 func (e *MultistreamEncoder) EncodeFloat(pcm []float64, frameSize int) ([]byte, error) {
-	required := frameSize * e.channels
-	if len(pcm) < required {
-		return nil, fmt.Errorf("%w: insufficient PCM data: got %d, need %d", ErrBadArg, len(pcm), required)
-	}
 	selectedFrameSize, err := e.selectEncodeFrameSize(frameSize)
+	if err != nil {
+		return nil, err
+	}
+	required, err := checkPCMInputLen(len(pcm), frameSize, e.channels)
 	if err != nil {
 		return nil, err
 	}
@@ -1117,7 +1117,9 @@ func splitMultistreamPackets(data []byte, streams, sampleRate int) ([][]byte, in
 	if streams < 1 {
 		return nil, 0, fmt.Errorf("%w: invalid stream count %d", ErrBadArg, streams)
 	}
-	packets := make([][]byte, streams)
+	// Every stream takes at least a byte, so a count the data cannot hold
+	// ends in an error below.
+	packets := make([][]byte, 0, min(streams, len(data)))
 	offset := 0
 	duration := 0
 	for stream := 0; stream < streams; stream++ {
@@ -1147,7 +1149,7 @@ func splitMultistreamPackets(data []byte, streams, sampleRate int) ([][]byte, in
 		} else if info.totalSamples != duration {
 			return nil, 0, fmt.Errorf("%w: stream %d duration %d differs from %d", ErrInvalidPacket, stream, info.totalSamples, duration)
 		}
-		packets[stream] = packet
+		packets = append(packets, packet)
 		offset += used
 	}
 	if offset != len(data) {

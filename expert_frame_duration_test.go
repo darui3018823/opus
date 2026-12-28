@@ -3,6 +3,7 @@ package opus
 import (
 	"bytes"
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -410,4 +411,68 @@ func TestProjectionExpertFrameDurationUsesSelectedRateAllocation(t *testing.T) {
 			t.Fatalf("stream %d bitrate = %d, want selected-duration rate %d", stream, got, wantPerStream)
 		}
 	}
+}
+
+func TestEncodeFrameSizeChannelsOverflowReturnsBadArg(t *testing.T) {
+	checkNoPanicBadArg := func(t *testing.T, fn func() error) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("unexpected panic: %v", r)
+			}
+		}()
+		if err := fn(); !errors.Is(err, ErrBadArg) {
+			t.Fatalf("got err=%v, want ErrBadArg", err)
+		}
+	}
+
+	overflowStereo := (math.MaxInt / 2) + 1
+	// Also test a wrap-around value where frameSize*4 == 960 (mod 2^N) without
+	// fixed expert duration.
+	wrapQuarter := (math.MaxInt/4 + 1) + 240
+
+	t.Run("Encoder", func(t *testing.T) {
+		enc, err := NewEncoder(48000, 2, ApplicationAudio)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkNoPanicBadArg(t, func() error { _, err := enc.Encode(nil, wrapQuarter); return err })
+		if err := enc.SetExpertFrameDuration(ExpertFrameDuration20ms); err != nil {
+			t.Fatal(err)
+		}
+		checkNoPanicBadArg(t, func() error { _, err := enc.Encode(nil, overflowStereo); return err })
+		checkNoPanicBadArg(t, func() error { _, err := enc.Encode24(nil, overflowStereo); return err })
+		checkNoPanicBadArg(t, func() error { _, err := enc.EncodeFloat32(nil, overflowStereo); return err })
+		checkNoPanicBadArg(t, func() error { _, err := enc.EncodeFloat(nil, overflowStereo); return err })
+	})
+
+	t.Run("MultistreamEncoder", func(t *testing.T) {
+		enc, err := NewMultistreamEncoder(48000, 2, 1, 1, []byte{0, 1}, ApplicationAudio)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkNoPanicBadArg(t, func() error { _, err := enc.Encode(nil, wrapQuarter); return err })
+		if err := enc.SetExpertFrameDuration(ExpertFrameDuration20ms); err != nil {
+			t.Fatal(err)
+		}
+		checkNoPanicBadArg(t, func() error { _, err := enc.Encode(nil, overflowStereo); return err })
+		checkNoPanicBadArg(t, func() error { _, err := enc.Encode24(nil, overflowStereo); return err })
+		checkNoPanicBadArg(t, func() error { _, err := enc.EncodeFloat32(nil, overflowStereo); return err })
+		checkNoPanicBadArg(t, func() error { _, err := enc.EncodeFloat(nil, overflowStereo); return err })
+	})
+
+	t.Run("ProjectionEncoder", func(t *testing.T) {
+		enc, err := NewProjectionEncoder(48000, 4, MappingFamilyProjection, ApplicationAudio)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.SetExpertFrameDuration(ExpertFrameDuration20ms); err != nil {
+			t.Fatal(err)
+		}
+		overflow4ch := (math.MaxInt / 4) + 1
+		checkNoPanicBadArg(t, func() error { _, err := enc.Encode(nil, overflow4ch); return err })
+		checkNoPanicBadArg(t, func() error { _, err := enc.Encode24(nil, overflow4ch); return err })
+		checkNoPanicBadArg(t, func() error { _, err := enc.EncodeFloat32(nil, overflow4ch); return err })
+		checkNoPanicBadArg(t, func() error { _, err := enc.EncodeFloat(nil, overflow4ch); return err })
+	})
 }

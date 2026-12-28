@@ -932,4 +932,260 @@ with p <= 0.01.
 | decode 5.1 | 117.4 µs | 54.2 µs | -54% | 8 |
 | DecodePLC | 218.5 µs | 79.3 µs | -64% | 1 to 4 |
 
-ARM64 speed was not measured.
+ARM64 is measured in the next section.
+
+## ARM64: v1.10.0 Against v1.9.1 and libopus (2026-12-27)
+
+Google Axion (Neoverse V2, 4 full cores, `c4a-standard-4`), Ubuntu 24.04,
+Go 1.27.5. Same method as above with two 60 s tracks (the J-POP song and the
+talk) and the talk as mono for SILK-only at 8 and 12 kb/s. Median of seven
+runs in rotating order. libopus 1.6.1 is built by its `configure` with gcc 13.3
+`-O2`, as plain C and with its default NEON kernels. The median spread was
+0.3% and the largest 3.9%.
+
+| Task (times real time) | v1.9.1 | v1.10.0 | libopus plain C | libopus NEON | v1.10.0 / v1.9.1 | v1.10.0 / NEON |
+|---|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 90x | 194x | 136x | 161x | 2.17 | 1.21 |
+| encode 64 kb/s | 103x | 234x | 143x | 157x | 2.28 | 1.50 |
+| encode 128 kb/s | 82x | 175x | 117x | 127x | 2.13 | 1.38 |
+| encode SILK-only, complexity 5 | 140x | 227x | 259x | 286x | 1.62 | 0.79 |
+| encode SILK-only, complexity 10 | 88x | 163x | 138x | 173x | 1.86 | 0.94 |
+| decode 64 kb/s | 461x | 771x | 659x | 677x | 1.67 | 1.14 |
+| decode SILK-only, complexity 5 | 1537x | 2435x | 1790x | 1804x | 1.58 | 1.35 |
+| decode SILK-only, complexity 10 | 1541x | 2460x | 1803x | 1826x | 1.60 | 1.35 |
+
+SILK-only encoding is the one task where libopus is faster (see the next
+section for a later kernel): at complexity 5
+also as plain C, at complexity 10 only with NEON. On amd64 this codec leads
+there. In a CPU profile of `BenchmarkPerfDefault*/encode/silk/mono`, 73% of the
+time is in the noise-shaping quantizer.
+
+Synthetic benchmarks (22 rows, seven interleaved rounds, each p = 0.001): time
+-44.5% against v1.9.1 in the geometric mean. The `purego` build is -18.7%, so
+the NEON kernels account for about a third of the remaining time. The parity
+fixes made after v1.10.0 changed the mean by 0.1%.
+
+Every packet of the ten cells (3,000 each) matched v1.9.1. It also matched a
+plain-C libopus built on the VM with `-ffp-contract=off`, except for four
+packets of the song at 128 kb/s. Those four come from libopus's `FLOAT_APPROX`,
+which its `configure` turns on for x86 and ARM: with `--disable-float-approx`
+that cell matches too, on ARM64 and on amd64 (checked on 2026-12-28; this
+section first blamed the ARM64 build). gcc's default on ARM64 fuses multiply and add, so a
+default libopus build codes many packets differently.
+
+Other ARM64 CPUs (Apple, Cortex-A) can rank differently.
+
+## ARM64: Whole-Loop NSQ Kernel (2026-12-27)
+
+After the section above, `NSQDelDec` also got a NEON version, which runs the
+delayed-decision sample loop in one call. With two states (complexity 4 and 5)
+its warped noise-shaping filter uses integer instructions: each row needs the
+one before, and the chain takes 4 cycles a row instead of 8.
+
+Same machine type, tracks and libopus builds, a new VM, median of five runs of
+100 s of audio; median spread 0.2%, largest 3.4%. "Before" is the branch
+without the kernel.
+
+| Task (times real time) | v1.9.1 | before | with the kernel | libopus plain C | libopus NEON | gain | against NEON |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 91x | 198x | 214x | 137x | 162x | 1.08 | 1.32 |
+| encode 64 kb/s | 103x | 238x | 237x | 144x | 157x | 1.00 | 1.51 |
+| encode 128 kb/s | 83x | 178x | 177x | 118x | 128x | 1.00 | 1.39 |
+| encode SILK-only, complexity 5 | 142x | 230x | 279x | 261x | 289x | 1.21 | 0.97 |
+| encode SILK-only, complexity 10 | 89x | 164x | 192x | 139x | 175x | 1.17 | 1.10 |
+
+In the synthetic benchmarks (five interleaved rounds) SILK encoding takes 29 to
+35% less time than before and hybrid encoding 17 to 28% less; against v1.9.1
+the geometric mean of all 22 rows is -50.5%. All packets of the ten cells
+(5,000 each) equal those of v1.9.1.
+
+The kernel takes about 185, 300 and 341 cycles per sample with 2, 3 and 4
+states (`BenchmarkNSQDelDec`, 3.0 GHz). Tried for two states without gain: the
+choice of the state to replace without branches, all of the quantizer in
+integer instructions (195 cycles; the instruction count is the limit, as
+cutting the dependencies between samples changed nothing), an unrolled filter
+loop, and independent work moved before the filter.
+
+## ARM64: SILK Analysis and Decoder Kernels (2026-12-27)
+
+After the section above, the rest of the SILK encoder's analysis and the SILK
+decoder got NEON kernels. Same machine type, tracks and libopus builds, a new
+VM. "Encoder" and "decoder" are two branches measured separately against the
+code of the section above ("before"); this tree contains both, and the sum was
+not measured.
+
+Encoder, SILK-only, seven rounds, median spread 0.2%, largest 0.4%. "Before"
+is 278x (complexity 5) and 192x (complexity 10) real time, libopus with NEON
+288x and 174x, both from a five-round run on the same VM.
+
+| Build | complexity 5 | complexity 10 |
+|---|---:|---:|
+| all encoder kernels, against before | +4.1% | +2.9% |
+| time lost without `VQWMatScores` | 1.0% | 0.9% |
+| without `Burg` | 0.8% | 0.8% |
+| without `ScaleQ16` and `ScaleInt16Q16` | 0.5% | 0.6% |
+| without `NLSFVQErrors` | 0.4% | 0.5% |
+| without `ResamplerAR2` | 0.4% | 0.2% |
+| without `LPCInversePredGainQ12` | 0.3% | 0.2% |
+| without `InnerProductF32` and `EnergyF32` | 0.1% | 0.2% |
+| without `BiquadMono` | 0.0% | 0.2% |
+
+That puts complexity 5 level with libopus NEON (about 1.00) and complexity 10
+at about 1.13. In the synthetic benchmarks SILK and hybrid encoding take 0.7
+to 2.2% less time (six rounds, each p = 0.002).
+
+Decoder: SILK-only decoding of the tracks is 1.2 to 1.5% faster (five rounds)
+and 1.4 times the speed of libopus NEON; synthetic SILK decoding takes 1.6 to
+2.8% less time, hybrid decoding 0.8 to 0.9% (four rounds). CELT is unchanged.
+
+All packets of the cells equal those of v1.9.1. Tried without gain and left
+out: a separate `NSQDelDec` kernel for two states, which changed the tracks by
+0.2% and made the synthetic SILK rows of complexity 5 about 2.4% slower.
+
+## ARM64: SILK Encoder at Complexity 5 and 10 (2026-12-27)
+
+A further pass over the ARM64 SILK encoder, measured against `2d37852`, which
+has everything of the section above. This one ran on GitHub's
+`ubuntu-24.04-arm` runners (Neoverse N2), not on the Neoverse V2 of the
+sections above, so the times do not compare with those; the V2 was not
+measured. Mono downmixes of official vectors 02 and 03, VOIP, unconstrained
+VBR, 20 ms frames, minimum of five interleaved runs. All packets are SILK-only,
+and packets and final ranges equal those of `2d37852`. libopus 1.6.1 is
+`opus_demo -e` from its `configure` with NEON, timed as a whole process.
+
+Microseconds per frame, mean of the two vectors:
+
+| Encode | before | after | gain | libopus NEON | before / NEON | after / NEON |
+|---|---:|---:|---:|---:|---:|---:|
+| complexity 5, 8 kb/s | 51.6 | 46.5 | +10.8% | 53.0 | 1.03 | 1.14 |
+| complexity 5, 12 kb/s | 83.7 | 75.4 | +11.0% | 93.1 | 1.11 | 1.24 |
+| complexity 10, 8 kb/s | 79.1 | 69.4 | +13.9% | 89.2 | 1.13 | 1.29 |
+| complexity 10, 12 kb/s | 127.3 | 112.0 | +13.6% | 152.0 | 1.19 | 1.36 |
+
+("NEON" ratios are speeds, above 1 where this codec is faster.) The runners
+differ: on another one, where the code before took 88.6 µs at complexity 5 and
+12 kb/s, complexity 5 gained 13.6 to 14.2% and complexity 10 14.0 to 14.1%.
+That build still had an `NLSFSearch` variant that was then dropped, as it
+changed the encoder by no more than 0.7% either way.
+
+Kernels on that runner, nanoseconds per call:
+
+| Benchmark | before | after |
+|---|---:|---:|
+| `NSQDelDec`, 2 states | 5547 | 4518 |
+| `NSQDelDec`, 3 states | 8161 | 7126 |
+| `NSQDelDec`, 4 states | 9066 | 7866 |
+| `WarpedAutocorr4`, order 16 | 8599 | 7588 |
+| `WarpedAutocorr4`, order 24 | 12825 | 11253 |
+| `LagProducts64` | 446 | 259 |
+| `BurgModifiedF32` | 4130 | 3307 |
+| `A2NLSF` | 5668 | 4775 |
+
+## Three Cloud Machines, AMD and ARM64 (2026-12-28)
+
+The section above, repeated on machines that others can rent: AMD EPYC Genoa
+(Zen 4, `c3d-standard-4`), Arm Neoverse V2 (`c4a-standard-4`) and Arm Neoverse
+N1 (`t2a-standard-4`). Same tracks and method as the ARM64 sections: 100 s of
+audio, median of five rounds, one process at a time, Go 1.27.5. libopus 1.6.1
+is its `configure` default with gcc 13.3 `-O2`: SIMD with run-time detection
+and float approximations. (The libopus builds of the i7-11700 sections had no
+float approximations.) "Now" is `5586344`, the code of the section above, and
+"before" is `2d37852`. Numbers are times real time.
+
+AMD EPYC Genoa (Zen 4):
+
+| Task | v1.9.1 | v1.10.0 | before | now | libopus plain C | libopus SIMD | now / before | now / SIMD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 79x | 263x | 264x | 270x | 111x | 148x | 1.02 | 1.82 |
+| encode 64 kb/s | 83x | 252x | 251x | 254x | 122x | 155x | 1.01 | 1.63 |
+| encode 128 kb/s | 67x | 185x | 184x | 186x | 99x | 128x | 1.01 | 1.46 |
+| encode SILK-only, complexity 5 | 143x | 329x | 339x | 354x | 203x | 219x | 1.04 | 1.61 |
+| encode SILK-only, complexity 10 | 84x | 262x | 268x | 279x | 108x | 150x | 1.04 | 1.85 |
+| decode 64 kb/s | 409x | 814x | 821x | 815x | 531x | 554x | 0.99 | 1.47 |
+| decode SILK-only, complexity 5 | 1184x | 2419x | 2455x | 2418x | 1169x | 1171x | 0.98 | 2.07 |
+| decode SILK-only, complexity 10 | 1188x | 2459x | 2533x | 2451x | 1180x | 1179x | 0.97 | 2.08 |
+
+Median spread 0.7%, largest 5.8%.
+
+Arm Neoverse V2:
+
+| Task | v1.9.1 | v1.10.0 | before | now | libopus plain C | libopus SIMD | now / before | now / SIMD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 91x | 197x | 215x | 233x | 137x | 162x | 1.08 | 1.44 |
+| encode 64 kb/s | 103x | 237x | 236x | 236x | 144x | 157x | 1.00 | 1.51 |
+| encode 128 kb/s | 83x | 177x | 177x | 177x | 118x | 127x | 1.00 | 1.39 |
+| encode SILK-only, complexity 5 | 142x | 229x | 289x | 336x | 260x | 288x | 1.16 | 1.17 |
+| encode SILK-only, complexity 10 | 88x | 164x | 197x | 237x | 139x | 174x | 1.20 | 1.36 |
+| decode 64 kb/s | 467x | 786x | 784x | 799x | 663x | 682x | 1.02 | 1.17 |
+| decode SILK-only, complexity 5 | 1557x | 2486x | 2517x | 2601x | 1803x | 1828x | 1.03 | 1.42 |
+| decode SILK-only, complexity 10 | 1564x | 2521x | 2557x | 2630x | 1819x | 1840x | 1.03 | 1.43 |
+
+Median spread 0.4%, largest 2.6%.
+
+Arm Neoverse N1:
+
+| Task | v1.9.1 | v1.10.0 | before | now | libopus plain C | libopus SIMD | now / before | now / SIMD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 57x | 118x | 129x | 133x | 98x | 111x | 1.03 | 1.20 |
+| encode 64 kb/s | 67x | 145x | 144x | 145x | 110x | 118x | 1.01 | 1.22 |
+| encode 128 kb/s | 54x | 111x | 110x | 111x | 90x | 96x | 1.00 | 1.15 |
+| encode SILK-only, complexity 5 | 88x | 150x | 187x | 217x | 173x | 188x | 1.16 | 1.16 |
+| encode SILK-only, complexity 10 | 57x | 110x | 134x | 146x | 95x | 113x | 1.09 | 1.29 |
+| decode 64 kb/s | 280x | 498x | 502x | 500x | 425x | 430x | 0.99 | 1.16 |
+| decode SILK-only, complexity 5 | 819x | 1506x | 1532x | 1522x | 1007x | 1042x | 0.99 | 1.46 |
+| decode SILK-only, complexity 10 | 824x | 1527x | 1538x | 1541x | 1011x | 1049x | 1.00 | 1.47 |
+
+Median spread 1.0%, largest 2.8%.
+
+On all three machines the packets of the ten cells (5,000 each) equal those of
+v1.9.1. The decoder did not change between "before" and "now"; the differences
+of up to 3% in the decode rows are probably due to code placement.
+
+## v1.11.0 Release Charts (2026-12-28)
+
+Measured on the three machines of the section above (rented VMs, Ubuntu 24.04,
+Go 1.27.5), one process at a time, versions interleaved, median of five rounds
+of 300 ms per benchmark. Spread between rounds: median up to 2.8% on Zen 4 and
+0.9% on the ARM64 machines; largest 10.4% (v1.9.1 encoding on Zen 4), 4.4%
+without v1.9.1. v1.11.0 is the release candidate `a760882`.
+
+![Real audio against libopus](images/perf-v1.11.0-libopus.png)
+
+The numbers of this chart are in the tables of the section above.
+
+![RFC 8251 vector decode time](images/perf-v1.11.0-vectors.png)
+
+RFC 8251 vectors, int16 `Decode` into a new decoder per run, all twelve
+together, against pion/opus v0.2.0 in the same benchmark:
+
+| Machine | v1.9.1 | v1.10.0 | v1.11.0 | pion/opus | pion / v1.11.0 |
+|---|---:|---:|---:|---:|---:|
+| Neoverse V2 | 646 ms | 356 ms | 354 ms | 721 ms | 2.04 |
+| Neoverse N1 | 1112 ms | 567 ms | 559 ms | 1260 ms | 2.26 |
+| Zen 4 | 764 ms | 343 ms | 343 ms | 1005 ms | 2.93 |
+
+pion/opus allocates less: 3.7 MiB for the twelve vectors against 6.9 MiB here,
+most of it when the decoder is created.
+
+![Encode time per frame](images/perf-v1.11.0-encode.png)
+
+`BenchmarkPerfDefault` and `BenchmarkPerfDefaultComplexity10` (default profile,
+µs per 20 ms frame, v1.9.1 / v1.10.0 / v1.11.0; the percentage is v1.11.0
+against v1.10.0):
+
+| Encode | Neoverse V2 | | Neoverse N1 | | Zen 4 | |
+|---|---:|---:|---:|---:|---:|---:|
+| celt/mono/96k | 81 / 44 / 44 | 0% | 134 / 73 / 73 | 0% | 94 / 40 / 41 | +2% |
+| celt/stereo/128k | 129 / 63 / 63 | 0% | 215 / 104 / 103 | -1% | 156 / 54 / 55 | +1% |
+| silk/mono/12k | 383 / 279 / 153 | -45% | 587 / 425 / 235 | -45% | 355 / 149 / 143 | -4% |
+| silk/stereo/12k | 404 / 287 / 163 | -43% | 629 / 446 / 253 | -43% | 373 / 156 / 151 | -3% |
+| hybrid/mono/24k | 218 / 121 / 84 | -31% | 356 / 192 / 134 | -30% | 225 / 83 / 78 | -6% |
+| hybrid/stereo/36k | 585 / 371 / 234 | -37% | 955 / 599 / 378 | -37% | 585 / 235 / 225 | -4% |
+| silk/mono/12k, complexity 10 | 581 / 387 / 218 | -44% | 865 / 558 / 365 | -34% | 549 / 165 / 160 | -3% |
+| silk/stereo/12k, complexity 10 | 663 / 442 / 249 | -44% | 1006 / 640 / 424 | -34% | 614 / 187 / 183 | -2% |
+| hybrid/mono/24k, complexity 10 | 323 / 168 / 114 | -32% | 515 / 259 / 193 | -25% | 340 / 102 / 95 | -7% |
+| hybrid/stereo/36k, complexity 10 | 879 / 541 / 330 | -39% | 1377 / 818 / 569 | -30% | 873 / 275 / 265 | -4% |
+
+Decoding with FEC (`BenchmarkPerfDefaultDecodeFEC`) takes 2 to 9% less time on
+the ARM64 machines and the same on Zen 4. Allocations per frame are those of
+v1.10.0.

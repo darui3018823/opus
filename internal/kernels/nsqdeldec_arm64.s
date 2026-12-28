@@ -3,6 +3,15 @@
 #include "go_asm.h"
 #include "textflag.h"
 
+// The Go assembler lacks these two.
+
+// SQDMULH sets Vd to (2*Vn*Vm)>>32 in lanes of 32 bits, that is
+// silk_SMULWB(Vn, a) where Vm is a<<15.
+#define SQDMULH(m, n, d) WORD $(0x4ea0b400 | m<<16 | n<<5 | d)
+
+// SQRSHRN8 sets Hd to silk_SAT16(silk_RSHIFT_ROUND(Sn, 8)).
+#define SQRSHRN8(n, d) WORD $(0x5f189c00 | n<<5 | d)
+
 // Constants, four lanes each.
 #define cSame 0 // VTBL index that changes nothing
 #define cSplat 16 // a lane number times this plus cBytes is its VTBL index
@@ -16,6 +25,8 @@
 #define cAdj 144 // QUANT_LEVEL_ADJUST_Q10
 #define cStep 160
 #define cPenalty 176 // silk_int32_MAX >> 4
+#define cLane 192 // for each lane, the VTBL index that copies it to all
+#define cLane8 256 // the same for lanes of 64 bits
 
 DATA nsqnConst<>+0(SB)/8, $0x0706050403020100
 DATA nsqnConst<>+8(SB)/8, $0x0f0e0d0c0b0a0908
@@ -41,78 +52,219 @@ DATA nsqnConst<>+160(SB)/8, $0x0000040000000400
 DATA nsqnConst<>+168(SB)/8, $0x0000040000000400
 DATA nsqnConst<>+176(SB)/8, $0x07ffffff07ffffff
 DATA nsqnConst<>+184(SB)/8, $0x07ffffff07ffffff
-GLOBL nsqnConst<>(SB), RODATA|NOPTR, $192
+DATA nsqnConst<>+192(SB)/8, $0x0302010003020100
+DATA nsqnConst<>+200(SB)/8, $0x0302010003020100
+DATA nsqnConst<>+208(SB)/8, $0x0706050407060504
+DATA nsqnConst<>+216(SB)/8, $0x0706050407060504
+DATA nsqnConst<>+224(SB)/8, $0x0b0a09080b0a0908
+DATA nsqnConst<>+232(SB)/8, $0x0b0a09080b0a0908
+DATA nsqnConst<>+240(SB)/8, $0x0f0e0d0c0f0e0d0c
+DATA nsqnConst<>+248(SB)/8, $0x0f0e0d0c0f0e0d0c
+DATA nsqnConst<>+256(SB)/8, $0x0706050403020100
+DATA nsqnConst<>+264(SB)/8, $0x0706050403020100
+DATA nsqnConst<>+272(SB)/8, $0x0f0e0d0c0b0a0908
+DATA nsqnConst<>+280(SB)/8, $0x0f0e0d0c0b0a0908
+DATA nsqnConst<>+288(SB)/8, $0x1716151413121110
+DATA nsqnConst<>+296(SB)/8, $0x1716151413121110
+DATA nsqnConst<>+304(SB)/8, $0x1f1e1d1c1b1a1918
+DATA nsqnConst<>+312(SB)/8, $0x1f1e1d1c1b1a1918
+GLOBL nsqnConst<>(SB), RODATA|NOPTR, $320
 
 // The kernel's working copies, from the first multiple of 16 bytes in
-// NSQDelDec.work on. Coefficients are kept times 2^15: SQDMULH, twice the
-// product shifted right by 32, is then silk_SMULWB or silk_SMULWT to the bit.
-#define wAR 0        // shaping coefficients, one word each
+// NSQDelDec.work on. Coefficients are kept times 2^15 for SQDMULH.
+#define wAR 0        // shaping coefficients, one word each, at the end of quads
 #define wA 96        // 16 prediction coefficients, oldest sample first
 #define wLPCHalf 160
-#define wARHalf 176
+#define wOrder 176   // order>>1<<1, the rounding term of the filter's sum
 #define wTilt 192
 #define wLFLo 208
 #define wLFHi 224
 #define wB 240       // LTP coefficients 4 to 1
 #define wLambda 256  // int16(Lambda_Q10)
-#define wLanes 272   // scratch
-#define wSave 288    // registers during warp2
-#define wSrc 368     // where warp2 finds the filter state of each lane
-#define wDst 400     // where it writes the next one
-#define wWarp 408    // the warping
-#define wBuf 416     // two times two filter states of 24 words
+#define wReal 272    // 16 bits set for each lane with a state of its own
+#define wSrc 288     // where each state finds the prepared filter rows
+#define wPad 328     // size of the padding before the coefficients: two words or 0
+#define wQuads 336   // groups of four rows but the last
+#define wWarp 344    // warping_Q16
+#define wOut 352     // the four outputs of sample 0
+#define wNewest 384  // scratch for V18 to V20 and V31
+#define wLast 448    // the last two shaping coefficients again
+#define wT 464       // four times: 16 bytes that end in s[-1] = 0, 24 rows of t
+#define wP 912       // two times four times 24 prepared rows of 64 bits
+#define wH 2448      // four times LPCRows words of SLPC_Q14
+
+#define tStride 112
+#define pStride 192
+#define pBanks 768
+#define hStride 544
+
+// PREPARE makes the rows p of the next sample from four rows t (T) and the
+// rows before them (V2):
+//
+//	p[j] = t[j-1]<<16 + t[j]*warping_Q16
+#define PREPARE(T, base, offset) \
+	VSSHLL2 $16, V2.S4, V8.D2   \
+	VSSHLL  $16, V2.S2, V2.D2   \
+	VSMLAL2 V30.S4, T.S4, V8.D2 \
+	VSMLAL  V30.S2, T.S2, V2.D2 \
+	FSTPQ   (F2, F8), offset(base)
+
+// ROWS adds the products of four rows of a state in VT with the coefficients
+// in V0 to sum, prepares the next sample's rows and stores these. VB has the
+// four rows before, and gets VT. The rows do not go through memory, as a
+// vector cannot be loaded from words just stored without a delay.
+#define ROWS(t, FT, VT, VB, offset, sum, pOffset) \
+	SQDMULH(0, t, 1)                  \
+	VEXT  $12, VT.B16, VB.B16, V2.B16 \
+	VADD  V1.S4, sum.S4, sum.S4       \
+	VORR  VT.B16, VT.B16, VB.B16      \
+	FMOVQ FT, offset(R21)             \
+	PREPARE(VT, R6, pOffset)
+
+// LASTROWS is ROWS for the last four. V0 has the coefficients of the first two
+// only: LASTPAIR sees to the products of the last two.
+#define LASTROWS(t, FT, VT, VB, offset, sum, pOffset) \
+	SQDMULH(0, t, 1)                  \
+	VEXT  $12, VT.B16, VB.B16, V2.B16 \
+	VADD  V1.S4, sum.S4, sum.S4       \
+	FMOVQ FT, offset(R21)             \
+	PREPARE(VT, R6, pOffset)
+
+// PAIR computes two rows of a state's warped filter, R16 and t, from t, the
+// one before.
+#define PAIR(rows, t) \
+	LDP.P  16(rows), (R16, R17)  \
+	SMSUBL R20, R16, t, R16   \
+	ASR    $16, R16           \
+	SMSUBL R20, R17, R16, R17 \
+	ASR    $16, R17, t
+
+// FIRSTPAIR does the same from t = Diff_Q14.
+#define FIRSTPAIR(rows, t) \
+	LDP.P  16(rows), (R16, R17)  \
+	ADD    R16->16, t, R16    \
+	SMSUBL R20, R17, R16, R17 \
+	ASR    $16, R17, t
+
+// PACK puts the last two results of PAIR into the low half of a vector.
+#define PACK(t, F) \
+	BFI   $32, t, $32, R16 \
+	FMOVD R16, F
+
+// LASTPAIR puts the last two results of PAIR into the high half of VT and
+// their products with the coefficients in V0 into d. They are what the
+// sample waits for.
+#define LASTPAIR(t, VT, d, F, V) \
+	PACK(t, F)               \
+	VZIP1 V.D2, VT.D2, VT.D2 \
+	SQDMULH(0, d, d)
+
+// NEXTPAIR is the same without the products.
+#define NEXTPAIR(rows, t, VT) \
+	PAIR(rows, t)            \
+	PACK(t, F2)              \
+	VZIP1 V2.D2, VT.D2, VT.D2
+
+// PREDICT sums the short-term prediction of a state into d. V12 to V15 are
+// the coefficients, newest the last four samples, for which H has space.
+#define PREDICT16(H, newest, d, F, V) \
+	FLDPQ -48(H), (F0, F1)      \
+	FMOVQ -16(H), F2            \
+	SQDMULH(12, 0, 0)           \
+	SQDMULH(13, 1, 1)           \
+	SQDMULH(14, 2, 2)           \
+	SQDMULH(15, newest, d)      \
+	VADD  V0.S4, V1.S4, V1.S4   \
+	VADD  V2.S4, V.S4, V.S4     \
+	VADD  V1.S4, V.S4, V.S4
+#define PREDICT10(H, newest, d, F, V) \
+	FLDPQ -32(H), (F1, F2)      \
+	SQDMULH(13, 1, 1)           \
+	SQDMULH(14, 2, 2)           \
+	SQDMULH(15, newest, d)      \
+	VADD  V1.S4, V2.S4, V2.S4   \
+	VADD  V2.S4, V.S4, V.S4
+
+// PUSH appends lane k of V4 to a state's newest samples and stores them.
+#define PUSH(H, F, V, k) \
+	VEXT    $4, V.B16, V.B16, V.B16 \
+	VMOV    V4.S[k], V.S[3]         \
+	FMOVQ.W F, 4(H)
+
+// TRANSPOSE exchanges rows and columns, with V8 to V11 as scratch.
+#define TRANSPOSE(a, b, c, d) \
+	VZIP1 b.S4, a.S4, V8.S4   \
+	VZIP2 b.S4, a.S4, V9.S4   \
+	VZIP1 d.S4, c.S4, V10.S4  \
+	VZIP2 d.S4, c.S4, V11.S4  \
+	VZIP1 V10.D2, V8.D2, a.D2 \
+	VZIP2 V10.D2, V8.D2, b.D2 \
+	VZIP1 V11.D2, V9.D2, c.D2 \
+	VZIP2 V11.D2, V9.D2, d.D2
 
 // func nsqDelDecNEON(d *NSQDelDec, c *nsqCall) (done int)
 //
-// Runs all samples of silk_noise_shape_quantizer_del_dec, one state per lane.
-// The Go assembler has no SQDMULH, hence the WORDs. All arithmetic wraps or
-// saturates in 32 bits as in the C code, so no input is out of range.
+// Runs the samples of silk_noise_shape_quantizer_del_dec, one state per lane.
+// All arithmetic wraps or saturates in 32 bits as in the C code, but for the
+// warped filter, see warpedWarpMax. For it, the kernel starts only if the
+// filter states and Diff_Q14 are in the range of 27-bit integers and stops
+// after a sample whose Diff_Q14 is not.
 //
-// R0 is d, R1 is c, R26 the working copies, R25 the constants, R2 the sample
-// and R3 their number, R4 and R5 the byte offsets in the rings of the newest
-// and the delayed sample, R6 the row of SLPC_Q14 of the oldest sample of the
-// prediction, R7 the input, R8 and R9 the lagged signals or 0, R20 to R22,
-// R24 parameters.
+// Every row of that filter needs the one before, so its chain bounds the
+// speed. In the form of warpedWarpMax a row takes two integer instructions
+// and three cycles. What does not wait for the row before runs in vectors
+// across the rows of a state: the sum with the shaping coefficients and the
+// rows p of the next sample. The samples for the short-term prediction are
+// also kept state by state.
 //
-// Between samples, V19 is SeedInit, V20 the state each lane is a copy of, V21
-// the newest sLTP_shp_Q14, V22 RD_Q10, V23 Diff_Q14, V24 LF_AR_Q14, V25 the
-// seeds, V26 to V29 the paths, shifted so that the bit of the delayed sample
-// is on top, and V30 the warping. A state that is replaced takes over its new
-// values at once in these; V31 is the VTBL index that does the same to the
-// rows of SAR2_Q14 and SLPC_Q14 (but the newest) when the next sample loads
-// them.
+// R0 is d, R1 is c, R26 the working copies, R25 the constants (scratch during
+// the filter), R2 the sample, R4 and R5 the byte offsets in the rings of the
+// newest and the delayed sample, R6 the bank that gets the prepared rows, R10
+// the number of states. R3, R19, R23 and R24 point to the last four words of
+// each state's samples, which are also in V18, V19, V20 and V31.
 //
-// Rows of the warped filter need the row before, and that chain bounds the
-// speed. With two states, integer instructions run it in half the time of
-// vectors: R10 is 1 then, SAR2_Q14 is in wBuf, one state after the other, and
-// a state that is replaced takes over the address in wSrc.
+// Between samples, V21 is the newest sLTP_shp_Q14, V22 RD_Q10, V23 Diff_Q14,
+// V24 LF_AR_Q14, V25 the seeds, V26 to V29 the paths, shifted so that the bit
+// of the delayed sample is on top, and V30 the warping.
 TEXT ·nsqDelDecNEON(SB), NOSPLIT, $0-24
 	MOVD d+0(FP), R0
 	MOVD c+8(FP), R1
 	ADD  $(NSQDelDec_work+15), R0, R26
 	AND  $~15, R26
 	MOVD $nsqnConst<>(SB), R25
+	MOVD nsqCall_states(R1), R10
 
-	// Coefficients
-	MOVD nsqCall_order(R1), R11
-	MOVD nsqCall_ar(R1), R12
-	ADD  $wAR, R26, R13
-	MOVD R11, R14
-
-fillar:
-	MOVH.P 2(R12), R15
-	LSLW   $15, R15
-	MOVW.P R15, 4(R13)
-	SUBS   $1, R14
-	BNE    fillar
-
+	// Coefficients, and zeros where there are none
 	VEOR  V0.B16, V0.B16, V0.B16
+	FSTPQ (F0, F0), wAR(R26)
 	FSTPQ (F0, F0), wA(R26)
 	FSTPQ (F0, F0), (wA+32)(R26)
-	MOVD  nsqCall_lpcOrder(R1), R14
-	MOVD  R14, R21
-	MOVD  nsqCall_aq12(R1), R12
-	ADD   $(wA+60), R26, R13
+	MOVD  nsqCall_order(R1), R11
+	AND   $2, R11, R12
+	LSL   $2, R12, R13
+	MOVD  R13, wPad(R26)
+	ADD   R12, R11, R14
+	LSR   $2, R14
+	SUB   $1, R14
+	MOVD  R14, wQuads(R26)
+	MOVD  nsqCall_ar(R1), R14
+	ADD   $wAR, R26, R13
+	ADD   R12<<2, R13
+	MOVD  R11, R12
+
+fillar:
+	MOVH.P 2(R14), R15
+	LSLW   $15, R15
+	MOVW.P R15, 4(R13)
+	SUBS   $1, R12
+	BNE    fillar
+	FMOVD  -8(R13), F0
+	FMOVD  F0, wLast(R26)
+
+	MOVD nsqCall_lpcOrder(R1), R14
+	MOVD R14, R21
+	MOVD nsqCall_aq12(R1), R12
+	ADD  $(wA+60), R26, R13
 
 filllpc:
 	MOVH.P 2(R12), R15
@@ -124,9 +276,8 @@ filllpc:
 	LSR   $1, R21, R12
 	VDUP  R12, V0.S4
 	FMOVQ F0, wLPCHalf(R26)
-	LSR   $1, R11, R12
-	VDUP  R12, V0.S4
-	FMOVQ F0, wARHalf(R26)
+	VDUP  R11, V0.S4
+	FMOVQ F0, wOrder(R26)
 	MOVW  nsqCall_tilt(R1), R12
 	ASRW  $1, R12
 	VDUP  R12, V0.S4
@@ -150,44 +301,140 @@ filllpc:
 	MOVD  nsqCall_negWarp(R1), R12
 	NEG   R12, R12
 	MOVD  R12, wWarp(R26)
-	LSLW  $15, R12
 	VDUP  R12, V30.S4
-	LSR   $1, R11 // pairs of rows
+	LSL   $4, R10, R12
+	MOVD  $64, R13
+	SUB   R12, R13, R12
+	MOVD  $-1, R13
+	LSR   R12, R13, R12
+	MOVD  R12, wReal(R26)
 
-	MOVD   nsqCall_length(R1), R3
-	MOVD   nsqCall_x(R1), R7
-	MOVD   nsqCall_predLag(R1), R8
-	MOVD   nsqCall_shpLag(R1), R9
-	MOVD   nsqCall_from(R1), R24
-	MOVBU  nsqCall_rdoOn(R1), R22
-	MOVD   nsqCall_delay(R1), R20
-	MOVD   nsqCall_index(R1), R4
-	ADD    R20, R4, R5
-	SUB    $40, R5, R12
-	CMP    $40, R5
-	CSEL   GE, R12, R5, R5
-	LSL    $4, R4
-	LSL    $4, R5
+	// Where the outputs of sample 0 go or would go
+	MOVD nsqCall_pulses(R1), R12
+	MOVD nsqCall_pulsesBase(R1), R13
+	ADD  R13<<1, R12
+	MOVD nsqCall_xq(R1), R13
+	MOVD nsqCall_xqBase(R1), R14
+	ADD  R14<<1, R13
+	STP  (R12, R13), wOut(R26)
+	MOVD nsqCall_shp(R1), R12
+	MOVD nsqCall_shpBase(R1), R13
+	ADD  R13<<2, R12
+	MOVD nsqCall_pred(R1), R13
+	MOVD nsqCall_predBase(R1), R14
+	ADD  R14<<2, R13
+	STP  (R12, R13), (wOut+16)(R26)
 
-	// The states. Lanes without one become copies.
+	MOVD nsqCall_delay(R1), R20
+	MOVD nsqCall_index(R1), R4
+	ADD  R20, R4, R5
+	SUB  $40, R5, R12
+	CMP  $40, R5
+	CSEL GE, R12, R5, R5
+	LSL  $4, R4
+	LSL  $4, R5
+
+	// V7 is the VTBL index for the lanes; those without a state become copies.
 	FMOVQ nsqCall_own(R1), F20
 	FMOVQ cSplat(R25), F0
 	FMOVQ cBytes(R25), F1
-	VMUL  V0.S4, V20.S4, V31.S4
-	VADD  V1.S4, V31.S4, V31.S4
+	VMUL  V0.S4, V20.S4, V7.S4
+	VADD  V1.S4, V7.S4, V7.S4
+
+	// Prepare the rows of the filter. V13 collects the magnitudes of the
+	// states, V12 has the four last rows of the state before.
+	FMOVQ   NSQStates_DiffQ14(R0), F23
+	VTBL    V7.B16, [V23.B16], V23.B16
+	VSSHR   $31, V23.S4, V13.S4
+	VEOR    V23.B16, V13.B16, V13.B16
+	MOVD    wPad(R26), R14
+	ADD     $NSQStates_SAR2Q14, R0, R12
+	SUB     R14<<2, R12
+	ADD     $wP, R26, R13
+	MOVD    wQuads(R26), R15
+	VEOR    V14.B16, V14.B16, V14.B16
+	VEOR    V15.B16, V15.B16, V15.B16
+	VEOR    V16.B16, V16.B16, V16.B16
+	VEOR    V17.B16, V17.B16, V17.B16
+	FLDPQ.P 32(R12), (F0, F1)
+	FLDPQ.P 32(R12), (F4, F5)
+	CBZ     R14, initrows
+	VEOR    V0.B16, V0.B16, V0.B16
+	VEOR    V1.B16, V1.B16, V1.B16
+
+initrows:
+	VTBL V7.B16, [V0.B16], V0.B16
+	VTBL V7.B16, [V1.B16], V1.B16
+	VTBL V7.B16, [V4.B16], V4.B16
+	VTBL V7.B16, [V5.B16], V5.B16
+	VSSHR $31, V0.S4, V6.S4
+	VEOR V0.B16, V6.B16, V6.B16
+	VORR V6.B16, V13.B16, V13.B16
+	VSSHR $31, V1.S4, V6.S4
+	VEOR V1.B16, V6.B16, V6.B16
+	VORR V6.B16, V13.B16, V13.B16
+	VSSHR $31, V4.S4, V6.S4
+	VEOR V4.B16, V6.B16, V6.B16
+	VORR V6.B16, V13.B16, V13.B16
+	VSSHR $31, V5.S4, V6.S4
+	VEOR V5.B16, V6.B16, V6.B16
+	VORR V6.B16, V13.B16, V13.B16
+	TRANSPOSE(V0, V1, V4, V5)
+	VEXT $12, V0.B16, V14.B16, V2.B16
+	VORR V0.B16, V0.B16, V14.B16
+	PREPARE(V0, R13, (0*pStride))
+	VEXT $12, V1.B16, V15.B16, V2.B16
+	VORR V1.B16, V1.B16, V15.B16
+	PREPARE(V1, R13, (1*pStride))
+	VEXT $12, V4.B16, V16.B16, V2.B16
+	VORR V4.B16, V4.B16, V16.B16
+	PREPARE(V4, R13, (2*pStride))
+	VEXT $12, V5.B16, V17.B16, V2.B16
+	VORR V5.B16, V5.B16, V17.B16
+	PREPARE(V5, R13, (3*pStride))
+	ADD     $32, R13
+	CBZ     R15, initedrows
+	SUB     $1, R15
+	FLDPQ.P 32(R12), (F0, F1)
+	FLDPQ.P 32(R12), (F4, F5)
+	B       initrows
+
+initedrows:
+	VUSHR  $26, V13.S4, V13.S4
+	VUMAXV V13.S4, V13
+	VMOV   V13.S[0], R12
+	CBNZ   R12, none
+
+	ADD  $wP, R26, R6
+	ADD  R14<<1, R6, R12
+	ADD  $pStride, R12, R13
+	STP  (R12, R13), wSrc(R26)
+	ADD  $pStride, R13, R12
+	ADD  $pStride, R12, R13
+	STP  (R12, R13), (wSrc+16)(R26)
+	ADD  $pBanks, R6
+	VEOR V0.B16, V0.B16, V0.B16
+	ADD  $wT, R26, R12
+	MOVD $14, R13
+
+zerorows:
+	FSTPQ.P (F0, F0), 32(R12)
+	SUBS    $1, R13
+	BNE     zerorows
+
+	// The states
 	ADD   R4, R0, R12
 	FMOVQ NSQStates_ShapeQ14(R12), F21
 	FMOVQ NSQStates_RDQ10(R0), F22
-	FMOVQ NSQStates_DiffQ14(R0), F23
 	FMOVQ NSQStates_LFARQ14(R0), F24
 	FMOVQ NSQStates_Seed(R0), F25
-	FMOVQ NSQStates_SeedInit(R0), F19
-	VTBL  V31.B16, [V21.B16], V21.B16
-	VTBL  V31.B16, [V22.B16], V22.B16
-	VTBL  V31.B16, [V23.B16], V23.B16
-	VTBL  V31.B16, [V24.B16], V24.B16
-	VTBL  V31.B16, [V25.B16], V25.B16
-	VTBL  V31.B16, [V19.B16], V19.B16
+	FMOVQ NSQStates_SeedInit(R0), F0
+	VTBL  V7.B16, [V21.B16], V21.B16
+	VTBL  V7.B16, [V22.B16], V22.B16
+	VTBL  V7.B16, [V24.B16], V24.B16
+	VTBL  V7.B16, [V25.B16], V25.B16
+	VTBL  V7.B16, [V0.B16], V0.B16
+	FMOVQ F0, NSQStates_SeedInit(R0)
 
 	FMOVQ (NSQStates_Path+0)(R0), F28
 	FMOVQ (NSQStates_Path+16)(R0), F29
@@ -217,51 +464,34 @@ filllpc:
 	VUSHL V0.D2, V26.D2, V26.D2
 	VUSHL V0.D2, V27.D2, V27.D2
 
-	ADD  $NSQStates_SAR2Q14, R0, R12
-	MOVD R11, R14
-
-initar:
-	FLDPQ   (R12), (F0, F1)
-	VTBL    V31.B16, [V0.B16], V0.B16
-	VTBL    V31.B16, [V1.B16], V1.B16
-	FSTPQ.P (F0, F1), 32(R12)
-	SUBS    $1, R14
-	BNE     initar
-
-	VMOV V20.S[2], R12
-	CMPW $0, R12
-	CSET EQ, R10
-	CBZ  R10, initslpc
-	ADD  $NSQStates_SAR2Q14, R0, R12
-	ADD  $wBuf, R26, R13
-	MOVD R13, (wSrc+0)(R26)
-	ADD  $96, R13, R14
-	MOVD R14, (wSrc+8)(R26)
-	ADD  $192, R13, R14
-	MOVD R14, wDst(R26)
-	LSL  $1, R11, R14
-
-initbuf:
-	LDPW   (R12), (R15, R16)
-	ADD    $16, R12
-	MOVW   R16, 96(R13)
-	MOVW.P R15, 4(R13)
-	SUBS   $1, R14
-	BNE    initbuf
-
-initslpc:
-	ADD  $NSQDelDec_SLPCQ14, R0, R6
-	MOVD R6, R12
-	MOVD $8, R14
+	// The samples of the short-term prediction
+	ADD  $NSQDelDec_SLPCQ14, R0, R12
+	ADD  $wH, R26, R3
+	MOVD $4, R13
 
 initlpc:
-	FLDPQ   (R12), (F0, F1)
-	VTBL    V31.B16, [V0.B16], V0.B16
-	VTBL    V31.B16, [V1.B16], V1.B16
-	FSTPQ.P (F0, F1), 32(R12)
-	SUBS    $1, R14
+	FLDPQ.P 32(R12), (F0, F1)
+	FLDPQ.P 32(R12), (F4, F5)
+	VTBL    V7.B16, [V0.B16], V0.B16
+	VTBL    V7.B16, [V1.B16], V1.B16
+	VTBL    V7.B16, [V4.B16], V4.B16
+	VTBL    V7.B16, [V5.B16], V5.B16
+	TRANSPOSE(V0, V1, V4, V5)
+	FMOVQ   F0, 0(R3)
+	FMOVQ   F1, hStride(R3)
+	FMOVQ   F4, (2*hStride)(R3)
+	FMOVQ   F5, (3*hStride)(R3)
+	ADD     $16, R3
+	SUBS    $1, R13
 	BNE     initlpc
-	FMOVQ   cSame(R25), F31
+	SUB     $16, R3
+	ADD     $hStride, R3, R19
+	ADD     $hStride, R19, R23
+	ADD     $hStride, R23, R24
+	VORR    V0.B16, V0.B16, V18.B16
+	VORR    V1.B16, V1.B16, V19.B16
+	VORR    V4.B16, V4.B16, V20.B16
+	VORR    V5.B16, V5.B16, V31.B16
 	MOVD    ZR, R2
 
 sample:
@@ -274,188 +504,234 @@ sample:
 	CSEL MI, R12, R5, R5
 
 	// V10 = LPC_pred_Q14
-	FMOVQ wLPCHalf(R26), F0
-	CMP   $10, R21
+	FLDPQ wA(R26), (F12, F13)
+	FLDPQ (wA+32)(R26), (F14, F15)
+	MOVD  nsqCall_lpcOrder(R1), R12
+	CMP   $12, R12
 	BLE   lpc10
-	FMOVQ (wA+0)(R26), F1
-	FLDPQ 0(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 0(R6)
-	WORD $0x4f81c042 // SQDMULH V1.S[0], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c063 // SQDMULH V1.S[1], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FLDPQ 32(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 32(R6)
-	WORD $0x4f81c842 // SQDMULH V1.S[2], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c863 // SQDMULH V1.S[3], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FMOVQ (wA+16)(R26), F1
-	FLDPQ 64(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 64(R6)
-	WORD $0x4f81c042 // SQDMULH V1.S[0], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c063 // SQDMULH V1.S[1], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FLDPQ 96(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 96(R6)
-	WORD $0x4f81c842 // SQDMULH V1.S[2], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c863 // SQDMULH V1.S[3], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FMOVQ (wA+32)(R26), F1
-	FLDPQ 128(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 128(R6)
-	WORD $0x4f81c042 // SQDMULH V1.S[0], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c063 // SQDMULH V1.S[1], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FLDPQ 160(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 160(R6)
-	WORD $0x4f81c842 // SQDMULH V1.S[2], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c863 // SQDMULH V1.S[3], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FMOVQ (wA+48)(R26), F1
-	FLDPQ 192(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 192(R6)
-	WORD $0x4f81c042 // SQDMULH V1.S[0], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c063 // SQDMULH V1.S[1], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FMOVQ 224(R6), F2
-	VTBL V31.B16, [V2.B16], V2.B16
-	FMOVQ F2, 224(R6)
-	WORD $0x4f81c842 // SQDMULH V1.S[2], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	B lpcnewest
+	PREDICT16(R3, 18, 4, F4, V4)
+	PREDICT16(R19, 19, 5, F5, V5)
+	CMP   $2, R10
+	BEQ   lpc2
+	PREDICT16(R23, 20, 6, F6, V6)
+	PREDICT16(R24, 31, 7, F7, V7)
+	B     lpc4
 
 lpc10:
-	FLDPQ 0(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 0(R6)
-	FLDPQ 32(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 32(R6)
-	FMOVQ (wA+16)(R26), F1
-	FLDPQ 64(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 64(R6)
-	FLDPQ 96(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 96(R6)
-	WORD $0x4f81c842 // SQDMULH V1.S[2], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c863 // SQDMULH V1.S[3], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FMOVQ (wA+32)(R26), F1
-	FLDPQ 128(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 128(R6)
-	WORD $0x4f81c042 // SQDMULH V1.S[0], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c063 // SQDMULH V1.S[1], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FLDPQ 160(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 160(R6)
-	WORD $0x4f81c842 // SQDMULH V1.S[2], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c863 // SQDMULH V1.S[3], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FMOVQ (wA+48)(R26), F1
-	FLDPQ 192(R6), (F2, F3)
-	VTBL V31.B16, [V2.B16], V2.B16
-	VTBL V31.B16, [V3.B16], V3.B16
-	FSTPQ (F2, F3), 192(R6)
-	WORD $0x4f81c042 // SQDMULH V1.S[0], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	WORD $0x4fa1c063 // SQDMULH V1.S[1], V3.S4, V3.S4
-	VADD V3.S4, V0.S4, V0.S4
-	FMOVQ 224(R6), F2
-	VTBL V31.B16, [V2.B16], V2.B16
-	FMOVQ F2, 224(R6)
-	WORD $0x4f81c842 // SQDMULH V1.S[2], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
+	PREDICT10(R3, 18, 4, F4, V4)
+	PREDICT10(R19, 19, 5, F5, V5)
+	CMP   $2, R10
+	BEQ   lpc2
+	PREDICT10(R23, 20, 6, F6, V6)
+	PREDICT10(R24, 31, 7, F7, V7)
 
-lpcnewest:
-	FMOVQ 240(R6), F2
-	WORD $0x4fa1c842 // SQDMULH V1.S[3], V2.S4, V2.S4
-	VADD V2.S4, V0.S4, V0.S4
-	VSHL $4, V0.S4, V10.S4
+lpc4:
+	VADDP V5.S4, V4.S4, V4.S4
+	VADDP V7.S4, V6.S4, V6.S4
+	FMOVQ wLPCHalf(R26), F0
+	VADDP V6.S4, V4.S4, V4.S4
+	VADD  V0.S4, V4.S4, V4.S4
+	VSHL  $4, V4.S4, V10.S4
 
-	CBNZ R10, warp2
+	// The warped filter of four states
+	VMOV V23.D[0], R12
+	VMOV V23.D[1], R14
+	LSR  $32, R12, R13
+	LSR  $32, R14, R15
+	MOVD (wSrc+0)(R26), R7
+	MOVD (wSrc+8)(R26), R8
+	MOVD (wSrc+16)(R26), R9
+	MOVD (wSrc+24)(R26), R11
+	MOVD wPad(R26), R25
+	MOVD wWarp(R26), R20
+	ADD  $(wT+16), R26, R21
+	ADD  $wAR, R26, R22
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V11.B16, V11.B16, V11.B16
+	VEOR V12.B16, V12.B16, V12.B16
+	VEOR V16.B16, V16.B16, V16.B16
+	FIRSTPAIR(R7, R12)
+	PACK(R12, F13)
+	FIRSTPAIR(R8, R13)
+	PACK(R13, F14)
+	FIRSTPAIR(R9, R14)
+	PACK(R14, F15)
+	FIRSTPAIR(R11, R15)
+	PACK(R15, F17)
+	CBZ  R25, unpadded4
+	VEXT $8, V13.B16, V4.B16, V13.B16
+	VEXT $8, V14.B16, V5.B16, V14.B16
+	VEXT $8, V15.B16, V6.B16, V15.B16
+	VEXT $8, V17.B16, V7.B16, V17.B16
+	MOVD wQuads(R26), R25
+	B    rows4
 
-	// The warped filter, see warpedWarpMax: V1 = t[j-1], V2 = s[j-1] or Diff
-	VEOR  V1.B16, V1.B16, V1.B16
-	VORR  V23.B16, V23.B16, V2.B16
-	FMOVQ wARHalf(R26), F3
-	ADD   $NSQStates_SAR2Q14, R0, R12
-	ADD   $wAR, R26, R13
-	MOVD  R11, R14
+unpadded4:
+	NEXTPAIR(R7, R12, V13)
+	NEXTPAIR(R8, R13, V14)
+	NEXTPAIR(R9, R14, V15)
+	NEXTPAIR(R11, R15, V17)
+	MOVD wQuads(R26), R25
 
-warp:
-	FLDPQ   (R12), (F4, F5)
-	VLD1.P  8(R13), [V6.S2]
-	VTBL    V31.B16, [V4.B16], V4.B16
-	VTBL    V31.B16, [V5.B16], V5.B16
-	VSUB    V1.S4, V4.S4, V7.S4
-	WORD $0x4ebeb4e7 // SQDMULH V30.S4, V7.S4, V7.S4
-	VADD    V2.S4, V7.S4, V1.S4
-	WORD $0x4f86c028 // SQDMULH V6.S[0], V1.S4, V8.S4
-	VSUB    V1.S4, V5.S4, V7.S4
-	WORD $0x4ebeb4e7 // SQDMULH V30.S4, V7.S4, V7.S4
-	VADD    V4.S4, V7.S4, V9.S4
-	VADD    V8.S4, V3.S4, V3.S4
-	FSTPQ.P (F1, F9), 32(R12)
-	WORD $0x4fa6c128 // SQDMULH V6.S[1], V9.S4, V8.S4
-	VORR    V9.B16, V9.B16, V1.B16
-	VORR    V5.B16, V5.B16, V2.B16
-	VADD    V8.S4, V3.S4, V3.S4
-	SUBS    $1, R14
-	BNE     warp
+rows4:
+	FMOVQ.P 16(R22), F0
+	ROWS(13, F13, V13, V4, 0, V9, 0)
+	ROWS(14, F14, V14, V5, tStride, V11, pStride)
+	ROWS(15, F15, V15, V6, (2*tStride), V12, (2*pStride))
+	ROWS(17, F17, V17, V7, (3*tStride), V16, (3*pStride))
+	ADD  $16, R21
+	ADD  $32, R6
+	PAIR(R7, R12)
+	PACK(R12, F13)
+	PAIR(R8, R13)
+	PACK(R13, F14)
+	PAIR(R9, R14)
+	PACK(R14, F15)
+	PAIR(R11, R15)
+	PACK(R15, F17)
+	SUBS $1, R25
+	BEQ  last4
+	NEXTPAIR(R7, R12, V13)
+	NEXTPAIR(R8, R13, V14)
+	NEXTPAIR(R9, R14, V15)
+	NEXTPAIR(R11, R15, V17)
+	B    rows4
+
+last4:
+	FMOVD 8(R22), F0
+	PAIR(R7, R12)
+	LASTPAIR(R12, V13, 1, F1, V1)
+	PAIR(R8, R13)
+	LASTPAIR(R13, V14, 2, F2, V2)
+	PAIR(R9, R14)
+	LASTPAIR(R14, V15, 3, F3, V3)
+	PAIR(R11, R15)
+	LASTPAIR(R15, V17, 8, F8, V8)
+	VADDP V2.S4, V1.S4, V1.S4
+	VADDP V8.S4, V3.S4, V3.S4
+	VADDP V3.S4, V1.S4, V3.S4
+	FMOVD (R22), F0
+	LASTROWS(13, F13, V13, V4, 0, V9, 0)
+	LASTROWS(14, F14, V14, V5, tStride, V11, pStride)
+	LASTROWS(15, F15, V15, V6, (2*tStride), V12, (2*pStride))
+	LASTROWS(17, F17, V17, V7, (3*tStride), V16, (3*pStride))
+	VADDP V11.S4, V9.S4, V9.S4
+	VADDP V16.S4, V12.S4, V12.S4
+	VADDP V12.S4, V9.S4, V9.S4
+	VADD  V9.S4, V3.S4, V3.S4
+	B     shaped
+
+lpc2:
+	VADDP V5.S4, V4.S4, V4.S4
+	FMOVQ wLPCHalf(R26), F0
+	VADDP V4.S4, V4.S4, V4.S4
+	VADD  V0.S4, V4.S4, V4.S4
+	VSHL  $4, V4.S4, V10.S4
+
+	// The same for two states
+	VMOV V23.D[0], R12
+	LSR  $32, R12, R13
+	MOVD (wSrc+0)(R26), R7
+	MOVD (wSrc+8)(R26), R8
+	MOVD wPad(R26), R25
+	MOVD wWarp(R26), R20
+	ADD  $(wT+16), R26, R21
+	ADD  $wAR, R26, R22
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V11.B16, V11.B16, V11.B16
+	FIRSTPAIR(R7, R12)
+	PACK(R12, F13)
+	FIRSTPAIR(R8, R13)
+	PACK(R13, F14)
+	CBZ  R25, unpadded2
+	VEXT $8, V13.B16, V4.B16, V13.B16
+	VEXT $8, V14.B16, V5.B16, V14.B16
+	MOVD wQuads(R26), R25
+	B    rows2
+
+unpadded2:
+	NEXTPAIR(R7, R12, V13)
+	NEXTPAIR(R8, R13, V14)
+	MOVD wQuads(R26), R25
+
+rows2:
+	FMOVQ.P 16(R22), F0
+	ROWS(13, F13, V13, V4, 0, V9, 0)
+	ROWS(14, F14, V14, V5, tStride, V11, pStride)
+	ADD  $16, R21
+	ADD  $32, R6
+	PAIR(R7, R12)
+	PACK(R12, F13)
+	PAIR(R8, R13)
+	PACK(R13, F14)
+	SUBS $1, R25
+	BEQ  last2
+	NEXTPAIR(R7, R12, V13)
+	NEXTPAIR(R8, R13, V14)
+	B    rows2
+
+last2:
+	FMOVD 8(R22), F0
+	PAIR(R7, R12)
+	LASTPAIR(R12, V13, 1, F1, V1)
+	PAIR(R8, R13)
+	LASTPAIR(R13, V14, 2, F2, V2)
+	VADDP V2.S4, V1.S4, V1.S4
+	VADDP V1.S4, V1.S4, V3.S4
+	FMOVD (R22), F0
+	LASTROWS(13, F13, V13, V4, 0, V9, 0)
+	LASTROWS(14, F14, V14, V5, tStride, V11, pStride)
+	VADDP V11.S4, V9.S4, V9.S4
+	VADDP V9.S4, V9.S4, V9.S4
+	VADD  V9.S4, V3.S4, V3.S4
 
 shaped:
+	MOVD $nsqnConst<>(SB), R25
+	MOVD wQuads(R26), R12
+	SUB  R12<<5, R6
+
+	// Every state uses its own rows next, if it is not replaced.
+	MOVD wPad(R26), R12
+	ADD  R12<<1, R6, R12
+	ADD  $pStride, R12, R13
+	STP  (R12, R13), wSrc(R26)
+	ADD  $pStride, R13, R12
+	ADD  $pStride, R12, R13
+	STP  (R12, R13), (wSrc+16)(R26)
+	ADD  $(2*wP+pBanks), R26, R12
+	ADD  R26, R12
+	SUB  R6, R12, R6
+
 	// V11 = n_AR_Q14, V12 = n_LF_Q14
-	FMOVQ   wTilt(R26), F4
-	WORD $0x4ea4b704 // SQDMULH V4.S4, V24.S4, V4.S4
-	VSHL    $1, V3.S4, V3.S4
-	VADD    V4.S4, V3.S4, V3.S4
-	VSHL    $2, V3.S4, V11.S4
-	FMOVQ   wLFLo(R26), F4
-	FMOVQ   wLFHi(R26), F5
-	WORD $0x4ea4b6a4 // SQDMULH V4.S4, V21.S4, V4.S4
-	WORD $0x4ea5b705 // SQDMULH V5.S4, V24.S4, V5.S4
-	VADD    V5.S4, V4.S4, V4.S4
-	VSHL    $2, V4.S4, V12.S4
+	FMOVQ wOrder(R26), F5
+	FMOVQ wTilt(R26), F4
+	SQDMULH(4, 24, 4)
+	VADD  V5.S4, V4.S4, V4.S4
+	VSHL  $2, V4.S4, V4.S4
+	VSHL  $3, V3.S4, V3.S4
+	VADD  V4.S4, V3.S4, V11.S4
+	FMOVQ wLFLo(R26), F4
+	FMOVQ wLFHi(R26), F5
+	SQDMULH(4, 21, 4)
+	SQDMULH(5, 24, 5)
+	VADD  V5.S4, V4.S4, V4.S4
+	VSHL  $2, V4.S4, V12.S4
 
 	// V13 = LTP_pred_Q14, V14 = n_LTP_Q14
-	MOVD    ZR, R14
-	MOVD    ZR, R15
-	CBZ     R8, noltp
+	MOVD ZR, R14
+	MOVD ZR, R15
+	MOVD nsqCall_predLag(R1), R8
+	CBZ  R8, noltp
+	ADD  R2<<2, R8
 	VLD1    (R8), [V4.S4]
 	FMOVQ   wB(R26), F5
-	WORD $0x4ea5b484 // SQDMULH V5.S4, V4.S4, V4.S4
+	SQDMULH(5, 4, 4)
 	VADDV   V4.S4, V4
 	MOVW    16(R8), R12
 	MOVD    nsqCall_b0(R1), R13
@@ -465,10 +741,11 @@ shaped:
 	ADDW    R13, R12
 	ADDW    $2, R12
 	LSLW    $1, R12, R14
-	ADD     $4, R8
 
 noltp:
+	MOVD nsqCall_shpLag(R1), R9
 	CBZ  R9, noharm
+	ADD  R2<<2, R9
 	MOVW (R9), R12
 	MOVW 8(R9), R13
 	ADD  R13, R12
@@ -488,7 +765,6 @@ noltp:
 	ADDW R13, R12
 	LSLW $2, R12
 	SUBW R12, R14, R15
-	ADD  $4, R9
 
 noharm:
 	VDUP R14, V13.S4
@@ -503,13 +779,17 @@ noharm:
 
 	// V7 = r_Q10: x - silk_RSHIFT_ROUND(silk_SUB_SAT32(n_LTP + LPC_pred,
 	// silk_ADD_SAT32(n_AR, n_LF)), 4), negated for negative seeds, limited
-	MOVW.P 4(R7), R12
+	MOVD   nsqCall_x(R1), R7
+	MOVW   (R7)(R2<<2), R12
 	VDUP   R12, V15.S4
 	VSQADD V12.S4, V11.S4, V5.S4
 	VADD   V10.S4, V14.S4, V6.S4
 	VSQSUB V5.S4, V6.S4, V5.S4
 	VSRSHR $4, V5.S4, V5.S4
 	VSUB   V5.S4, V15.S4, V7.S4
+	VSHL   $4, V15.S4, V15.S4
+	VADD   V10.S4, V13.S4, V13.S4
+	VSUB   V15.S4, V13.S4, V13.S4 // Diff_Q14 less the quantised excitation
 	VEOR   V16.B16, V7.B16, V7.B16
 	VSUB   V16.S4, V7.S4, V7.S4
 	FMOVQ  cLo(R25), F0
@@ -521,7 +801,8 @@ noharm:
 	FMOVQ nsqCall_offset(R1), F8
 	VSUB  V8.S4, V7.S4, V9.S4
 	VSSHR $10, V9.S4, V3.S4
-	CBZ   R22, haveq
+	MOVBU nsqCall_rdoOn(R1), R12
+	CBZ   R12, haveq
 	FMOVQ nsqCall_rdo(R1), F0
 	FMOVQ nsqCall_negRdo(R1), F4
 	VSUB  V0.S4, V9.S4, V1.S4
@@ -535,66 +816,62 @@ noharm:
 	VBSL  V4.B16, V1.B16, V3.B16
 
 haveq:
-	// V0 = q > 0, V1 = q < 0, V2 = q < -1
+	// V9 = q1_Q10, V8 = q2_Q10. Masks are -1, so V0 is the opposite of the
+	// sign of q1_Q0, and V2 is -1 where that is 0 or -1.
+	FMOVQ cAdj(R25), F5
+	FMOVQ cStep(R25), F6
 	VCMGT $0, V3.S4, V0.S4
 	VSSHR $31, V3.S4, V1.S4
-	VEOR  V4.B16, V4.B16, V4.B16
-	VNOT  V4.B16, V4.B16
-	VCMGT V3.S4, V4.S4, V2.S4
-
-	// V9 = q1_Q10, V8 = q2_Q10
-	FMOVQ cAdj(R25), F5
-	VAND  V1.B16, V5.B16, V4.B16
-	VNEG  V5.S4, V6.S4
-	VAND  V0.B16, V6.B16, V6.B16
-	VORR  V6.B16, V4.B16, V4.B16
+	VSUB  V1.S4, V0.S4, V0.S4
+	VEOR  V1.B16, V3.B16, V2.B16
+	VCMEQ $0, V2.S4, V2.S4
 	VSHL  $10, V3.S4, V9.S4
 	VADD  V8.S4, V9.S4, V9.S4
-	VADD  V4.S4, V9.S4, V9.S4
-	VORR  V2.B16, V0.B16, V6.B16
-	VBIC  V6.B16, V5.B16, V6.B16
-	FMOVQ cStep(R25), F8
-	VADD  V8.S4, V9.S4, V8.S4
-	VSUB  V6.S4, V8.S4, V8.S4
+	VMLA  V0.S4, V5.S4, V9.S4
+	VADD  V6.S4, V9.S4, V8.S4
+	VMLA  V2.S4, V5.S4, V8.S4
 
-	// V0 = rd1_Q10, V4 = rd2_Q10
+	// V0 = rd1_Q10, V4 = rd2_Q10. As offset_Q10 is from 0 to 400 (see Run)
+	// and r_Q10 is limited, all factors but Lambda fit in 16 bits, and the
+	// C code negates exactly the levels below 0.
 	FMOVQ wLambda(R26), F17
-	VEOR  V1.B16, V9.B16, V0.B16
-	VSUB  V1.S4, V0.S4, V0.S4
-	VSHL  $16, V0.S4, V0.S4
-	VSSHR $16, V0.S4, V0.S4
+	VABS  V9.S4, V0.S4
+	VABS  V8.S4, V4.S4
 	VMUL  V17.S4, V0.S4, V0.S4
-	VSUB  V9.S4, V7.S4, V3.S4
-	VSHL  $16, V3.S4, V3.S4
-	VSSHR $16, V3.S4, V3.S4
-	VMUL  V3.S4, V3.S4, V3.S4
-	VADD  V3.S4, V0.S4, V0.S4
-	VSSHR $10, V0.S4, V0.S4
-	VEOR  V2.B16, V8.B16, V4.B16
-	VSUB  V2.S4, V4.S4, V4.S4
-	VSHL  $16, V4.S4, V4.S4
-	VSSHR $16, V4.S4, V4.S4
 	VMUL  V17.S4, V4.S4, V4.S4
-	VSUB  V8.S4, V7.S4, V3.S4
-	VSHL  $16, V3.S4, V3.S4
-	VSSHR $16, V3.S4, V3.S4
-	VMUL  V3.S4, V3.S4, V3.S4
-	VADD  V3.S4, V4.S4, V4.S4
+	VSUB  V9.S4, V7.S4, V3.S4
+	VSUB  V8.S4, V7.S4, V5.S4
+	VMLA  V3.S4, V3.S4, V0.S4
+	VMLA  V5.S4, V5.S4, V4.S4
+	VSSHR $10, V0.S4, V0.S4
 	VSSHR $10, V4.S4, V4.S4
 
-	// The better candidate: V1 = Q_Q10, V3 = RD_Q10; the other: V2, V5
-	VCMGT V0.S4, V4.S4, V5.S4
-	VORR  V5.B16, V5.B16, V1.B16
-	VORR  V5.B16, V5.B16, V2.B16
-	VORR  V5.B16, V5.B16, V3.B16
+	// Diff_Q14 of both candidates. The next sample waits for it, so it does
+	// not wait for the choice between them.
+	VSHL $4, V9.S4, V14.S4
+	VSHL $4, V8.S4, V17.S4
+	VEOR V16.B16, V14.B16, V14.B16
+	VEOR V16.B16, V17.B16, V17.B16
+	VSUB V16.S4, V14.S4, V14.S4
+	VSUB V16.S4, V17.S4, V17.S4
+	VADD V13.S4, V14.S4, V14.S4
+	VADD V13.S4, V17.S4, V17.S4
+
+	// The better candidate: V1 = Q_Q10, V3 = RD_Q10, V23 = Diff_Q14; the
+	// other: V2, V5, V14
+	VCMGT V0.S4, V4.S4, V2.S4
+	VSMIN V0.S4, V4.S4, V3.S4
+	VSMAX V0.S4, V4.S4, V5.S4
+	VORR  V2.B16, V2.B16, V1.B16
+	VORR  V2.B16, V2.B16, V23.B16
+	VBSL  V17.B16, V14.B16, V23.B16
+	VBIT  V2.B16, V17.B16, V14.B16
 	VBSL  V8.B16, V9.B16, V1.B16
 	VBSL  V9.B16, V8.B16, V2.B16
-	VBSL  V4.B16, V0.B16, V3.B16
-	VBSL  V0.B16, V4.B16, V5.B16
 	VADD  V22.S4, V3.S4, V3.S4
 	VADD  V22.S4, V5.S4, V5.S4
 
-	// R19 = the lane with the delayed sample, if it is the same for all
+	// R20 = the lane with the delayed sample, if it is the same for all
 	// states. Then none can have another RandState.
 	VUZP2 V29.S4, V28.S4, V0.S4
 	VUZP2 V27.S4, V26.S4, V4.S4
@@ -604,7 +881,7 @@ haveq:
 	VXTN  V8.S4, V8.H4
 	VMOV  V6.D[0], R12
 	VMOV  V8.D[0], R13
-	MOVD  $-1, R23
+	MOVD  $-1, R22
 	ADD   $1, R12, R14
 	CMP   $1, R14
 	BHI   diverged
@@ -613,7 +890,7 @@ haveq:
 	BHI   diverged
 	AND   $1, R12
 	AND   $2, R13
-	ORR   R12, R13, R19
+	ORR   R12, R13, R20
 
 ranked:
 	// Replace the state with the largest RD_Q10 if another's second
@@ -626,129 +903,135 @@ ranked:
 	BGE    keep
 	VDUP   V0.S[0], V0.S4
 	VDUP   V4.S[0], V4.S4
-	VCMEQ  V3.S4, V0.S4, V0.S4
-	VCMEQ  V5.S4, V4.S4, V4.S4
-	VXTN   V0.S4, V0.H4
-	VXTN   V4.S4, V4.H4
+	VCMEQ  V3.S4, V0.S4, V6.S4 // the state to replace and its copies
+	VCMEQ  V5.S4, V4.S4, V8.S4 // the one to copy, likewise
+	VXTN   V6.S4, V0.H4
+	VXTN   V8.S4, V9.H4
 	VMOV   V0.D[0], R12
-	VMOV   V4.D[0], R13
-	RBIT   R12, R12
-	CLZ    R12, R12
-	LSR    $4, R12
-	RBIT   R13, R13
-	CLZ    R13, R13
-	LSR    $4, R13
-	ADD    R13<<3, R26, R16
-	ADD    R12<<3, R26, R17
-	MOVD   wSrc(R16), R16
-	MOVD   R16, wSrc(R17)
-	VDUP   R12, V6.S4
-	VDUP   R13, V8.S4
-	VCMEQ  V20.S4, V6.S4, V6.S4 // the lanes to replace
-	VORR   V6.B16, V6.B16, V9.B16
-	VBSL   V20.B16, V8.B16, V9.B16 // where each lane comes from
-	FMOVQ  cSplat(R25), F0
-	FMOVQ  cBytes(R25), F4
-	VMUL   V0.S4, V9.S4, V31.S4
-	VADD   V4.S4, V31.S4, V31.S4
-	VMUL   V0.S4, V8.S4, V8.S4
-	VADD   V4.S4, V8.S4, V8.S4
-	VTBL   V8.B16, [V2.B16], V2.B16
-	VTBL   V8.B16, [V5.B16], V5.B16
-	VORR   V6.B16, V6.B16, V0.B16
-	VBSL   V1.B16, V2.B16, V0.B16
-	VORR   V0.B16, V0.B16, V1.B16
-	VBSL   V3.B16, V5.B16, V6.B16
-	VORR   V6.B16, V6.B16, V3.B16
-	VTBL   V31.B16, [V10.B16], V10.B16
-	VTBL   V31.B16, [V11.B16], V11.B16
-	VTBL   V31.B16, [V12.B16], V12.B16
-	VTBL   V31.B16, [V16.B16], V16.B16
-	VTBL   V31.B16, [V25.B16], V25.B16
-	VTBL   V31.B16, [V19.B16], V19.B16
-	// Permute the paths by the lanes in V9
-	VZIP1 V9.S4, V9.S4, V8.S4
-	VZIP2 V9.S4, V9.S4, V9.S4
-	FMOVQ cSplat8(R25), F0
-	FMOVQ cBytes8(R25), F4
-	VMUL  V0.S4, V8.S4, V8.S4
-	VMUL  V0.S4, V9.S4, V9.S4
-	VADD  V4.S4, V8.S4, V8.S4
-	VADD  V4.S4, V9.S4, V9.S4
-	VTBL  V8.B16, [V28.B16, V29.B16], V0.B16
-	VTBL  V9.B16, [V28.B16, V29.B16], V29.B16
-	VORR  V0.B16, V0.B16, V28.B16
-	VTBL  V8.B16, [V26.B16, V27.B16], V0.B16
-	VTBL  V9.B16, [V26.B16, V27.B16], V27.B16
-	VORR  V0.B16, V0.B16, V26.B16
-	B replaced
+	VMOV   V9.D[0], R13
+	MOVD   wReal(R26), R14
+	AND    R14, R12
+	AND    R14, R13
+	RBIT   R12, R14
+	RBIT   R13, R15
+	CLZ    R14, R14 // 16 times the lane
+	CLZ    R15, R15
+	LSR    R14, R12, R12
+	LSR    R15, R13, R13
+	ORR    R12, R13
+	EOR    $0xffff, R13
+	LSR    $4, R14, R12
+	CBNZ   R13, equals // more than one
+
+chosen:
+	// Diff_Q14 first, as the next sample waits for it
+	VAND   V8.B16, V14.B16, V14.B16
+	VUMAXV V14.S4, V14
+	VBIT   V6.B16, V4.B16, V3.B16
+	VDUP   V14.S[0], V14.S4
+	VBIT   V6.B16, V14.B16, V23.B16
+	ADD    R25, R15, R16
+	FMOVQ  cLane(R16), F8
+	FMOVQ  cLane8(R16), F9
+	LSR    $4, R15, R13
+
+	// The state copies the other's samples but the newest four, which follow
+	// below, and shares its prepared rows of the filter.
+	FSTPQ (F18, F19), wNewest(R26)
+	FMOVQ F20, (wNewest+32)(R26)
+	FMOVQ F31, (wNewest+48)(R26)
+	MOVD  $hStride, R14
+	MADD  R14, R3, R13, R16
+	ADD   R13<<3, R26, R17
+	MOVD  wSrc(R17), R17
+	FLDPQ -44(R16), (F13, F14)
+	FMOVQ -12(R16), F5
+	ADD   R13<<4, R26, R15
+	FMOVQ wNewest(R15), F0
+	MOVD  R12, R15
+
+copystate:
+	MADD  R14, R3, R15, R16
+	FMOVQ F0, (R16)
+	FSTPQ (F13, F14), -44(R16)
+	FMOVQ F5, -12(R16)
+	ADD   R15<<3, R26, R16
+	MOVD  R17, wSrc(R16)
+	ADD   R15<<4, R26, R16
+	FMOVQ F0, wNewest(R16)
+	CMP   $3, R10
+	BNE   copied
+	CBNZ  R15, copied
+	MOVD  $3, R15 // lane 3 is a copy of lane 0
+	B     copystate
+
+copied:
+	FMOVQ (wNewest+0)(R26), F18
+	FMOVQ (wNewest+16)(R26), F19
+	FMOVQ (wNewest+32)(R26), F20
+	FMOVQ (wNewest+48)(R26), F31
+	FMOVQ cSame(R25), F7
+	VTBL  V8.B16, [V2.B16], V2.B16
+	VBIT  V6.B16, V8.B16, V7.B16 // where each lane comes from
+	VBIT  V6.B16, V2.B16, V1.B16
+	FMOVQ NSQStates_SeedInit(R0), F0
+	VTBL  V7.B16, [V10.B16], V10.B16
+	VTBL  V7.B16, [V11.B16], V11.B16
+	VTBL  V7.B16, [V12.B16], V12.B16
+	VTBL  V7.B16, [V16.B16], V16.B16
+	VTBL  V7.B16, [V17.B16], V17.B16
+	VTBL  V7.B16, [V25.B16], V25.B16
+	VTBL  V7.B16, [V0.B16], V0.B16
+	FMOVQ F0, NSQStates_SeedInit(R0)
+	VZIP1 V6.S4, V6.S4, V4.S4
+	VZIP2 V6.S4, V6.S4, V6.S4
+	VTBL  V9.B16, [V28.B16, V29.B16], V0.B16
+	VTBL  V9.B16, [V26.B16, V27.B16], V2.B16
+	VBIT  V4.B16, V0.B16, V28.B16
+	VBIT  V6.B16, V0.B16, V29.B16
+	VBIT  V4.B16, V2.B16, V26.B16
+	VBIT  V6.B16, V2.B16, V27.B16
 
 keep:
-	FMOVQ cSame(R25), F31
-
-replaced:
 	VORR V3.B16, V3.B16, V22.B16
 
-	// Everything else follows from Q_Q10: V0 = LPC_exc_Q14, V4 = xq_Q14
-	VSHL   $4, V1.S4, V0.S4
-	VEOR   V16.B16, V0.B16, V0.B16
-	VSUB   V16.S4, V0.S4, V0.S4
-	VADD   V13.S4, V0.S4, V0.S4
-	VADD   V10.S4, V0.S4, V4.S4
-	VSHL   $4, V15.S4, V15.S4
-	VSUB   V15.S4, V4.S4, V23.S4
+	// Everything else follows: V4 = xq_Q14, V0 = LPC_exc_Q14
+	VADD   V15.S4, V23.S4, V4.S4
+	VSUB   V10.S4, V4.S4, V0.S4
 	VSUB   V11.S4, V23.S4, V24.S4
 	VSQSUB V12.S4, V24.S4, V21.S4
 	VSRSHR $10, V1.S4, V5.S4
 	VADD   V5.S4, V25.S4, V25.S4
 
 	// The delayed outputs of the winner
-	TBZ   $63, R23, winner
+	TBZ  $63, R22, winner
 
 output:
-	CMP   R24, R2
-	BLT   store
-	ADD   R5, R0, R12
-	ADD   R19<<2, R12
-	MOVD  nsqCall_pulses(R1), R13
-	MOVD  nsqCall_pulsesBase(R1), R14
-	ADD   R2, R14
-	ADD   R14<<1, R13
-	MOVW  NSQStates_Pulse(R12), R15
-	MOVH  R15, (R13)
-	MOVW  NSQStates_XQQ14(R12), R15
-	MOVW  nsqCall_gain(R1), R16
-	MOVW  nsqCall_prevGain(R1), R17
-	CMP   R20, R2
-	CSEL  LT, R17, R16, R16
-	MUL   R16, R15
-	ASR   $16, R15
-	SXTW  R15, R15
-	ADD   $128, R15
-	ASR   $8, R15
-	MOVD  $32767, R16
-	CMP   R16, R15
-	CSEL  GT, R16, R15, R15
-	MOVD  $-32768, R16
-	CMP   R16, R15
-	CSEL  LT, R16, R15, R15
-	MOVD  nsqCall_xq(R1), R13
-	MOVD  nsqCall_xqBase(R1), R14
-	ADD   R2, R14
-	ADD   R14<<1, R13
-	MOVH  R15, (R13)
-	MOVW  NSQStates_ShapeQ14(R12), R15
-	MOVD  nsqCall_shp(R1), R13
-	MOVD  nsqCall_shpBase(R1), R14
-	ADD   R2, R14
-	ADD   R14<<2, R13
-	MOVW  R15, (R13)
-	MOVW  NSQStates_PredQ15(R12), R15
-	MOVD  nsqCall_pred(R1), R13
-	MOVD  nsqCall_predBase(R1), R14
-	ADD   R2, R14
-	ADD   R14<<2, R13
-	MOVW  R15, (R13)
+	MOVD nsqCall_from(R1), R12
+	CMP  R12, R2
+	BLT  store
+	ADD  R5, R0, R12
+	ADD  R20<<2, R12
+	LDP  wOut(R26), (R13, R14)
+	LDP  (wOut+16)(R26), (R15, R16)
+	MOVD nsqCall_delay(R1), R17
+	CMP  R17, R2
+	MOVW nsqCall_gain(R1), R17
+	MOVW nsqCall_prevGain(R1), R20
+	CSEL LT, R20, R17, R17
+	MOVW NSQStates_Pulse(R12), R20
+	MOVH R20, (R13)(R2<<1)
+	MOVW NSQStates_XQQ14(R12), R20
+	MUL  R17, R20
+	LSR  $16, R20
+	FMOVS R20, F6
+	SQRSHRN8(6, 6)
+	VMOV V6.H[0], R20
+	MOVH R20, (R14)(R2<<1)
+	MOVW NSQStates_ShapeQ14(R12), R20
+	MOVW R20, (R15)(R2<<2)
+	MOVW NSQStates_PredQ15(R12), R20
+	MOVW R20, (R16)(R2<<2)
 
 store:
 	ADD   R4, R0, R12
@@ -758,9 +1041,14 @@ store:
 	FMOVQ F4, NSQStates_XQQ14(R12)
 	FMOVQ F0, NSQStates_PredQ15(R12)
 	FMOVQ F21, NSQStates_ShapeQ14(R12)
-	FMOVQ F4, 256(R6)
-	ADD   $16, R6
+	PUSH(R3, F18, V18, 0)
+	PUSH(R19, F19, V19, 1)
+	CMP   $2, R10
+	BEQ   pushed
+	PUSH(R23, F20, V20, 2)
+	PUSH(R24, F31, V31, 3)
 
+pushed:
 	FMOVQ (nsqCall_ownLow+0)(R1), F0
 	FMOVQ (nsqCall_ownLow+16)(R1), F1
 	FMOVQ (nsqCall_ownHigh+0)(R1), F2
@@ -774,15 +1062,24 @@ store:
 	VORR  V2.B16, V26.B16, V26.B16
 	VORR  V3.B16, V27.B16, V27.B16
 	ADD   $1, R2
-	CMP   R3, R2
-	BLT   sample
 
-	// Store the states
+	// Leave the rest if Diff_Q14 has more than 27 bits.
+	VSSHR  $31, V23.S4, V0.S4
+	VEOR   V23.B16, V0.B16, V0.B16
+	VUSHR  $26, V0.S4, V0.S4
+	VUMAXV V0.S4, V0
+	VMOV   V0.S[0], R12
+	CBNZ   R12, finish
+	MOVD   nsqCall_length(R1), R12
+	CMP    R12, R2
+	BLT    sample
+
+finish:
 	FMOVQ F22, NSQStates_RDQ10(R0)
 	FMOVQ F23, NSQStates_DiffQ14(R0)
 	FMOVQ F24, NSQStates_LFARQ14(R0)
 	FMOVQ F25, NSQStates_Seed(R0)
-	FMOVQ F19, NSQStates_SeedInit(R0)
+	MOVD  nsqCall_delay(R1), R20
 	SUB   $64, R20, R12
 	VDUP  R12, V0.D2
 	VUSHL V0.D2, V28.D2, V28.D2
@@ -796,32 +1093,77 @@ store:
 	LSR   $4, R4
 	MOVD  R4, nsqCall_index(R1)
 
+	// SAR2_Q14 from the last sample's t, which a replaced state has where its
+	// prepared rows are.
+	ADD  $(2*wP+pBanks), R26, R12
+	ADD  R26, R12
+	SUB  R6, R12
+	MOVD wPad(R26), R13
+	ADD  R13<<1, R12 // the prepared rows of state 0
+	ADD  R13, R26, R14
+	ADD  $(wT+16), R14
+	MOVD $((65536*tStride+pStride-1)/pStride), R15
+	MOVD (wSrc+0)(R26), R7
+	MOVD (wSrc+8)(R26), R8
+	MOVD (wSrc+16)(R26), R9
+	MOVD (wSrc+24)(R26), R11
+	SUB  R12, R7
+	SUB  R12, R8
+	SUB  R12, R9
+	SUB  R12, R11
+	MUL  R15, R7
+	MUL  R15, R8
+	MUL  R15, R9
+	MUL  R15, R11
+	ADD  R7>>16, R14, R7
+	ADD  R8>>16, R14, R8
+	ADD  R9>>16, R14, R9
+	ADD  R11>>16, R14, R11
 	ADD  $NSQStates_SAR2Q14, R0, R12
-	CBNZ R10, lastbuf
+	MOVD nsqCall_order(R1), R13
 
 lastar:
-	FLDPQ   (R12), (F0, F1)
-	VTBL    V31.B16, [V0.B16], V0.B16
-	VTBL    V31.B16, [V1.B16], V1.B16
-	FSTPQ.P (F0, F1), 32(R12)
-	SUBS    $1, R11
+	FMOVD.P 8(R7), F0
+	FMOVD.P 8(R8), F1
+	FMOVD.P 8(R9), F2
+	FMOVD.P 8(R11), F3
+	VZIP1   V1.S4, V0.S4, V0.S4
+	VZIP1   V3.S4, V2.S4, V2.S4
+	VZIP1   V2.D2, V0.D2, V1.D2
+	VZIP2   V2.D2, V0.D2, V3.D2
+	FMOVQ.P F1, 16(R12)
+	FMOVQ.P F3, 16(R12)
+	SUBS    $2, R13
 	BNE     lastar
 
-lastrows:
-	MOVD $15, R14
+	ADD  $NSQDelDec_SLPCQ14, R0, R12
+	ADD  R2<<4, R12
+	MOVD $4, R13
 
 lastlpc:
-	FMOVQ   (R6), F0
-	VTBL    V31.B16, [V0.B16], V0.B16
-	FMOVQ.P F0, 16(R6)
-	SUBS    $1, R14
+	FMOVQ   -48(R3), F0
+	FMOVQ   -48(R19), F1
+	FMOVQ   -48(R23), F4
+	FMOVQ   -48(R24), F5
+	ADD     $16, R3
+	ADD     $16, R19
+	ADD     $16, R23
+	ADD     $16, R24
+	TRANSPOSE(V0, V1, V4, V5)
+	FSTPQ.P (F0, F1), 32(R12)
+	FSTPQ.P (F4, F5), 32(R12)
+	SUBS    $1, R13
 	BNE     lastlpc
 	MOVD    R2, done+16(FP)
 	RET
 
+none:
+	MOVD ZR, done+16(FP)
+	RET
+
 diverged:
 	// V17 = the lane of each state's delayed sample; states whose RandState
-	// is not the winner's (R23) get a penalty.
+	// is not the winner's get a penalty. R22 = 16 times the winner's lane.
 	VUSHR $31, V0.S4, V0.S4
 	VUSHR $31, V4.S4, V4.S4
 	VSHL  $1, V4.S4, V4.S4
@@ -837,14 +1179,12 @@ diverged:
 	VDUP  V4.S[0], V4.S4
 	VCMEQ V3.S4, V4.S4, V4.S4
 	VXTN  V4.S4, V4.H4
-	VMOV  V4.D[0], R23
-	RBIT  R23, R23
-	CLZ   R23, R23
-	LSR   $4, R23
-	FMOVQ F8, wLanes(R26)
-	ADD   R23<<2, R26, R12
-	MOVW  wLanes(R12), R12
-	VDUP  R12, V4.S4
+	VMOV  V4.D[0], R22
+	RBIT  R22, R22
+	CLZ   R22, R22
+	ADD   R25, R22, R12
+	FMOVQ cLane(R12), F4
+	VTBL  V4.B16, [V8.B16], V4.B16
 	VCMEQ V8.S4, V4.S4, V4.S4
 	FMOVQ cPenalty(R25), F0
 	VBIC  V4.B16, V0.B16, V0.B16
@@ -853,105 +1193,18 @@ diverged:
 	B     ranked
 
 winner:
-	VTBL  V31.B16, [V17.B16], V17.B16
-	FMOVQ F17, wLanes(R26)
-	ADD   R23<<2, R26, R12
-	MOVWU wLanes(R12), R19
+	ADD   R25, R22, R12
+	FMOVQ cLane(R12), F6
+	VTBL  V6.B16, [V17.B16], V6.B16
+	VMOV  V6.S[0], R20
 	B     output
 
-warp2:
-	// The same for two states: R7 and R12 are s[j-1] or Diff, R8 and R15
-	// t[j-1], R19 and R23 the sums. Words in 64-bit registers, whose upper
-	// halves do not matter.
-	STP   (R2, R3), (wSave+0)(R26)
-	STP   (R4, R5), (wSave+16)(R26)
-	STP   (R7, R8), (wSave+32)(R26)
-	STP   (R9, R20), (wSave+48)(R26)
-	STP   (R21, R22), (wSave+64)(R26)
-	MOVD  (wSrc+0)(R26), R2
-	MOVD  (wSrc+8)(R26), R3
-	MOVD  wDst(R26), R4
-	MOVD  wWarp(R26), R5
-	ADD   $(2*wBuf+192), R26, R13
-	ADD   R26, R13
-	SUB   R4, R13
-	MOVD  R13, wDst(R26)
-	MOVD  R4, (wSrc+0)(R26)
-	ADD   $96, R4, R13
-	MOVD  R13, (wSrc+8)(R26)
-	ADD   $wAR, R26, R13
-	MOVD  R11, R14
-	MOVD  R11, R19 // half the order
-	MOVD  R11, R23
-	VMOV  V23.D[0], R7
-	LSR   $32, R7, R12
-	MOVD  ZR, R8
-	MOVD  ZR, R15
-
-pair:
-	LDPW.P 8(R13), (R20, R21)
-	LDPW.P 8(R2), (R9, R10)
-	SUBW   R8, R9, R22
-	LSL    $16, R7
-	SMADDL R5, R7, R22, R8
-	ASR    $16, R8
-	SMULL  R20, R8, R22
-	ASR    $31, R22
-	ADDW   R22, R19
-	SUBW   R8, R10, R22
-	LSL    $16, R9
-	SMADDL R5, R9, R22, R7
-	ASR    $16, R7
-	SMULL  R21, R7, R22
-	ASR    $31, R22
-	ADDW   R22, R19
-	STPW   (R8, R7), 0(R4)
-	MOVD   R7, R8
-	MOVD   R10, R7
-	LDPW.P 8(R3), (R16, R17)
-	SUBW   R15, R16, R22
-	LSL    $16, R12
-	SMADDL R5, R12, R22, R15
-	ASR    $16, R15
-	SMULL  R20, R15, R22
-	ASR    $31, R22
-	ADDW   R22, R23
-	SUBW   R15, R17, R22
-	LSL    $16, R16
-	SMADDL R5, R16, R22, R12
-	ASR    $16, R12
-	SMULL  R21, R12, R22
-	ASR    $31, R22
-	ADDW   R22, R23
-	STPW   (R15, R12), 96(R4)
-	MOVD   R12, R15
-	MOVD   R17, R12
-	ADD    $8, R4
-	SUBS   $1, R14
-	BNE    pair
-
-	MOVWU R19, R19
-	ORR   R23<<32, R19
-	VDUP  R19, V3.D2
-	MOVD  $1, R10
-	LDP   (wSave+0)(R26), (R2, R3)
-	LDP   (wSave+16)(R26), (R4, R5)
-	LDP   (wSave+32)(R26), (R7, R8)
-	LDP   (wSave+48)(R26), (R9, R20)
-	LDP   (wSave+64)(R26), (R21, R22)
-	B     shaped
-
-lastbuf:
-	MOVD (wSrc+0)(R26), R13
-	MOVD (wSrc+8)(R26), R14
-	LSL  $1, R11, R17
-
-lastpair:
-	MOVWU.P 4(R13), R15
-	MOVWU.P 4(R14), R16
-	ORR     R16<<32, R15
-	VDUP    R15, V0.D2
-	FMOVQ.P F0, 16(R12)
-	SUBS    $1, R17
-	BNE     lastpair
-	B       lastrows
+equals:
+	// The first ones count.
+	FMOVQ nsqCall_own(R1), F9
+	VDUP  R12, V6.S4
+	LSR   $4, R15, R13
+	VDUP  R13, V8.S4
+	VCMEQ V9.S4, V6.S4, V6.S4
+	VCMEQ V9.S4, V8.S4, V8.S4
+	B     chosen

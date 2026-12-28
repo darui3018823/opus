@@ -2,6 +2,8 @@
 
 package kernels
 
+const nsqWorkSize = 0
+
 func hasNSQDelDec() bool { return false }
 
 func nsqDelDecArch(d *NSQDelDec, c *nsqCall) int { return 0 }

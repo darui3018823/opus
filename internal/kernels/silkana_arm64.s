@@ -45,17 +45,21 @@ ltpblock:
 	BNE    ltpblock
 	RET
 
-// FOLD adds to V0 the products of the four samples in s and their mirror
-// images in m with the coefficients c.
-#define FOLD(s, m, c) \
-	VREV64  m.S4, m.S4;            \
-	VEXT    $8, m.B16, m.B16, m.B16; \
-	VADD    m.S4, s.S4, s.S4;      \
-	VSMULL  c.S2, s.S2, V1.D2;     \
-	VSMULL2 c.S4, s.S4, V2.D2;     \
-	VSHRN   $16, V1.D2, V1.S2;     \
-	VSHRN2  $16, V2.D2, V1.S4;     \
-	VADD    V1.S4, V0.S4, V0.S4
+DATA foldRev<>+0(SB)/8, $0x0b0a09080f0e0d0c
+DATA foldRev<>+8(SB)/8, $0x0302010007060504
+GLOBL foldRev<>(SB), RODATA|NOPTR, $16
+
+// SQDMULH sets Vd.S4 to 2*Vn*Vm >> 32.
+#define SQDMULH(vm, vn, vd) WORD $(0x4ea0b400 | vm<<16 | vn<<5 | vd)
+
+// FOLD adds to V0 the products >> 16 of the four samples in s and their
+// mirror images in m with the coefficients in register c, which are shifted
+// left by 15. sn is the number of s.
+#define FOLD(s, m, sn, c) \
+	VTBL V29.B16, [m.B16], m.B16 \
+	VADD m.S4, s.S4, s.S4        \
+	SQDMULH(c, sn, sn)           \
+	VADD s.S4, V0.S4, V0.S4
 
 // func decimateFoldNEON(dst *int16, buf *int32, f *FIRFold, n int, incQ16 int)
 TEXT ·decimateFoldNEON(SB), NOSPLIT, $0-40
@@ -68,6 +72,13 @@ TEXT ·decimateFoldNEON(SB), NOSPLIT, $0-40
 	ADD    $FIRFold_coef, R2, R6
 	VLD1.P 64(R6), [V24.S4, V25.S4, V26.S4, V27.S4]
 	VLD1   (R6), [V28.S4]
+	MOVD   $foldRev<>(SB), R7
+	VLD1   (R7), [V29.S4]
+	VSHL   $15, V24.S4, V24.S4
+	VSHL   $15, V25.S4, V25.S4
+	VSHL   $15, V26.S4, V26.S4
+	VSHL   $15, V27.S4, V27.S4
+	VSHL   $15, V28.S4, V28.S4
 	MOVD   ZR, R7
 
 fold:
@@ -80,15 +91,15 @@ fold:
 	VLD1 (R8), [V4.S4, V5.S4, V6.S4, V7.S4]
 	VLD1 (R9), [V16.S4, V17.S4, V18.S4, V19.S4]
 	VEOR V0.B16, V0.B16, V0.B16
-	FOLD(V4, V19, V24)
-	FOLD(V5, V18, V25)
-	FOLD(V6, V17, V26)
-	FOLD(V7, V16, V27)
+	FOLD(V4, V19, 4, 24)
+	FOLD(V5, V18, 5, 25)
+	FOLD(V6, V17, 6, 26)
+	FOLD(V7, V16, 7, 27)
 
 	// Samples 16 and 17 with 19 and 18; the other two coefficients are zero.
 	FMOVQ 64(R8), F4
 	FMOVQ 64(R8), F5
-	FOLD(V4, V5, V28)
+	FOLD(V4, V5, 4, 28)
 	B     round
 
 fold24:
@@ -96,16 +107,15 @@ fold24:
 	VLD1 (R8), [V4.S4, V5.S4, V6.S4]
 	VLD1 (R9), [V16.S4, V17.S4, V18.S4]
 	VEOR V0.B16, V0.B16, V0.B16
-	FOLD(V4, V18, V24)
-	FOLD(V5, V17, V25)
-	FOLD(V6, V16, V26)
+	FOLD(V4, V18, 4, 24)
+	FOLD(V5, V17, 5, 25)
+	FOLD(V6, V16, 6, 26)
 
 round:
 	VADDV  V0.S4, V0
 	VSRSHR $6, V0.S4, V0.S4
 	VSQXTN V0.S4, V0.H4
-	VMOV   V0.H[0], R9
-	MOVH.P R9, 2(R0)
+	VST1.P V0.H[0], 2(R0)
 	SUBS   $1, R3
 	BNE    fold
 	RET

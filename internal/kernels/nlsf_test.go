@@ -25,6 +25,13 @@ func randomNLSFSearch(intn func(int) int) (*NLSFSearch, *NLSFShape, int) {
 	if intn(8) == 0 {
 		span, weight = 32768, 32768 // overflows
 	}
+	if intn(8) == 0 {
+		weight = 1 // many equal costs
+		for i := range rates {
+			rates[i] = uint8(20 + 4*intn(2))
+		}
+		shape.Set(pred, ecIx, rates)
+	}
 	for i := 0; i < order; i++ {
 		s.XQ10[i] = int16(intn(2*span) - span)
 		s.WQ5[i] = int32(intn(weight))
@@ -66,4 +73,31 @@ func TestNLSFSearchMatchesGeneric(t *testing.T) {
 			checkNLSFSearch(t, r.Intn)
 		}
 	})
+}
+
+func BenchmarkNLSFSearch(b *testing.B) {
+	// Residuals of a few quantisation steps at order 16.
+	r := rand.New(rand.NewSource(62))
+	rates := make([]uint8, 9)
+	for i := range rates {
+		d := i - 4
+		rates[i] = uint8(20 + 12*d*d)
+	}
+	pred, ecIx := make([]uint8, 16), make([]int, 16)
+	for i := range pred {
+		pred[i] = uint8(100 + r.Intn(100))
+	}
+	var shape NLSFShape
+	shape.Set(pred, ecIx, rates)
+	in := make([]NLSFSearch, 4096) // too many for the branch predictor to learn
+	for i := range in {
+		in[i] = NLSFSearch{StepQ16: 9830, InvStepQ6: 427, MuQ20: 3146, Limit: math.MaxInt64}
+		for j := range 16 {
+			in[i].XQ10[j] = int16(r.NormFloat64() * 150)
+			in[i].WQ5[j] = int32(200 + r.Intn(1500))
+		}
+	}
+	for i := range b.N {
+		in[i%len(in)].Run(&shape, 16)
+	}
 }

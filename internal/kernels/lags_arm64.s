@@ -1,6 +1,7 @@
 //go:build arm64 && go1.27 && !purego
 
 #include "textflag.h"
+#include "funcdata.h"
 
 // The kernels of lags_amd64.s. Multiplications and additions stay separate
 // instructions: every product is rounded before it is added.
@@ -110,6 +111,98 @@ group4:
 	SUBS  $1, R2
 	BNE   group4
 	VST1  [V0.D2, V1.D2], (R3)
+	RET
+
+// FMULE multiplies the lanes of Vn by lane i of Vm.
+#define FMULE(m, i, n, d) WORD $(0x4fc09000 | m<<16 | i<<11 | n<<5 | d)
+
+// PRODS64 sets V20 to V23 to the products of sample V(m).D[i] with V24 to V27.
+#define PRODS64(m, i) \
+	FMULE(m, i, 24, 20) \
+	FMULE(m, i, 25, 21) \
+	FMULE(m, i, 26, 22) \
+	FMULE(m, i, 27, 23)
+
+// ADDS64 adds V20 to V23 to the sums of a group.
+#define ADDS64 \
+	VFADD V20.D2, V4.D2, V4.D2 \
+	VFADD V21.D2, V5.D2, V5.D2 \
+	VFADD V22.D2, V6.D2, V6.D2 \
+	VFADD V23.D2, V7.D2, V7.D2
+
+// func lag64x8NEON(x, y *float32, groups int, sums *float64)
+// y is widened into the frame first, as each of its samples meets 8 of x: 32
+// groups at a time, and the 8 lags.
+TEXT ·lag64x8NEON(SB), 0, $1088-32
+	NO_LOCAL_POINTERS
+	MOVD x+0(FP), R0
+	MOVD y+8(FP), R1
+	MOVD groups+16(FP), R2
+	MOVD sums+24(FP), R3
+	VLD1 (R3), [V0.D2, V1.D2, V2.D2, V3.D2]
+
+block32:
+	MOVD $32, R4
+	CMP  R4, R2
+	CSEL LT, R2, R4, R4
+	SUB  R4, R2
+	MOVD $buf-1088(SP), R5
+	MOVD R5, R6
+	MOVD R4, R7
+
+	// 4 samples a group and 7 more; the last of those is not read, as it may
+	// not be there.
+widen4:
+	VLD1.P  16(R1), [V16.S4]
+	SUBS    $1, R7
+	VFCVTL  V16.S2, V17.D2
+	VFCVTL2 V16.S4, V18.D2
+	VST1.P  [V17.D2, V18.D2], 32(R6)
+	BNE     widen4
+	VLD1    (R1), [V16.S4]
+	ADD     $12, R1, R7
+	VLD1    (R7), [V19.S4]
+	VFCVTL  V16.S2, V17.D2
+	VFCVTL2 V16.S4, V18.D2
+	VFCVTL  V19.S2, V20.D2
+	VFCVTL2 V19.S4, V21.D2
+	VST1    [V17.D2, V18.D2], (R6)
+	ADD     $24, R6
+	VST1    [V20.D2, V21.D2], (R6)
+	ADD     $8, R5, R6
+	ADD     $16, R5, R7
+	ADD     $24, R5, R8
+
+group8:
+	VLD1.P  16(R0), [V16.S4]
+	VLD1.P  32(R5), [V24.D2, V25.D2]
+	VLD1    (R5), [V26.D2, V27.D2]
+	VFCVTL  V16.S2, V17.D2
+	VFCVTL2 V16.S4, V18.D2
+	FMULE(17, 0, 24, 4)
+	FMULE(17, 0, 25, 5)
+	FMULE(17, 0, 26, 6)
+	FMULE(17, 0, 27, 7)
+	VLD1.P  32(R6), [V24.D2, V25.D2]
+	VLD1    (R6), [V26.D2, V27.D2]
+	PRODS64(17, 1)
+	ADDS64
+	VLD1.P  32(R7), [V24.D2, V25.D2]
+	VLD1    (R7), [V26.D2, V27.D2]
+	PRODS64(18, 0)
+	ADDS64
+	VLD1.P  32(R8), [V24.D2, V25.D2]
+	VLD1    (R8), [V26.D2, V27.D2]
+	PRODS64(18, 1)
+	ADDS64
+	VFADD   V4.D2, V0.D2, V0.D2
+	VFADD   V5.D2, V1.D2, V1.D2
+	VFADD   V6.D2, V2.D2, V2.D2
+	VFADD   V7.D2, V3.D2, V3.D2
+	SUBS    $1, R4
+	BNE     group8
+	CBNZ    R2, block32
+	VST1    [V0.D2, V1.D2, V2.D2, V3.D2], (R3)
 	RET
 
 // func lpcRes16NEON(dst, s, coef *float32, order, blocks int)

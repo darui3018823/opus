@@ -295,12 +295,21 @@ func TestNSQDelDecRejects(t *testing.T) {
 			t.Errorf("%s: did %d samples", name, n)
 		}
 	}
-	if runtime.GOARCH != "amd64" {
-		return // the other kernels take all states
+	if runtime.GOARCH == "amd64" {
+		bad := d
+		bad.RDQ10[1] = 1 << 29
+		if s := good; bad.Run(&s) != 0 {
+			t.Error("cost out of range accepted")
+		}
 	}
-	d.RDQ10[1] = 1 << 29
-	if s := good; d.Run(&s) != 0 {
-		t.Error("cost out of range accepted")
+	for name, v := range map[string]*int32{"Diff_Q14": &d.DiffQ14[1], "SAR2_Q14": &d.SAR2Q14[23][3]} {
+		for _, out := range []int32{1 << 26, -1<<26 - 1} {
+			*v = out
+			if s := good; d.Run(&s) != 0 {
+				t.Errorf("%s of %d accepted", name, out)
+			}
+		}
+		*v = 0
 	}
 }
 
@@ -312,16 +321,22 @@ func TestNSQDelDecAnyState(t *testing.T) {
 	}
 	r := rand.New(rand.NewSource(73))
 	done := 0
-	for trial := range 300 {
+	for trial := range 600 {
 		word := func() int32 { return int32(r.Uint32()) >> r.Intn(12) }
+		// The kernels need a small input and filter state for more than a
+		// sample.
+		small := word
+		if trial%4 != 0 {
+			small = func() int32 { return word() >> 8 }
+		}
 		states, order, lpcOrder, delay := 2+r.Intn(3), 4+2*r.Intn(11), []int{10, 16}[r.Intn(2)], 1+r.Intn(NSQDelay)
 		n := 1 + r.Intn(LPCRows-16)
 		var a NSQDelDec
 		a.Reset()
 		for k := range a.Seed {
-			a.Seed[k], a.LFARQ14[k], a.DiffQ14[k], a.RDQ10[k] = word(), word(), word(), word()
+			a.Seed[k], a.LFARQ14[k], a.DiffQ14[k], a.RDQ10[k] = word(), word(), small(), word()
 			for j := range a.SAR2Q14 {
-				a.SAR2Q14[j][k] = word()
+				a.SAR2Q14[j][k] = small()
 			}
 			for j := range 16 {
 				a.SLPCQ14[j][k] = word()
@@ -349,8 +364,12 @@ func TestNSQDelDecAnyState(t *testing.T) {
 			}
 			return s
 		}
+		x := make([]int32, n)
+		for i := range x {
+			x[i] = small()
+		}
 		s := NSQSubframe{
-			X: words(n), States: states, Index: r.Intn(NSQDelay), Delay: delay,
+			X: x, States: states, Index: r.Intn(NSQDelay), Delay: delay,
 			Pulses: make([]int16, n), XQ: make([]int16, n), ShpQ14: words(600), ShpBase: 300, PredQ15: words(600), PredBase: 300,
 			Voiced: r.Intn(2) == 0, Lag: 100, ShpLag: 101, PredLag: 102,
 			BQ14: halves(5), AQ12: halves(lpcOrder), ARQ13: halves(order), WarpQ16: int16(r.Intn(2*warpedWarpMax+1) - warpedWarpMax),
@@ -362,9 +381,6 @@ func TestNSQDelDecAnyState(t *testing.T) {
 		ref.ShpQ14, ref.PredQ15 = append([]int32(nil), s.ShpQ14...), append([]int32(nil), s.PredQ15...)
 		m := a.Run(&s)
 		done += m
-		if m != n && runtime.GOARCH != "amd64" {
-			t.Fatalf("trial %d: did %d of %d samples", trial, m, n)
-		}
 		ref.X = ref.X[:m]
 		nsqReference(&b, &ref)
 		va, vb := a.view(states, order, m, s.Index, delay), b.view(states, order, m, ref.Index, delay)

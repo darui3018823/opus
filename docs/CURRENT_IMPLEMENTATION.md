@@ -831,14 +831,15 @@ or the build. On amd64 (without the `purego` tag):
   `DownmixClamp`). The pulse search divides instead of cross-multiplying and
   hands every near tie to the scalar step, which decides as libopus does.
 - SILK encoder: `NSQDelDec` (AVX2, NEON) runs the whole delayed-decision
-  sample loop. The AVX2 version hands the rest of a subframe back to the Go
-  loop when a filter state nears the range where int32 arithmetic would wrap;
-  the NEON version wraps like the reference and has no such limit;
+  sample loop. Both hand the rest of a subframe back to the Go loop when a
+  filter state or `Diff_Q14` nears the range where int32 arithmetic would wrap;
   `NLSFSearch`, `LagProducts`, `LagProducts64`, `LPCResidual32`,
   `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis,
   `InnerProductF32`, `EnergyF32`, `NLSFVQErrors` and `VQWMatScores` its sums
   and codebook searches, and `BiquadMono` the mono input filter.
-  `ResamplerAR2` and `LPCInversePredGainQ12` have a kernel on arm64 only.
+  `ResamplerAR2`, `LPCInversePredGainQ12`, `ShapeLPC4` and `ShapeWindow4` (the
+  shaping filters of four subframes at once) and `Float64sToInt16s` have a
+  kernel on arm64 only.
 - CELT decoder and output: `Haar`, `StereoMerge`, `Scale`, `ScaleInt32`,
   `TDACWindow`, `Int16ToFloat32`, `InterleaveInt16` and `WithinUnit`.
 - PVQ band order and codebook search: `Deinterleave` (amd64 SSE2 and arm64

@@ -165,6 +165,34 @@ func limitCoefsFLP32(coefs []float64, limit float64, order int) {
 	}
 }
 
+// shapeLPC4 sets the coefficients and gains of all subframes from their warped
+// autocorrelations, as the loop in silkNoiseShapeAnalysisFLP32 does for one
+// subframe at a time.
+func (out *silkNoiseShapeOutputs) shapeLPC4(autoCorrs *[silkMaxNBSubframes][silkMaxShapeLPCOrder + 1]float64,
+	nbSubfr, order int, warping, bwExp float64) {
+	var c [kernels.MaxShapeOrder + 1][4]float64
+	for i := range order + 1 {
+		c[i] = [4]float64{autoCorrs[0][i], autoCorrs[1][i], autoCorrs[2][i], autoCorrs[3][i]}
+	}
+	var s kernels.ShapeLPC4
+	s.Run(&c, order, float32(warping), float32(bwExp))
+	const limit = float32(3.999)
+	for k := range nbSubfr {
+		out.gains[k] = float64(s.Gain[k])
+		from := &s.Monic
+		if !(s.MaxAbs[k] <= limit) {
+			from = &s.AR
+		}
+		ar := out.ar[k][:order]
+		for i := range ar {
+			ar[i] = float64(from[i][k])
+		}
+		if from == &s.AR {
+			warpedTrue2MonicCoefsFLP32(ar, warping, float64(limit), order)
+		}
+	}
+}
+
 // silkNoiseShapeAnalysisFLP32 ports silk_noise_shape_analysis_FLP. x is
 // [la_shape past | frame | la_shape look-ahead] in silk_float int16 scale;
 // pitchRes is res_pitch for the frame (2 ms segments) when unvoiced. harmSmth
@@ -194,8 +222,11 @@ func silkNoiseShapeAnalysisFLP32(in silkNoiseShapeInputs, x, pitchRes []float64,
 		energyVariation := 0.0
 		logEnergyPrev := 0.0
 		nSegs := silkSubframeLengthMS * in.nbSubfr / 2
+		var resBuf [silkSubframeLengthMS * silkMaxNBSubframes * 16]float32
+		res := resBuf[:nSegs*nSamples]
+		kernels.Float64sToFloat32s(res, pitchRes[:len(res)])
 		for k := 0; k < nSegs; k++ {
-			nrg := f32(float64(nSamples) + f32(silkEnergyFLP32(pitchRes[k*nSamples:(k+1)*nSamples])))
+			nrg := f32(float64(nSamples) + f32(silkEnergyF32(res[k*nSamples:(k+1)*nSamples])))
 			logEnergy := silkLog2FLP32(nrg)
 			if k > 0 {
 				energyVariation = f32(energyVariation + math.Abs(f32(logEnergy-logEnergyPrev)))
@@ -226,12 +257,7 @@ func silkNoiseShapeAnalysisFLP32(in silkNoiseShapeInputs, x, pitchRes []float64,
 	// x already starts la_shape before the frame.
 	if in.warpingQ16 > 0 {
 		var xw [silkMaxShapeWinLength][4]float64
-		for k := 0; k < in.nbSubfr; k++ {
-			seg := x[k*in.subfrLength:][:len(win)]
-			for n, w := range win {
-				xw[n][k&3] = float64(float32(seg[n]) * w)
-			}
-		}
+		kernels.ShapeWindow4(xw[:], x, in.subfrLength, in.nbSubfr, win)
 		silkWarpedAutocorrelation4FLP32(&autoCorrs, xw[:len(win)], in.nbSubfr, warping, in.shapingLPCOrder)
 	} else {
 		var xw [silkMaxShapeWinLength]float32
@@ -247,10 +273,16 @@ func silkNoiseShapeAnalysisFLP32(in silkNoiseShapeInputs, x, pitchRes []float64,
 			}
 		}
 	}
-	for k := 0; k < in.nbSubfr; k++ {
+	for k := range autoCorrs {
 		autoCorr := &autoCorrs[k]
 		autoCorr[0] = f32(autoCorr[0] + f32(f32(autoCorr[0]*c32(shapeWhiteNoiseFraction))+1.0))
-
+	}
+	sideBySide := in.warpingQ16 > 0 && kernels.HasShapeLPC()
+	if sideBySide {
+		out.shapeLPC4(&autoCorrs, in.nbSubfr, in.shapingLPCOrder, warping, bwExp)
+	}
+	for k := 0; k < in.nbSubfr && !sideBySide; k++ {
+		autoCorr := &autoCorrs[k]
 		nrg := silkSchurFLP32(rc[:], autoCorr[:], in.shapingLPCOrder)
 		ar := out.ar[k][:in.shapingLPCOrder]
 		silkK2aFLP32(ar, rc[:], in.shapingLPCOrder)

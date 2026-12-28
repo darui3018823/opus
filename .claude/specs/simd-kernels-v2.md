@@ -717,6 +717,55 @@ cumulative.
   10-15x faster than generic at stride 2 and 5-7x at strides 4 and 8.
   No end-to-end percentage is claimed.
 
+## Phase 10 (2026-12-27): ARM64 SILK encoder at complexity 5 and 10
+
+Timings are in `docs/PERF_BASELINE.md`. All of it keeps the output bits.
+
+- `NSQDelDec` (NEON): the warped filter runs state by state. In the form
+  `p[j] = t[j-1]<<16 + t[j]*warping_Q16` one row needs two integer
+  instructions after the row before. The coefficient sum and the next sample's
+  `p` run in vectors across the rows, which stay in registers. `Diff_Q14` of
+  both candidates is ready before the choice between them.
+- `WarpedAutocorr4` (NEON): a wavefront of three samples, so the chain through
+  the delay line is shared.
+- `LagProducts64` (NEON): eight lags at a time.
+- `DecimateFold` (NEON): fewer instructions per tap pair.
+- `ShapeLPC4` and `ShapeWindow4` (new, NEON): the window, Schur recursion,
+  conversion to prediction coefficients, bandwidth expansion and first monic
+  conversion of four subframes side by side. The rare coefficient limiting
+  stays in the scalar code.
+- `Float64sToInt16s` (new, NEON): the input of the pitch analysis and VAD.
+
+Without assembly, on every architecture:
+
+- `silkA2NLSF` passes four grid points at once if the polynomial keeps its
+  sign (where `PolyQ16` has a vector version).
+- The second stage of the pitch search correlates runs of adjacent lags
+  together. Above 8 kHz its energies are differences of running sums, which
+  are exact for samples of 16 bits. The third stage keeps its tables by lag
+  instead of copying them for every codebook entry.
+
+### Tried and dropped in phase 10
+
+- `NLSFSearch` without branches in the replacement of candidates: 454 ns
+  before, 463 ns after (`BenchmarkNLSFSearch`), and the encoder changed by at
+  most 0.7% either way.
+- `Burg` with a rewritten Go loop to avoid bounds checks: no gain.
+
+### Verification of phase 10
+
+- `go test ./...`, `-tags purego`, `-race` for `internal/kernels` and
+  `internal/silk`, and 10 s of both kernel fuzzers: pass on amd64.
+- `internal/kernels`, `internal/silk` and the root encoder tests: pass for
+  arm64 under qemu.
+- 708 end-to-end encodes against `2d37852` (528 on amd64, 180 for arm64 under
+  qemu; vectors 02 to 05, mono and stereo, 6 to 32 kb/s, complexity 0 to 10,
+  VBR and CBR): the same packets and final ranges.
+- 6,000 random frames through the pitch analysis (8, 12 and 16 kHz, 10 and
+  20 ms, complexity 0 to 2): the same results as `2d37852`.
+- `go vet` (default, `purego`, arm64), Go 1.24.11 builds (amd64, arm64) and
+  the FMA scans: clean.
+
 ## Not planned
 
 - Reassociating float reductions (`innerProd32`, `dualInnerProd32`,

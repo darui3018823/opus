@@ -45,3 +45,37 @@ func TestConversionsMatchGo(t *testing.T) {
 		}
 	})
 }
+
+func TestFloat64sToInt16s(t *testing.T) { runTrials(t, 98, 400, checkFloat64sToInt16s) }
+
+func checkFloat64sToInt16s(t *testing.T, r *rand.Rand, trial int) {
+	src := make([]float64, r.Intn(70))
+	for i := range src {
+		switch r.Intn(4) {
+		case 0:
+			src[i] = float64(r.Intn(1<<17)-1<<16) / 2 // ties
+		case 1:
+			src[i] = 70000 * (2*r.Float64() - 1)
+		default:
+			src[i] = 1000 * r.NormFloat64()
+		}
+	}
+	scale := float32(1)
+	if trial&1 != 0 {
+		scale = 32768
+		for i := range src {
+			src[i] /= 32768
+		}
+	}
+	got := make([]int16, len(src)+1)
+	Float64sToInt16s(got, src, scale)
+	for i, v := range src {
+		x := math.RoundToEven(float64(float32(v * float64(scale))))
+		if want := int16(min(max(x, -32768), 32767)); got[i] != want {
+			t.Fatalf("trial %d: %v times %v became %d, want %d", trial, v, scale, got[i], want)
+		}
+	}
+	if got[len(src)] != 0 {
+		t.Fatal("wrote past the end")
+	}
+}

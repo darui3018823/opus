@@ -1,6 +1,10 @@
 package silk
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // vad_flp.go ports libopus silk/VAD.c (silk_VAD_Init, silk_VAD_GetSA_Q8_c,
 // silk_VAD_GetNoiseLevels), silk/ana_filt_bank_1.c, and silk/sigm_Q15.c in
@@ -89,9 +93,8 @@ func (e *Encoder) silkVADGetSAQ8N(signal []float64, n int) silkVADResult {
 		return result.withFloats()
 	}
 	x16 := scratchSlice(&e.frameScratch.vadX16, n)
-	for i := 0; i < len(x16) && i < len(signal); i++ {
-		x16[i] = silkSAT16(silkFloat2Int(signal[i] * 32768.0))
-	}
+	m := min(len(x16), len(signal))
+	kernels.Float64sToInt16s(x16[:m], signal[:m], 32768)
 	saQ8, tiltQ15, qualityQ15 := e.silkVAD.getSAQ8(x16, n, e.sampleRate/1000)
 	result.speechActivityQ8 = saQ8
 	result.inputTiltQ15 = tiltQ15

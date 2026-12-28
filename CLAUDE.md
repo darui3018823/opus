@@ -48,6 +48,7 @@ All commits in this repository must strictly adhere to [Conventional Commits](ht
 - **Allowed prefixes**: `feat`, `fix`, `test`, `docs`, `refactor`, `perf`, `build`, `ci`, `chore`, `style`, `revert`.
 - **Common scopes**: `celt`, `silk`, `dsp`, `packet`, `api`, `decoder`, `encoder`, `opusref`, `oggopus`, `multistream`, `surround`, `resampler`, `entcode`.
 - See `.claude/rules/commit-rules.md` and `CONTRIBUTING.md` for full requirements and scope mappings.
+- **Name the person responsible**: When an agent commits under its own identity (for example in a cloud session, where the Git author is `Claude`), add a `Co-Authored-By: <name> <address>` trailer for the person who asked for the work, who answers for it. Use their GitHub name and GitHub `noreply` address, never a private email address. Commits whose Git author already is that person need no such trailer.
 
 Examples:
 - `fix(celt): separate anti-collapse energy history`

@@ -37,3 +37,15 @@ func float32ToInt16Arch(dst []int16, src []float32) int {
 	float32ToInt16NEON(&dst[0], &src[0], n/8)
 	return n
 }
+
+//go:noescape
+func f64toI16NEON(dst *int16, src *float64, scale float32, blocks int)
+
+func f64toI16Arch(dst []int16, src []float64, scale float32) int {
+	blocks := len(src) / 8
+	if !useNEON || blocks == 0 {
+		return 0
+	}
+	f64toI16NEON(&dst[0], &src[0], scale, blocks)
+	return 8 * blocks
+}

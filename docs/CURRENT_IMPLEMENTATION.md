@@ -831,9 +831,8 @@ or the build. On amd64 (without the `purego` tag):
   `DownmixClamp`). The pulse search divides instead of cross-multiplying and
   hands every near tie to the scalar step, which decides as libopus does.
 - SILK encoder: `NSQDelDec` (AVX2, NEON) runs the whole delayed-decision
-  sample loop. The AVX2 version hands the rest of a subframe back to the Go
-  loop when a filter state nears the range where int32 arithmetic would wrap;
-  the NEON version wraps like the reference and has no such limit;
+  sample loop. Both hand the rest of a subframe back to the Go loop when a
+  filter state or `Diff_Q14` nears the range where int32 arithmetic would wrap;
   `NLSFSearch`, `LagProducts`, `LagProducts64`, `LPCResidual32`,
   `LTPResidual32`, `DecimateFold`, `PolyQ16` and `Burg` cover the analysis,
   `InnerProductF32`, `EnergyF32`, `NLSFVQErrors` and `VQWMatScores` its sums

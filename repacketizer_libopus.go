@@ -386,8 +386,8 @@ func repacketizeOutRange(toc byte, all []repacketizerFrame, begin, end, maxlen i
 	}
 	// The padding area: 0x01 padding bytes before the extensions, or zeros
 	// when padding without extensions.
-	for len(data) < totSize {
-		data = append(data, 0)
+	if n := totSize - len(data); n > 0 {
+		data = append(data, make([]byte, n)...)
 	}
 	for i := onesBegin; i < onesEnd; i++ {
 		data[i] = 0x01

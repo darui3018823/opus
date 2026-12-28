@@ -1117,7 +1117,9 @@ func splitMultistreamPackets(data []byte, streams, sampleRate int) ([][]byte, in
 	if streams < 1 {
 		return nil, 0, fmt.Errorf("%w: invalid stream count %d", ErrBadArg, streams)
 	}
-	packets := make([][]byte, streams)
+	// Every stream takes at least a byte, so a count the data cannot hold
+	// ends in an error below.
+	packets := make([][]byte, 0, min(streams, len(data)))
 	offset := 0
 	duration := 0
 	for stream := 0; stream < streams; stream++ {
@@ -1147,7 +1149,7 @@ func splitMultistreamPackets(data []byte, streams, sampleRate int) ([][]byte, in
 		} else if info.totalSamples != duration {
 			return nil, 0, fmt.Errorf("%w: stream %d duration %d differs from %d", ErrInvalidPacket, stream, info.totalSamples, duration)
 		}
-		packets[stream] = packet
+		packets = append(packets, packet)
 		offset += used
 	}
 	if offset != len(data) {

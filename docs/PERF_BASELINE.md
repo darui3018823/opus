@@ -1146,8 +1146,8 @@ of up to 3% in the decode rows are probably due to code placement.
 Measured on the three machines of the section above (rented VMs, Ubuntu 24.04,
 Go 1.27.5), one process at a time, versions interleaved, median of five rounds
 of 300 ms per benchmark. Spread between rounds: median up to 2.8% on Zen 4 and
-0.9% on the ARM64 machines, largest 4.4% for the versions shown. v1.11.0 is the release
-candidate `a760882`.
+0.9% on the ARM64 machines; largest 10.4% (v1.9.1 encoding on Zen 4), 4.4%
+without v1.9.1. v1.11.0 is the release candidate `a760882`.
 
 ![Real audio against libopus](images/perf-v1.11.0-libopus.png)
 
@@ -1170,20 +1170,21 @@ most of it when the decoder is created.
 ![Encode time per frame](images/perf-v1.11.0-encode.png)
 
 `BenchmarkPerfDefault` and `BenchmarkPerfDefaultComplexity10` (default profile,
-µs per 20 ms frame, v1.10.0 / v1.11.0):
+µs per 20 ms frame, v1.9.1 / v1.10.0 / v1.11.0; the percentage is v1.11.0
+against v1.10.0):
 
 | Encode | Neoverse V2 | | Neoverse N1 | | Zen 4 | |
 |---|---:|---:|---:|---:|---:|---:|
-| celt/mono/96k | 44 / 44 | 0% | 73 / 73 | 0% | 40 / 41 | +2% |
-| celt/stereo/128k | 63 / 63 | 0% | 104 / 103 | -1% | 54 / 55 | +1% |
-| silk/mono/12k | 279 / 153 | -45% | 425 / 235 | -45% | 149 / 143 | -4% |
-| silk/stereo/12k | 287 / 163 | -43% | 446 / 253 | -43% | 156 / 151 | -3% |
-| hybrid/mono/24k | 121 / 84 | -31% | 192 / 134 | -30% | 83 / 78 | -6% |
-| hybrid/stereo/36k | 371 / 234 | -37% | 599 / 378 | -37% | 235 / 225 | -4% |
-| silk/mono/12k, complexity 10 | 387 / 218 | -44% | 558 / 365 | -34% | 165 / 160 | -3% |
-| silk/stereo/12k, complexity 10 | 442 / 249 | -44% | 640 / 424 | -34% | 187 / 183 | -2% |
-| hybrid/mono/24k, complexity 10 | 168 / 114 | -32% | 259 / 193 | -25% | 102 / 95 | -7% |
-| hybrid/stereo/36k, complexity 10 | 541 / 330 | -39% | 818 / 569 | -30% | 275 / 265 | -4% |
+| celt/mono/96k | 81 / 44 / 44 | 0% | 134 / 73 / 73 | 0% | 94 / 40 / 41 | +2% |
+| celt/stereo/128k | 129 / 63 / 63 | 0% | 215 / 104 / 103 | -1% | 156 / 54 / 55 | +1% |
+| silk/mono/12k | 383 / 279 / 153 | -45% | 587 / 425 / 235 | -45% | 355 / 149 / 143 | -4% |
+| silk/stereo/12k | 404 / 287 / 163 | -43% | 629 / 446 / 253 | -43% | 373 / 156 / 151 | -3% |
+| hybrid/mono/24k | 218 / 121 / 84 | -31% | 356 / 192 / 134 | -30% | 225 / 83 / 78 | -6% |
+| hybrid/stereo/36k | 585 / 371 / 234 | -37% | 955 / 599 / 378 | -37% | 585 / 235 / 225 | -4% |
+| silk/mono/12k, complexity 10 | 581 / 387 / 218 | -44% | 865 / 558 / 365 | -34% | 549 / 165 / 160 | -3% |
+| silk/stereo/12k, complexity 10 | 663 / 442 / 249 | -44% | 1006 / 640 / 424 | -34% | 614 / 187 / 183 | -2% |
+| hybrid/mono/24k, complexity 10 | 323 / 168 / 114 | -32% | 515 / 259 / 193 | -25% | 340 / 102 / 95 | -7% |
+| hybrid/stereo/36k, complexity 10 | 879 / 541 / 330 | -39% | 1377 / 818 / 569 | -30% | 873 / 275 / 265 | -4% |
 
 Decoding with FEC (`BenchmarkPerfDefaultDecodeFEC`) takes 2 to 9% less time on
 the ARM64 machines and the same on Zen 4. Allocations per frame are those of

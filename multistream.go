@@ -66,7 +66,8 @@ func (e *MultistreamEncoder) MaxPacketSize() int {
 }
 
 // NewMultistreamEncoder creates a multistream encoder. channels and streams
-// must be 1 through 255, coupledStreams must be between zero and streams, and
+// must be 1 through 255, coupledStreams must be between zero and streams,
+// streams+coupledStreams may not exceed channels, and
 // mapping must contain one entry per input channel. Entries select one of the
 // streams+coupledStreams coded channels or 255 to omit an input; every coded
 // channel must be referenced at least once. The mapping is copied.
@@ -168,8 +169,9 @@ func (e *MultistreamEncoder) Mapping() []byte {
 }
 
 // StreamEncoder returns the parent-owned elementary encoder for stream. Direct
-// controls affect future multistream packets; calls must be serialized with all
-// other parent and child operations.
+// controls affect future multistream packets, except those that the parent sets
+// itself on every encode (such as the bitrate under ModePolicyLibopus); calls
+// must be serialized with all other parent and child operations.
 func (e *MultistreamEncoder) StreamEncoder(stream int) (*Encoder, error) {
 	if stream < 0 || stream >= len(e.encoders) {
 		return nil, fmt.Errorf("%w: stream index %d", ErrBadArg, stream)
@@ -177,8 +179,10 @@ func (e *MultistreamEncoder) StreamEncoder(stream int) (*Encoder, error) {
 	return e.encoders[stream], nil
 }
 
-// SetBitrate sets the aggregate bitrate and distributes it by coded channel
-// count. BitrateAuto and BitrateMax are applied to every elementary encoder.
+// SetBitrate sets the aggregate bitrate. Numeric rates are clamped to
+// [500, 750000] bit/s per input channel. ModePolicyLibopus divides the rate
+// between the streams on every encode as libopus does; ModePolicyLegacy divides
+// it by coded channel count.
 func (e *MultistreamEncoder) SetBitrate(bitrate int) error {
 	if bitrate == BitrateAuto || bitrate == BitrateMax {
 		for _, enc := range e.encoders {
@@ -405,7 +409,8 @@ func (e *MultistreamEncoder) SetBandwidth(bandwidth int) error {
 	return nil
 }
 
-// Bandwidth returns the bandwidth state of the first elementary stream.
+// Bandwidth returns Encoder.Bandwidth of the first elementary stream, a
+// prediction from its settings.
 func (e *MultistreamEncoder) Bandwidth() int { return e.encoders[0].Bandwidth() }
 
 // GetBandwidth is an alias for Bandwidth.
@@ -623,7 +628,8 @@ type MultistreamDecoder struct {
 }
 
 // NewMultistreamDecoder creates a multistream decoder. channels and streams
-// must be 1 through 255, coupledStreams must be between zero and streams, and
+// must be 1 through 255, coupledStreams must be between zero and streams,
+// streams+coupledStreams may not exceed 255, and
 // mapping must contain one entry per output channel. Entries select one of the
 // streams+coupledStreams coded channels or 255 for a silent output. The mapping
 // is copied.
@@ -785,7 +791,9 @@ func (d *MultistreamDecoder) Decode(data []byte, pcm []int16) (int, error) {
 }
 
 // DecodePLC performs packet-loss concealment for frameSize samples per channel
-// on every elementary stream.
+// on every elementary stream. As in libopus, one call conceals at most 120 ms;
+// the returned count tells how many samples were written. This limit applies to
+// every PLC and FEC method and to an empty packet.
 func (d *MultistreamDecoder) DecodePLC(pcm []int16, frameSize int) (int, error) {
 	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
 	if !isValidLossFrameSize(frameSize, d.sampleRate) {
@@ -868,8 +876,8 @@ func (d *MultistreamDecoder) DecodeFEC(data []byte, pcm []int16) (int, error) {
 	return d.DecodeFECWithDuration(data, pcm, duration)
 }
 
-// DecodeFECWithDuration decodes recovery data for exactly frameSize lost
-// samples per channel on every elementary stream.
+// DecodeFECWithDuration decodes recovery data for frameSize lost samples per
+// channel, at most 120 ms, on every elementary stream.
 func (d *MultistreamDecoder) DecodeFECWithDuration(data []byte, pcm []int16, frameSize int) (int, error) {
 	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
 	if !isValidLossFrameSize(frameSize, d.sampleRate) {
@@ -887,8 +895,8 @@ func (d *MultistreamDecoder) DecodeFECWithDuration(data []byte, pcm []int16, fra
 	return frameSize, nil
 }
 
-// DecodeFECFloat decodes recovery data for exactly frameSize lost samples per
-// channel and returns interleaved float64 PCM. An empty packet conceals
+// DecodeFECFloat decodes recovery data for frameSize lost samples per channel,
+// at most 120 ms, and returns interleaved float64 PCM. An empty packet conceals
 // frameSize samples (opus_multistream_decode_native: len == 0 runs the PLC
 // whatever decode_fec says).
 func (d *MultistreamDecoder) DecodeFECFloat(data []byte, frameSize int) ([]float64, error) {

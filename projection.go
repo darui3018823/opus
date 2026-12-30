@@ -228,8 +228,10 @@ func (e *ProjectionEncoder) StreamEncoder(stream int) (*Encoder, error) {
 	return e.multistream.StreamEncoder(stream)
 }
 
-// SetBitrate sets the aggregate bitrate. Ambisonics divides numeric rates
-// equally between elementary streams, matching libopus' family-2 policy.
+// SetBitrate sets the aggregate bitrate. Numeric rates are divided equally
+// between the elementary streams for mapping family 2 and under
+// ModePolicyLegacy. For family 3, ModePolicyLibopus uses libopus's generic
+// multistream allocation, which gives coupled streams more.
 func (e *ProjectionEncoder) SetBitrate(bitrate int) error {
 	bitrate, err := clampMultistreamBitrate(bitrate, e.channels)
 	if err != nil {
@@ -541,7 +543,9 @@ func (d *ProjectionDecoder) Decode24(data []byte, pcm []int32) (int, error) {
 }
 
 // DecodePLC conceals frameSize lost samples per channel on every elementary
-// stream and demixes the result (opus_projection_decode with no packet).
+// stream and demixes the result (opus_projection_decode with no packet). As in
+// libopus, one call conceals at most 120 ms; this limit applies to every PLC and
+// FEC method and to an empty packet.
 func (d *ProjectionDecoder) DecodePLC(pcm []int16, frameSize int) (int, error) {
 	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
 	if err := d.checkLossOutput(len(pcm), frameSize); err != nil {
@@ -585,8 +589,8 @@ func (d *ProjectionDecoder) DecodePLCFloat32(frameSize int) ([]float32, error) {
 	return d.demixFloat(coded), nil
 }
 
-// DecodeFECWithDuration decodes in-band FEC data for exactly frameSize lost
-// samples per channel and demixes it (opus_projection_decode with
+// DecodeFECWithDuration decodes in-band FEC data for frameSize lost samples per
+// channel, at most 120 ms, and demixes it (opus_projection_decode with
 // decode_fec set).
 func (d *ProjectionDecoder) DecodeFECWithDuration(data []byte, pcm []int16, frameSize int) (int, error) {
 	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)

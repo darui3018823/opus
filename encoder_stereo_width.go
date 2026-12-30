@@ -82,7 +82,12 @@ func (e *Encoder) applyStereoWidthFade(pcm []float64, widthQ14 int) {
 	if !e.stereoWidthFades(widthQ14) {
 		return
 	}
-	g1 := float32(float32(e.hybridStereoWidthQ14) * float32(1.0/16384))
+	e.applyStereoWidthFadeFrom(pcm, e.hybridStereoWidthQ14, widthQ14)
+	e.hybridStereoWidthQ14 = widthQ14
+}
+
+func (e *Encoder) applyStereoWidthFadeFrom(pcm []float64, prevWidthQ14, widthQ14 int) {
+	g1 := float32(float32(prevWidthQ14) * float32(1.0/16384))
 	g2 := float32(float32(widthQ14) * float32(1.0/16384))
 	inc := 48000 / e.sampleRate
 	if inc < 1 {
@@ -109,5 +114,4 @@ func (e *Encoder) applyStereoWidthFade(pcm []float64, widthQ14 int) {
 		pcm[2*i] = float64(float32(pcm[2*i]) - diff)
 		pcm[2*i+1] = float64(float32(pcm[2*i+1]) + diff)
 	}
-	e.hybridStereoWidthQ14 = widthQ14
 }

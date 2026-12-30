@@ -953,18 +953,28 @@ func (e *Encoder) encodeDecidedFrameCore(pcm []float64, frameSize, nFrames, maxD
 	}
 	if decision.mode == framing.ModeSILKOnly && e.silkEncoder != nil {
 		celtToSilk := e.prevMode == framing.ModeCELTOnly
+		libopusSILKPath := e.silkOnlyLibopusPath(nFrames)
+		var prevHBGain float32
+		var prevWidthQ14, targetWidthQ14 int
 		if e.libopusModePolicy {
 			celtToSilk = decision.redundancy && decision.celtToSilk
-			// HB_gain is unity and the stereo width follows the equivalent
-			// rate on a SILK-only packet; the fades still shape the CELT
-			// input a redundant frame is coded from.
-			if e.prevHBGain < 1 || e.channels == 2 {
+			prevHBGain = e.prevHBGain
+			prevWidthQ14 = e.hybridStereoWidthQ14
+			targetWidthQ14 = celtOnlyStereoWidthQ14(decision.equivRate)
+			if libopusSILKPath {
+				// Update the fade state unconditionally (matching opus_encode_native
+				// and DTX rollback), but defer copying and fading celtPCM until a
+				// redundant CELT frame actually needs it.
+				if e.stereoWidthFades(targetWidthQ14) {
+					e.hybridStereoWidthQ14 = targetWidthQ14
+				}
+			} else if e.prevHBGain < 1 || e.stereoWidthFades(targetWidthQ14) {
 				faded := append(e.celtFadeBuf[:0], celtPCM...)
 				e.celtFadeBuf = faded
 				if e.prevHBGain < 1 {
 					applyGainFade(faded, e.prevHBGain, 1, e.channels, e.sampleRate)
 				}
-				e.applyStereoWidthFade(faded, celtOnlyStereoWidthQ14(decision.equivRate))
+				e.applyStereoWidthFade(faded, targetWidthQ14)
 				celtPCM = faded
 			}
 			e.prevHBGain = 1
@@ -973,10 +983,10 @@ func (e *Encoder) encodeDecidedFrameCore(pcm []float64, frameSize, nFrames, maxD
 		}
 		var out []byte
 		var err error
-		if e.silkOnlyLibopusPath(nFrames) {
+		if libopusSILKPath {
 			// opus_encode_native's single-frame SILK-only packet: rate,
 			// redundancy, internal sample rate control and prefills.
-			out, err = e.encodeSILKOnlyPacketLibopus(pcm, celtPCM, nFrames, decision, maxDataBytes, silkPrefill, decision.silkPrefill2)
+			out, err = e.encodeSILKOnlyPacketLibopus(pcm, celtPCM, nFrames, decision, maxDataBytes, silkPrefill, decision.silkPrefill2, prevHBGain, prevWidthQ14, targetWidthQ14)
 		} else {
 			if err := e.selectSILKInternalRate(frameSize, decision.bandwidth); err != nil {
 				return nil, err
@@ -1572,7 +1582,6 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		chunk := pcm[k*inputChunkLen : (k+1)*inputChunkLen]
 		celtChunk := celtPCM[k*inputChunkLen : (k+1)*inputChunkLen]
 		silkPCM := e.silkInput(chunk, silkChunkLen)
-		celtInput := e.celtInputFrame(celtChunk)
 
 		// CELT->SILK redundancy is carried by the first frame; SILK->CELT
 		// redundancy is carried by the last frame (libopus frame_redundancy).
@@ -1617,28 +1626,28 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 			// No high-band attenuation under surround masking.
 			hbGain = 1
 		}
-		if e.prevHBGain < 1 || hbGain < 1 {
-			// Fade a copy: celtPCM stays the unfaded input.
-			e.hybridFadeBuf = append(e.hybridFadeBuf[:0], celtChunk...)
-			celtChunk = e.hybridFadeBuf
-			applyGainFade(celtChunk, e.prevHBGain, hbGain, e.channels, e.sampleRate)
-			celtInput = e.celtInputFrame(celtChunk)
-		}
-		e.prevHBGain = hbGain
-		// Stereo width for the CELT input: SILK's smoothed width for a stereo
-		// hybrid stream, the equivalent-rate ramp for a mono stream.
+		doGainFade := e.prevHBGain < 1 || hbGain < 1
+		widthQ14 := 1 << 14
+		doWidthFade := false
 		if e.channels == 2 {
-			widthQ14 := celtOnlyStereoWidthQ14(e.celtEquivRate(e.streamChannelsOrInput()))
+			widthQ14 = celtOnlyStereoWidthQ14(e.celtEquivRate(e.streamChannelsOrInput()))
 			if e.streamChannelsOrInput() == 2 {
 				widthQ14 = e.silkEncoder.StereoWidthQ14()
 			}
-			// celtChunk may already be hybridFadeBuf; copying it onto itself
-			// is a no-op.
+			doWidthFade = e.stereoWidthFades(widthQ14)
+		}
+		if doGainFade || doWidthFade {
+			// Fade a single copy: celtPCM stays the unfaded input.
 			e.hybridFadeBuf = append(e.hybridFadeBuf[:0], celtChunk...)
 			celtChunk = e.hybridFadeBuf
-			e.applyStereoWidthFade(celtChunk, widthQ14)
-			celtInput = e.celtInputFrame(celtChunk)
+			if doGainFade {
+				applyGainFade(celtChunk, e.prevHBGain, hbGain, e.channels, e.sampleRate)
+			}
+			if doWidthFade {
+				e.applyStereoWidthFade(celtChunk, widthQ14)
+			}
 		}
+		e.prevHBGain = hbGain
 
 		// Redundancy flag (logp 12) is written between SILK and CELT, then
 		// celt_to_silk (0 for SILK->CELT) and the redundant frame length. The gate
@@ -1739,8 +1748,9 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		chosenBytes := targetBytes
 		var celtErr error
 		if enc.ECTell() <= 8*targetBytes {
+			celtInput := e.celtInputFrame(celtChunk)
 			chosenBytes, celtErr = e.celtEncoder.EncodeHybrid(
-				celtInput, enc, targetBytes, 17, celtEnd, isSilentPCM(celtChunk),
+				celtInput, enc, targetBytes, 17, celtEnd, false,
 			)
 		}
 		e.celtEncoder.SetRateMode(e.rateMode)
@@ -1837,6 +1847,13 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		frames = append(frames, frame)
 	}
 
+	e.lastFinalRange = rangeFinal
+	if nFrames == 1 && e.padBytes <= 0 {
+		packet := make([]byte, 1+len(frames[0]))
+		packet[0] = toc
+		copy(packet[1:], frames[0])
+		return packet, redundancyEmitted, nil
+	}
 	// Each frame is padded to its own targetBytes. In CBR those are equal, so
 	// pass vbr=false (compact code 1 for 2 frames); in VBR they vary, so the
 	// variable-length packing path (length prefixes / code 2/3) is required.
@@ -1844,7 +1861,6 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to pack hybrid stream: %w", err)
 	}
-	e.lastFinalRange = rangeFinal
 	return append([]byte{toc | byte(code)}, payload...), redundancyEmitted, nil
 }
 
@@ -2502,7 +2518,9 @@ func (e *Encoder) delayedCELTInput(pcm []float64) []float64 {
 	e.delayJoined = growFloat64s(e.delayJoined, d+len(pcm))
 	joined := e.delayJoined
 	copy(joined, e.delayBuffer)
-	copy(joined[d:], pcm) // nothing to do for conditionInput's result
+	if len(pcm) > 0 && &joined[d] != &pcm[0] {
+		copy(joined[d:], pcm)
+	}
 	copy(e.delayBuffer, joined[len(pcm):])
 	return joined[:len(pcm)]
 }

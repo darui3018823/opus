@@ -14,8 +14,8 @@ import (
 	"github.com/darui3018823/opus/internal/silk"
 )
 
-// Application selects encoder tuning for voice, general audio, or restricted
-// low-delay operation. Valid values are the Application* constants.
+// Application selects encoder tuning for voice or general audio, or one of the
+// restricted modes. Valid values are the Application* constants.
 type Application = int
 
 // EncoderProfile selects constructor defaults without changing the encoded
@@ -38,15 +38,16 @@ const (
 type SignalType = celt.SignalType
 
 const (
-	// SignalAuto lets the encoder derive a hint from the Application setting
-	// (VOIP → voice, Audio/RestrictedLowDelay → music).
+	// SignalAuto gives no hint. Under ModePolicyLibopus the encoder then
+	// estimates the content with the tonality analysis when it runs, and from
+	// the Application setting otherwise. Under ModePolicyLegacy the
+	// Application alone decides (VOIP → voice, every other one → music).
 	SignalAuto SignalType = celt.SignalUnknown
-	// SignalVoice marks speech-leaning content. The encoder uses narrower
-	// bandwidth tiers (matching ApplicationVOIP) and switches to short blocks
-	// more eagerly on plosive onsets.
+	// SignalVoice marks speech-leaning content. It favours SILK and hybrid
+	// packets and selects the voice bandwidth thresholds.
 	SignalVoice SignalType = celt.SignalVoice
-	// SignalMusic marks music or general audio content, applying wider
-	// bandwidth tiers and standard transient sensitivity.
+	// SignalMusic marks music or general audio content. It favours CELT
+	// packets and selects the music bandwidth thresholds.
 	SignalMusic SignalType = celt.SignalMusic
 )
 
@@ -485,14 +486,14 @@ func NewEncoderWithProfile(sampleRate, channels int, application Application, pr
 }
 
 // signalTypeForApplication maps an Opus application to the CELT content hint used
-// by application-driven encoder heuristics (e.g. the patch-transient
-// sensitivity). VOIP is treated as voice; general audio and restricted-low-delay
-// are treated as music/general.
+// by ModePolicyLegacy's bandwidth and SILK/hybrid selection. VOIP is treated as
+// voice; every other application (Audio, RestrictedLowDelay, RestrictedSILK and
+// RestrictedCELT) is treated as music/general.
 func signalTypeForApplication(application Application) celt.SignalType {
 	switch application {
 	case ApplicationVOIP:
 		return celt.SignalVoice
-	default: // ApplicationAudio, ApplicationRestrictedLowDelay
+	default: // Audio and the restricted applications
 		return celt.SignalMusic
 	}
 }
@@ -576,8 +577,8 @@ func (e *Encoder) inputScratch(n int) []float64 {
 
 // Encode24 encodes interleaved signed 24-bit PCM stored in int32 values.
 // The nominal input range is [-8388608, 8388607]. frameSize is samples per
-// channel, and pcm must contain at least frameSize*Channels() values unless a
-// fixed expert duration selects a smaller prefix.
+// channel, and pcm must contain at least frameSize*Channels() values, also when
+// a fixed expert duration codes only a prefix of them.
 func (e *Encoder) Encode24(pcm []int32, frameSize int) ([]byte, error) {
 	selectedFrameSize, err := e.selectEncodeFrameSize(frameSize)
 	if err != nil {
@@ -2550,8 +2551,9 @@ func padOrTrim[T float32 | float64](data []T, targetLen int) []T {
 // BitrateMax when that policy is configured.
 func (e *Encoder) Bitrate() int { return e.bitrateSetting }
 
-// EffectiveBitrate returns the numeric bitrate currently applied internally.
-// For BitrateAuto and BitrateMax this is updated for each encoded frame size.
+// EffectiveBitrate returns the numeric bitrate the setting resolves to for the
+// current frame size, limited to 1275 bytes per Opus frame. For BitrateAuto and
+// BitrateMax this is updated for each encoded frame size.
 func (e *Encoder) EffectiveBitrate() int {
 	if e.reportedBitrate > 0 {
 		return e.reportedBitrate
@@ -2577,7 +2579,8 @@ func (e *Encoder) Channels() int { return e.channels }
 
 // Lookahead returns the codec lookahead in samples at the encoder input rate:
 // the CELT overlap (Fs/400) plus the Opus-layer delay compensation (Fs/250,
-// zero for restricted low delay), like OPUS_GET_LOOKAHEAD.
+// omitted for restricted low delay and restricted CELT), like
+// OPUS_GET_LOOKAHEAD.
 func (e *Encoder) Lookahead() int {
 	// OPUS_GET_LOOKAHEAD adds st->delay_compensation except for the
 	// restricted low-delay and CELT applications (RESTRICTED_SILK reports
@@ -2588,12 +2591,17 @@ func (e *Encoder) Lookahead() int {
 	return e.sampleRate/400 + e.sampleRate/250
 }
 
-// FinalRange returns the XOR of the entropy coder final ranges for the most
-// recently encoded packet's constituent Opus frames.
+// FinalRange returns the entropy coder final range of the most recently encoded
+// packet. Under ModePolicyLibopus it is that of the packet's last Opus frame,
+// like OPUS_GET_FINAL_RANGE and Decoder.FinalRange. Under ModePolicyLegacy, CELT
+// and hybrid packets of several frames report the XOR of the frames' ranges
+// instead.
 func (e *Encoder) FinalRange() uint32 { return e.lastFinalRange }
 
-// InDTX reports whether the most recently encoded packet used the encoder's
-// DTX silence path.
+// InDTX reports whether the encoder was in DTX after the most recently encoded
+// packet. Under ModePolicyLibopus this is OPUS_GET_IN_DTX: it is also true for
+// the full frame that completes the 200 ms of inactivity and for the full
+// frames that refresh a longer DTX period.
 func (e *Encoder) InDTX() bool {
 	if e.libopusModePolicy {
 		return e.libopusInDTX()
@@ -2623,8 +2631,10 @@ func (e *Encoder) ExpertFrameDuration() ExpertFrameDuration {
 }
 
 // SetForceChannels controls the channel count written to the Opus stream.
-// ChannelsAuto uses the constructor channel count. A stereo encoder may be
-// forced to mono; forcing stereo from a mono input is invalid.
+// With ChannelsAuto, ModePolicyLibopus codes a stereo input as mono at low
+// bitrates, as libopus does, and ModePolicyLegacy uses the constructor channel
+// count. A stereo encoder may be forced to mono; forcing stereo from a mono
+// input is invalid.
 func (e *Encoder) SetForceChannels(channels int) error {
 	if channels != ChannelsAuto && channels != ChannelsMono && channels != ChannelsStereo {
 		return fmt.Errorf("%w: invalid forced channel count %d", ErrBadArg, channels)
@@ -2663,12 +2673,12 @@ func (e *Encoder) SetPredictionDisabled(disabled bool) {
 	e.predictionDisabled = disabled
 }
 
-// PredictionDisabled reports whether predictive mode routing is disabled.
+// PredictionDisabled reports the SetPredictionDisabled setting.
 func (e *Encoder) PredictionDisabled() bool { return e.predictionDisabled }
 
 // SetPhaseInversionDisabled disables CELT intensity-stereo phase inversion.
-// This is intended for compatibility with downmixing pipelines; disabling it
-// is not compliant with the Opus specification.
+// This improves the quality of a mono downmix of the decoded audio, at a small
+// cost in stereo quality. The packets remain standard Opus.
 //
 // A RESTRICTED_SILK encoder has no CELT layer: like libopus it ignores the
 // setting and PhaseInversionDisabled reports false.
@@ -2899,10 +2909,11 @@ func (e *Encoder) syncSILKRateMode() {
 // SetMaxPacketSize sets the size of the output buffer that libopus's
 // opus_encode would receive (max_data_bytes): no packet is longer, a VBR
 // packet of more than one frame shares it between its frames, and a CBR
-// packet above 1276 bytes uses it as the packet size limit. It takes effect
-// only under ModePolicyLibopus: ModePolicyLegacy stores the value (and
-// MaxPacketSize returns it) but does not limit its packets by it. The default
-// is 1500 bytes. n must be positive.
+// packet above 1276 bytes uses it as the packet size limit. SetPacketPadding
+// adds its bytes on top of this limit. It takes effect only under
+// ModePolicyLibopus: ModePolicyLegacy stores the value (and MaxPacketSize
+// returns it) but does not limit its packets by it. The default is 1500
+// bytes. n must be positive.
 func (e *Encoder) SetMaxPacketSize(n int) error {
 	if n < 1 {
 		return fmt.Errorf("%w: max packet size %d", ErrBadArg, n)
@@ -2926,14 +2937,16 @@ func (e *Encoder) outBufferBytes() int {
 	return defaultOutDataBytes
 }
 
-// SetPacketPadding sets the number of code-3 padding-data bytes appended to each
-// emitted packet (RFC 6716 §3.2.5). When n > 0, every packet is encoded as a
-// code-3 packet with the padding flag set and n zero bytes appended at the end;
-// the padding does not affect the decoded audio (the decoder strips it). This is
-// useful for increasing or obscuring the payload length; because the encoded
-// audio size may vary, a fixed n does not guarantee a fixed total packet size.
-// Use PacketPad when an already encoded packet must reach an exact total size.
-// n <= 0 disables padding (the default), restoring compact framing selection.
+// SetPacketPadding sets the number of trailing padding-data bytes appended to
+// each emitted packet (RFC 6716 §3.2.5). When n > 0, emitted packets use code-3
+// framing with the padding flag set: a padding-count run precedes the frame
+// data and n zero bytes are appended at the end. The packet grows by slightly
+// more than n, because the code-3 framing and the count run add bytes too. The
+// padding does not affect decoded audio (the decoder strips it). This is useful
+// for increasing or obscuring the payload length; because the encoded audio
+// size may vary, a fixed n does not guarantee a fixed total packet size. Use
+// PacketPad when an encoded packet must reach an exact total size. n <= 0
+// disables padding (the default), restoring compact framing selection.
 func (e *Encoder) SetPacketPadding(n int) {
 	if n < 0 {
 		n = 0
@@ -2941,13 +2954,17 @@ func (e *Encoder) SetPacketPadding(n int) {
 	e.padBytes = n
 }
 
-// SetDTX enables or disables discontinuous transmission. When enabled, frames
-// the encoder detects as silent are emitted as minimal packets (a few bytes)
-// instead of being padded to the target size. This reduces bitrate during
-// silence. The decoder reconstructs such frames as digital silence. DTX is off
-// by default. The reduction is effective in any rate mode; in CBR it overrides
-// the fixed-size padding for silent CELT frames, while SILK digital-silence
-// frames are kept compact even without DTX.
+// SetDTX enables or disables discontinuous transmission. It is off by default.
+//
+// Under ModePolicyLibopus, DTX follows libopus: after 200 ms without activity,
+// inactive frames are sent as one-byte TOC-only packets for up to 400 ms before
+// a full frame is coded again. InDTX reports the encoder's DTX state.
+//
+// Under ModePolicyLegacy, silent frames are emitted as minimal packets (a few
+// bytes) instead of being padded to the target size; in CBR this overrides the
+// fixed-size padding for silent CELT frames, while SILK digital-silence frames
+// stay compact even without DTX. The decoder reconstructs DTX frames as
+// silence.
 func (e *Encoder) SetDTX(enabled bool) {
 	e.dtx = enabled
 	e.celtEncoder.SetDTX(e.celtDTX())
@@ -2957,11 +2974,10 @@ func (e *Encoder) SetDTX(enabled bool) {
 func (e *Encoder) DTX() bool { return e.dtx }
 
 // SetInbandFEC enables or disables SILK inband forward error correction (LBRR).
-// When enabled together with a non-zero packet-loss percentage, SILK-only
-// packets carry a low-bitrate redundant copy of the previous packet's frame(s),
-// which a decoder can recover via its decode_fec path after a lost packet.
-// FEC applies to SILK-only and hybrid speech paths; it is off by default and has
-// no effect on CELT-only packets.
+// When enabled together with a non-zero packet-loss percentage, SILK-only and
+// hybrid speech packets carry a low-bitrate redundant copy of the previous
+// packet's frame(s), which a decoder can recover via its decode_fec path after a
+// lost packet. It is off by default and has no effect on CELT-only packets.
 func (e *Encoder) SetInbandFEC(enabled bool) {
 	if enabled {
 		_ = e.SetInbandFECMode(InbandFECOn)
@@ -3034,11 +3050,11 @@ func (e *Encoder) syncSILKFEC() {
 	e.silkEncoder.SetInbandFEC(e.useInbandFEC && e.packetLossPerc > 0)
 }
 
-// SetApplication changes the application mode. When SignalType is Auto, this
-// re-derives the effective CELT content hint (voice for VOIP, music otherwise),
-// which influences bandwidth selection and transient sensitivity; an explicit
-// SignalVoice or SignalMusic request remains pinned.
-// Invalid application values return ErrBadArg and leave the encoder unchanged.
+// SetApplication changes the application mode. An explicit SignalVoice or
+// SignalMusic hint is kept. ApplicationRestrictedSILK and
+// ApplicationRestrictedCELT are fixed at creation: selecting one of them, or
+// calling SetApplication on an encoder created with one, returns ErrBadArg, as
+// does an invalid value. The encoder is then unchanged.
 func (e *Encoder) SetApplication(application Application) error {
 	if !isValidApplication(application) {
 		return fmt.Errorf("%w: unsupported application %d", ErrBadArg, application)
@@ -3057,10 +3073,10 @@ func (e *Encoder) SetApplication(application Application) error {
 	return nil
 }
 
-// SetSignalType overrides the content hint used by encoder heuristics.
-// SignalAuto (the default) re-derives the hint from the current Application
-// setting (VOIP → voice, otherwise music). Calling this with SignalVoice or
-// SignalMusic pins the hint regardless of subsequent Application changes.
+// SetSignalType sets the content hint (OPUS_SET_SIGNAL) that influences the
+// automatic mode and bandwidth decisions. SignalVoice and SignalMusic stay in
+// effect across Application changes; SignalAuto (the default) returns to the
+// encoder's own estimate.
 func (e *Encoder) SetSignalType(s SignalType) {
 	e.signalSetting = s
 	e.syncSignalType()
@@ -3091,7 +3107,8 @@ func (e *Encoder) MaxBandwidth() int { return e.maxBandwidth }
 // selection (it is still clamped to the input sample rate's Nyquist limit). Pass
 // BandwidthAuto to return to automatic selection (the default). bw must be
 // BandwidthAuto or one of the public Bandwidth* constants. CELT has no
-// medium-band mode, so BandwidthMediumband is rounded up to BandwidthWideband.
+// medium-band mode, so BandwidthMediumband becomes BandwidthWideband in a
+// CELT-only packet.
 func (e *Encoder) SetBandwidth(bw int) error {
 	if bw != BandwidthAuto && !isValidBandwidth(bw) {
 		return fmt.Errorf("%w: %w: %d", ErrBadArg, ErrUnsupportedBandwidth, bw)
@@ -3100,9 +3117,11 @@ func (e *Encoder) SetBandwidth(bw int) error {
 	return nil
 }
 
-// Bandwidth reports the policy-selected bandwidth before PCM content analysis,
-// as a public Bandwidth* constant. Automatic encoding may narrow an individual
-// packet further; use PacketGetBandwidth on the emitted packet to observe it.
+// Bandwidth predicts the bandwidth from the current settings with
+// ModePolicyLegacy's rules, before any PCM analysis, as a public Bandwidth*
+// constant. A coded packet can be narrower, and under ModePolicyLibopus also
+// wider. Unlike OPUS_GET_BANDWIDTH it does not report the last coded bandwidth;
+// use PacketGetBandwidth on the emitted packet for that.
 func (e *Encoder) Bandwidth() int {
 	if e.shouldEncodeSILKOnly() {
 		bw, _ := nativeSilkFramingBandwidth(e.silkSampleRate)
@@ -4086,6 +4105,7 @@ func is10msConfig(config int) bool {
 }
 
 // DecodeFloat decodes an Opus packet to caller-owned interleaved float64 PCM.
+// An empty packet returns ErrInvalidPacket; use DecodePLCFloat for a loss.
 //
 // Samples use the conventional normalized scale where -1 and +1 correspond to
 // full-scale input. Positive decoder gain can produce values outside that
@@ -4308,6 +4328,7 @@ func (d *Decoder) applyGain(pcm []float32) {
 }
 
 // DecodeFloat32 decodes an Opus packet to caller-owned interleaved float32 PCM.
+// An empty packet returns ErrInvalidPacket; use DecodePLCFloat32 for a loss.
 // Positive decoder gain can produce values outside the nominal [-1, 1] scale.
 func (d *Decoder) DecodeFloat32(data []byte) ([]float32, error) {
 	pcm, err := d.decodeFloatShared(data)
@@ -5227,7 +5248,7 @@ func (d *Decoder) prepareSILKStream(dec *silk.Decoder, pktChannels int) {
 // frameSize may be any positive multiple of 2.5 ms; like opus_decode_native,
 // a length beyond the last packet's frame size is concealed in steps of at
 // most that size. Before the first successful packet (and after Reset),
-// concealment returns zero samples.
+// concealment writes frameSize samples of silence.
 func (d *Decoder) DecodePLC(pcm []int16, frameSize int) (int, error) {
 	if !isValidLossFrameSize(frameSize, d.sampleRate) {
 		return 0, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
@@ -5506,7 +5527,9 @@ func lossDecodeChunk(remaining, sampleRate, mode int) int {
 
 // DecodeFEC decodes in-band forward-error-correction data from the packet
 // following a loss. For v1 compatibility, the lost duration is inferred from
-// the packet's total duration. Use DecodeFECWithDuration when it differs.
+// the packet's total duration. Use DecodeFECWithDuration when it differs. A
+// CELT-only packet, which cannot carry such data, returns ErrUnimplemented;
+// DecodeFECWithDuration conceals the loss instead.
 //
 // An empty packet conceals len(pcm)/Channels() samples, like opus_decode
 // with no packet and decode_fec set.
@@ -5526,7 +5549,9 @@ func (d *Decoder) DecodeFEC(data []byte, pcm []int16) (int, error) {
 
 // DecodeFECWithDuration decodes recovery data for exactly frameSize lost
 // samples per channel. frameSize may be any positive multiple of 2.5 ms. If the
-// packet cannot carry LBRR, concealment is used as in libopus.
+// packet cannot carry LBRR, concealment is used as in libopus. An empty packet
+// conceals frameSize samples, like opus_decode with no packet and decode_fec
+// set.
 func (d *Decoder) DecodeFECWithDuration(data []byte, pcm []int16, frameSize int) (int, error) {
 	if !isValidLossFrameSize(frameSize, d.sampleRate) {
 		return 0, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)

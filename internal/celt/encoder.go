@@ -37,10 +37,10 @@ const (
 	RateModeCVBR
 )
 
-// SignalType hints the dominant content type, letting application-driven
-// heuristics tune their decisions. SignalUnknown applies the music/general
-// defaults. The top-level encoder derives it from the Opus application
-// (VOIP -> voice, audio/low-delay -> music).
+// SignalType is the dominant content type. The top-level encoder uses it for
+// its mode and bandwidth decisions; the CELT encoder itself only stores it.
+// Without an explicit hint the top-level encoder passes the one of the Opus
+// application (VOIP -> voice; Audio and every restricted application -> music).
 type SignalType int
 
 const (
@@ -1763,9 +1763,8 @@ func (e *Encoder) SetRateMode(mode RateMode) {
 	e.rateMode = mode
 }
 
-// SetSignalType sets the content hint used by application-driven heuristics (the
-// patch-transient sensitivity). It does not change the bitstream layout, so any
-// value round-trips; it only shapes encoder decisions.
+// SetSignalType stores the content hint reported by SignalTypeHint. No CELT
+// decision reads it.
 func (e *Encoder) SetSignalType(t SignalType) {
 	e.signalType = t
 }

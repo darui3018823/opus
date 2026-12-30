@@ -488,7 +488,7 @@ const (
 	// the VOIP bias and hysteresis, the rate-dependent bandwidth thresholds,
 	// the tonality analysis' detected bandwidth, decide_fec, the transition
 	// redundancy and prefills, and a sub-48 kHz CELT input zero-stuffed as
-	// libopus does. With the same settings and input its packets are
+	// libopus does. In the tested configurations its packets are
 	// byte-identical to libopus 1.6.1 (float build without SIMD kernels).
 	// It is the default of NewEncoder and of every encoder profile.
 	ModePolicyLibopus
@@ -500,8 +500,9 @@ const (
 // state, so changing the policy after encoding has started resets the
 // stream state exactly as Reset does (every setting is kept): the next
 // packet is coded as the first packet of a new stream. Setting the current
-// policy again is a no-op. An unknown policy returns ErrBadArg and leaves
-// the encoder unchanged.
+// policy again is a no-op. An unknown policy, or ModePolicyLegacy on an
+// ApplicationRestrictedSILK or ApplicationRestrictedCELT encoder, returns
+// ErrBadArg and leaves the encoder unchanged.
 func (e *Encoder) SetModePolicy(policy ModePolicy) error {
 	var libopus bool
 	switch policy {

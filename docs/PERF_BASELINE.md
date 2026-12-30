@@ -1,6 +1,6 @@
 # Performance Baseline
 
-Last measured: 2026-07-18
+Last measured: 2026-12-28 (initial harness baseline 2026-07-18)
 
 This baseline records the Phase 3-1 public benchmark harness. Future Phase 3
 optimization iterations should compare against this file with `benchstat` or an

@@ -4678,18 +4678,23 @@ func (d *Decoder) decodeRedundancy(frame []byte, pktChannels, endBand int, carry
 	if len(frame) < 2 {
 		return nil, 0, nil
 	}
-	redDec, err := celt.NewDecoderEx(celt.FrameSize5ms, 48000, endBand, d.channels)
-	if err == nil {
-		redDec.SetDownsample(48000 / d.sampleRate)
-		redDec.SetStreamChannels(pktChannels)
+	bw := 3
+	for i, n := range celtBWNumBands {
+		if n == endBand {
+			bw = i
+		}
 	}
+	redDec, err := d.celtDecoder(bw, 1)
 	if err != nil {
 		return nil, 0, nil
 	}
-	redDec.SetPhaseInversionDisabled(d.phaseInversionDisabled)
-	if carryState && d.lastCeltDec != nil {
+	if !carryState || d.lastCeltDec == nil {
+		redDec.Reset()
+	} else if d.lastCeltDec != redDec {
 		redDec.CopyStateFrom(d.lastCeltDec)
 	}
+	redDec.SetStreamChannels(pktChannels)
+	redDec.SetAccumulate(false)
 	redPCM, err := redDec.Decode(frame)
 	if err != nil {
 		return nil, 0, nil

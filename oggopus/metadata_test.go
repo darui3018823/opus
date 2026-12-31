@@ -233,3 +233,32 @@ func TestOpusHeadCompatibleVersions(t *testing.T) {
 		}
 	}
 }
+
+func TestOpusHeadRejectsUnknownMappingFamilies(t *testing.T) {
+	for _, family := range []uint8{4, 127, 240, 254} {
+		head := Head{
+			Version:        1,
+			Channels:       1,
+			MappingFamily:  family,
+			StreamCount:    1,
+			ChannelMapping: []byte{0},
+		}
+		if err := head.Validate(); !errors.Is(err, ErrInvalidOpusHead) {
+			t.Fatalf("family %d Validate error = %v", family, err)
+		}
+		if _, err := head.MarshalBinary(); !errors.Is(err, ErrInvalidOpusHead) {
+			t.Fatalf("family %d MarshalBinary error = %v", family, err)
+		}
+	}
+	// Packets with unknown families are rejected by parsing as well.
+	packet, err := (Head{Version: 1, Channels: 1, MappingFamily: 255, StreamCount: 1, ChannelMapping: []byte{0}}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range []uint8{4, 240, 254} {
+		packet[18] = family
+		if _, err := ParseHead(packet); !errors.Is(err, ErrInvalidOpusHead) {
+			t.Fatalf("family %d ParseHead error = %v", family, err)
+		}
+	}
+}

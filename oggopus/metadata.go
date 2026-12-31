@@ -34,7 +34,8 @@ type Head struct {
 	InputSampleRate uint32
 	// OutputGain is the playback gain in signed Q7.8 dB.
 	OutputGain int16
-	// MappingFamily selects the channel mapping semantics.
+	// MappingFamily selects the channel mapping semantics. Supported values
+	// are 0, 1, 2, 3, and 255.
 	MappingFamily uint8
 	// StreamCount is the number of elementary Opus streams for nonzero families.
 	StreamCount uint8
@@ -83,6 +84,11 @@ func (h Head) Validate() error {
 	}
 	if size > maxSinglePagePacketSize {
 		return fmt.Errorf("%w: ID header is %d bytes, one Ogg page holds at most %d", ErrInvalidOpusHead, size, maxSinglePagePacketSize)
+	}
+	switch h.MappingFamily {
+	case 0, 1, 2, 3, 255:
+	default:
+		return fmt.Errorf("%w: unsupported mapping family %d", ErrInvalidOpusHead, h.MappingFamily)
 	}
 	if h.MappingFamily == 0 {
 		if h.Channels > 2 {

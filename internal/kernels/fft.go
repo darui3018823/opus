@@ -39,9 +39,8 @@ func fftCheck(f, t []float32, p, m, groups, mm int) {
 		panic("kernels: bad FFT stage shape")
 	}
 	// The assembly steps mm complex values between groups without checks.
-	// Bounding every factor by len(f) keeps the products below from
-	// overflowing, so the index check at the end covers every group.
-	if mm < 0 || m > len(f) || groups > len(f) || mm > len(f) {
+	// Compare against quotients of len(f) so no product can overflow.
+	if mm < 0 || m > len(f)/(2*p) || (groups > 1 && mm > (len(f)/2-p*m)/(groups-1)) {
 		panic("kernels: bad FFT stage stride")
 	}
 	if len(t) < 2*(p-1)*m {
@@ -185,6 +184,9 @@ func FFTRadix5Generic(f, t []float32, yaa, ybb [2]float32, m, groups, mm int) {
 // FFTFirst4 runs the first radix-4 stage (kf_bfly4 with m == 1), without
 // twiddles, on groups of four consecutive complex values.
 func FFTFirst4(f []float32, groups int) {
+	if groups < 0 || groups > len(f)/8 {
+		panic("kernels: bad FFT group count")
+	}
 	f = f[:8*groups]
 	for f = f[8*fftFirst4Arch(f, groups):]; len(f) >= 8; f = f[8:] {
 		x := f[:8]
@@ -205,6 +207,9 @@ const fftTw8 = float32(0.7071067812)
 // FFTRadix2 runs the radix-2 stage that follows a radix-4 one (kf_bfly2,
 // m == 4) on groups of eight consecutive complex values.
 func FFTRadix2(f []float32, groups int) {
+	if groups < 0 || groups > len(f)/16 {
+		panic("kernels: bad FFT group count")
+	}
 	f = f[:16*groups]
 	for f = f[16*fftRadix2Arch(f, groups):]; len(f) >= 16; f = f[16:] {
 		a, b := f[:8], f[8:16]

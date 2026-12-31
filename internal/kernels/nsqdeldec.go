@@ -130,7 +130,7 @@ type NSQSubframe struct {
 	OffsetQ10, LambdaQ10 int32
 }
 
-func inRange(lo, hi, n int) bool { return lo >= 0 && hi <= n }
+func inRange(lo, hi, n int) bool { return lo >= 0 && lo <= hi && hi <= n }
 
 // Run quantizes samples of s from the first on and returns how many it did,
 // having updated the states and s.Index. The caller does the rest: Run does
@@ -145,7 +145,8 @@ func (d *NSQDelDec) Run(s *NSQSubframe) int {
 		len(s.ARQ13) < 4 || len(s.ARQ13) > MaxShapeOrder || len(s.ARQ13)&1 != 0 ||
 		len(s.AQ12) < 2 || len(s.AQ12) > 16 || len(s.AQ12)&1 != 0 ||
 		s.WarpQ16 < -warpedWarpMax || s.WarpQ16 > warpedWarpMax ||
-		s.OffsetQ10 < 0 || s.OffsetQ10 > 400 {
+		s.OffsetQ10 < 0 || s.OffsetQ10 > 400 ||
+		s.LambdaQ10 < 0 || s.LambdaQ10 > 1<<15-1 {
 		return 0
 	}
 	if from < n && !(inRange(s.PulsesBase+from, s.PulsesBase+n, len(s.Pulses)) &&

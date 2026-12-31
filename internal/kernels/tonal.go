@@ -185,10 +185,10 @@ func GemmAccum(out []float32, w []int8, rows, stride int, x []float32) {
 	if rows <= 0 || len(x) == 0 {
 		return
 	}
-	if stride < 0 {
-		panic("kernels: negative stride")
+	if stride < 0 || rows > len(w) || (len(x) > 1 && stride > (len(w)-rows)/(len(x)-1)) {
+		panic("kernels: bad GemmAccum dimensions")
 	}
-	_, _ = out[rows-1], w[(len(x)-1)*stride+rows-1]
+	_ = out[rows-1]
 	gemmAccumGeneric(out, w, rows, stride, x, gemmAccumArch(out, w, rows, stride, x))
 }
 

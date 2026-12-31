@@ -59,10 +59,10 @@ func DecimateFold(dst []int16, buf []int32, f *FIRFold, incQ16 int32) {
 	if len(dst) == 0 {
 		return
 	}
-	last := int64(len(dst)-1) * int64(incQ16)
-	if f.order == 0 || incQ16 < 0 || last > 1<<31-1 {
+	if f.order == 0 || incQ16 < 0 || (incQ16 > 0 && int64(len(dst)-1) > (1<<31-1)/int64(incQ16)) {
 		panic("kernels: DecimateFold without a filter or position out of range")
 	}
+	last := int64(len(dst)-1) * int64(incQ16)
 	buf = buf[:int(last>>16)+f.order]
 	if decimateFoldArch(dst, buf, f, incQ16) {
 		return

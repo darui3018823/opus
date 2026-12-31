@@ -16,6 +16,9 @@ const (
 	// maxCommentHeaderSize is the RFC 7845 section 5.2 threshold above which
 	// an implementation may reject a comment header (120 MB).
 	maxCommentHeaderSize = 125829120
+	// maxSinglePagePacketSize is the largest packet whose terminating lacing
+	// value fits in one 255-segment Ogg page.
+	maxSinglePagePacketSize = (MaxSegments-1)*255 + 254
 )
 
 // Head is the Ogg Opus identification header. PreSkip and granule positions
@@ -69,6 +72,17 @@ func (h Head) Validate() error {
 	}
 	if h.Channels == 0 {
 		return fmt.Errorf("%w: zero channels", ErrInvalidOpusHead)
+	}
+	size := 19
+	if h.MappingFamily != 0 {
+		if h.MappingFamily == 3 {
+			size += 2 + len(h.DemixingMatrix)
+		} else {
+			size += 2 + len(h.ChannelMapping)
+		}
+	}
+	if size > maxSinglePagePacketSize {
+		return fmt.Errorf("%w: ID header is %d bytes, one Ogg page holds at most %d", ErrInvalidOpusHead, size, maxSinglePagePacketSize)
 	}
 	if h.MappingFamily == 0 {
 		if h.Channels > 2 {
@@ -150,7 +164,7 @@ func (h Head) MarshalBinary() ([]byte, error) {
 // Version 1 requires the exact defined length; trailing fields accepted for
 // versions 2 through 15 are not preserved.
 func ParseHead(packet []byte) (Head, error) {
-	if len(packet) < 19 || !bytes.Equal(packet[:8], []byte(OpusHeadSignature)) {
+	if len(packet) < 19 || len(packet) > maxSinglePagePacketSize || !bytes.Equal(packet[:8], []byte(OpusHeadSignature)) {
 		return Head{}, ErrInvalidOpusHead
 	}
 	h := Head{

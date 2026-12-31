@@ -83,7 +83,7 @@ func readLinkHeaders(packets *PacketReader) (Packet, Head, Tags, error) {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: read OpusHead: %w", ErrInvalidOpusStream, err)
 	}
 	if !headPacket.BOS || headPacket.PageSequence != 0 || headPacket.GranulePosition != 0 ||
-		!headPacket.FirstPacketOnPage || !headPacket.LastPacketOnPage {
+		!headPacket.FirstPacketOnPage || !headPacket.LastPacketOnPage || len(packets.partial) != 0 {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: OpusHead must be the only packet on BOS page 0 with granule 0", ErrInvalidOpusStream)
 	}
 	head, err := ParseHead(headPacket.Data)
@@ -96,7 +96,7 @@ func readLinkHeaders(packets *PacketReader) (Packet, Head, Tags, error) {
 	if err != nil {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: read OpusTags: %w", ErrInvalidOpusStream, err)
 	}
-	if tagsPacket.BOS || tagsPacket.GranulePosition != 0 || !tagsPacket.LastPacketOnPage {
+	if tagsPacket.BOS || tagsPacket.GranulePosition != 0 || !tagsPacket.LastPacketOnPage || len(packets.partial) != 0 {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: OpusTags must finish its page with granule 0", ErrInvalidOpusStream)
 	}
 	tags, err := ParseTags(tagsPacket.Data)

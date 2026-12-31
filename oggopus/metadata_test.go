@@ -166,3 +166,40 @@ func TestOpusHeadAmbisonicsFamilies(t *testing.T) {
 		}
 	}
 }
+
+func TestOpusHeadMustFitOneOggPage(t *testing.T) {
+	// Family 3 with 225 channels and 145 coded channels needs 21+2*145*225
+	// = 65271 bytes, which cannot complete on one Ogg page.
+	tooBig := Head{
+		Version:        1,
+		Channels:       225,
+		MappingFamily:  3,
+		StreamCount:    80,
+		CoupledCount:   65,
+		DemixingMatrix: make([]byte, 2*145*225),
+	}
+	if err := tooBig.Validate(); !errors.Is(err, ErrInvalidOpusHead) {
+		t.Fatalf("oversized family 3 Validate error = %v", err)
+	}
+	if _, err := tooBig.MarshalBinary(); !errors.Is(err, ErrInvalidOpusHead) {
+		t.Fatalf("oversized family 3 MarshalBinary error = %v", err)
+	}
+	// 144 coded channels gives 21+2*144*225 = 64821 bytes, which fits.
+	fits := tooBig
+	fits.CoupledCount = 64
+	fits.DemixingMatrix = make([]byte, 2*144*225)
+	if err := fits.Validate(); err != nil {
+		t.Fatalf("fits family 3 Validate: %v", err)
+	}
+
+	packet := make([]byte, maxSinglePagePacketSize+1)
+	copy(packet, OpusHeadSignature)
+	packet[8] = 2 // a compatible minor version allows trailing fields
+	packet[9] = 1
+	if _, err := ParseHead(packet); !errors.Is(err, ErrInvalidOpusHead) {
+		t.Fatalf("oversized version 2 ParseHead error = %v", err)
+	}
+	if _, err := ParseHead(packet[:maxSinglePagePacketSize]); err != nil {
+		t.Fatalf("maximum one-page version 2 ParseHead: %v", err)
+	}
+}

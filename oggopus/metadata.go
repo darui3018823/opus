@@ -24,7 +24,7 @@ const (
 // Head is the Ogg Opus identification header. PreSkip and granule positions
 // are measured at 48 kHz. OutputGain is signed Q7.8 dB.
 type Head struct {
-	// Version is the OpusHead version. Values 1 through 15 are accepted.
+	// Version is the OpusHead version. Values 0 through 15 are accepted.
 	Version uint8
 	// Channels is the decoded output channel count.
 	Channels uint8
@@ -67,7 +67,7 @@ func ambisonicsChannelsValid(channels int) bool {
 
 // Validate checks the OpusHead version, channel counts, and mapping fields.
 func (h Head) Validate() error {
-	if h.Version == 0 || h.Version > 15 {
+	if h.Version > 15 {
 		return fmt.Errorf("%w: version %d", ErrInvalidOpusHead, h.Version)
 	}
 	if h.Channels == 0 {
@@ -198,7 +198,7 @@ func ParseHead(packet []byte) (Head, error) {
 		h.CoupledCount = packet[20]
 		h.ChannelMapping = append([]byte(nil), packet[21:expected]...)
 	}
-	if h.Version == 1 && len(packet) != expected {
+	if h.Version <= 1 && len(packet) != expected {
 		return Head{}, fmt.Errorf("%w: unexpected trailing data", ErrInvalidOpusHead)
 	}
 	if err := h.Validate(); err != nil {

@@ -203,3 +203,33 @@ func TestOpusHeadMustFitOneOggPage(t *testing.T) {
 		t.Fatalf("maximum one-page version 2 ParseHead: %v", err)
 	}
 }
+
+func TestOpusHeadCompatibleVersions(t *testing.T) {
+	for version := uint8(0); version <= 15; version++ {
+		head := Head{Version: version, Channels: 1}
+		packet, err := head.MarshalBinary()
+		if err != nil {
+			t.Fatalf("version %d MarshalBinary: %v", version, err)
+		}
+		if got, err := ParseHead(packet); err != nil || got.Version != version {
+			t.Fatalf("version %d ParseHead = %+v, %v", version, got, err)
+		}
+	}
+	if _, err := (Head{Version: 16, Channels: 1}).MarshalBinary(); !errors.Is(err, ErrInvalidOpusHead) {
+		t.Fatalf("version 16 MarshalBinary error = %v", err)
+	}
+	packet, err := (Head{Version: 2, Channels: 1}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	extended := append(packet, 0xaa)
+	if _, err := ParseHead(extended); err != nil {
+		t.Fatalf("version 2 trailing data: %v", err)
+	}
+	for _, version := range []uint8{0, 1} {
+		packet[8] = version
+		if _, err := ParseHead(append(packet, 0xaa)); !errors.Is(err, ErrInvalidOpusHead) {
+			t.Fatalf("version %d trailing data error = %v", version, err)
+		}
+	}
+}

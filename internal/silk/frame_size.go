@@ -22,13 +22,14 @@ func (e *Encoder) SetFrameMs(ms int) error {
 	if ms != e.frameMs {
 		frameSize := e.sampleRate / 1000 * ms
 		ltpMem := e.ltpMemLength()
-		keep := ltpMem + e.laShapeLength()
 
-		// x_buf: only the LTP memory and the look-ahead carry over; the
-		// next frame is written behind them.
-		xBuf := make([]float64, keep+frameSize)
-		copy(xBuf, e.xBuf[:min(keep, len(e.xBuf))])
-		e.xBuf = xBuf
+		// x_buf keeps its full fixed-size storage across 10/20 ms switches
+		// (matching libopus's static x_buf[720]); only pitchHist is re-sliced.
+		if len(e.xBuf) < silkMaxXBufLen {
+			xBuf := make([]float64, silkMaxXBufLen)
+			copy(xBuf, e.xBuf)
+			e.xBuf = xBuf
+		}
 		e.pitchHist = e.xBuf[:ltpMem]
 
 		// NSQ: xq / sLTP_shp keep their first ltp_mem_length samples.

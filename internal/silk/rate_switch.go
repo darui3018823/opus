@@ -104,7 +104,9 @@ func (e *Encoder) carryChannelRateSwitch(old *Encoder, mono bool) (*Resampler, e
 	var line []float64
 	if mono {
 		var last float64
-		if len(old.encInputDelay) > 0 {
+		if old.channels == 2 && old.prevStreamChannels == 2 {
+			last = float64(old.stereoState.sMid[1]) / 32768
+		} else if len(old.encInputDelay) > 0 {
 			last = old.encInputDelay[0]
 		}
 		line = append(line, last)
@@ -130,6 +132,7 @@ func (e *Encoder) carryChannelRateSwitch(old *Encoder, mono bool) (*Resampler, e
 		res = r
 	}
 	e.encInputDelay = line
+	copy(e.xBuf, old.xBuf)
 	for i := 0; i < newN && i < len(e.xBuf); i++ {
 		var v int16
 		if i < len(xNew) {

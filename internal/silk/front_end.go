@@ -130,10 +130,70 @@ func (e *Encoder) frontEndFrame(input []float64, mono bool) []float64 {
 		e.frontEndOut = make([]float64, n)
 	}
 	out := e.frontEndOut[:n] // fully written below
+	if mono && e.firstSideAvgActive && d > 1 {
+		// Equal-rate mid resampler (delay d-1) averaged with an old-rate side
+		// resampler output before applying the inputBuf + 1 (sMid[1]) offset.
+		e.firstSideAvgActive = false
+		resD := d - 1
+		midDelay := e.encInputDelay[1:]
+		out[0] = e.encInputDelay[0]
+		var lastAvg int16
+		for i := 0; i < n; i++ {
+			var midV int32
+			if i < resD {
+				midV = int32(Float2Int16Sample(midDelay[i]))
+			} else {
+				midV = int32(Float2Int16Sample(q[i-resD]))
+			}
+			var sideV int32
+			if i < len(e.firstSideOut) {
+				sideV = int32(e.firstSideOut[i])
+			} else if 2+i < len(e.firstSideStaleBuf) {
+				sideV = int32(e.firstSideStaleBuf[2+i])
+			}
+			avg := int16((midV + sideV) >> 1)
+			if i+1 < n {
+				out[i+1] = float64(avg) / 32768
+			} else {
+				lastAvg = avg
+			}
+		}
+		e.encInputDelay[0] = float64(lastAvg) / 32768
+		copy(e.encInputDelay[1:], q[n-resD:])
+		e.firstSideOut = nil
+		e.firstSideStaleBuf = nil
+		return out
+	}
 	copy(out, e.encInputDelay)
 	copy(out[d:], q[:n-d])
 	copy(e.encInputDelay, q[n-d:])
 	return out
+}
+
+// SideDelayLine returns the side channel's equal-rate encoder-resampler delay
+// line in int16 samples (length silkEncResamplerDelay(fs_kHz)). Used when a
+// stereo -> mono rate switch leaves the side resampler at the API rate.
+func (e *Encoder) SideDelayLine() []int16 {
+	if e.side == nil {
+		return nil
+	}
+	d := silkEncResamplerDelay(e.sampleRate / 1000)
+	if d <= 0 {
+		return nil
+	}
+	out := make([]int16, d)
+	for i := 0; i < d && i < len(e.side.encInputDelay); i++ {
+		out[i] = Float2Int16Sample(e.side.encInputDelay[i])
+	}
+	return out
+}
+
+// SetFirstFrameSideAverage installs the old-rate side resampler output for the
+// first mono frame after a stereo -> mono switch into an equal-rate SILK mode.
+func (e *Encoder) SetFirstFrameSideAverage(out1, staleSideBuf []int16) {
+	e.firstSideAvgActive = true
+	e.firstSideOut = out1
+	e.firstSideStaleBuf = staleSideBuf
 }
 
 // SetStreamChannels sets nChannelsInternal for a stereo encoder (1 or 2).
@@ -193,6 +253,10 @@ func (e *Encoder) enterMonoStream() {
 	if e.side == nil {
 		return
 	}
+	if e.firstSideAvgActive {
+		e.clearTransitionLBRR()
+		return
+	}
 	d := e.frontEndDelay(false)
 	line := make([]float64, d+1)
 	line[0] = float64(e.stereoState.sMid[1]) / 32768
@@ -245,7 +309,7 @@ func (e *Encoder) enterStereoStream() {
 	}
 	e.side.Reset()
 	e.side.stereoComponent = true
-	if len(e.encInputDelay) > 0 {
+	if len(e.encInputDelay) > e.frontEndDelay(false) {
 		e.encInputDelay = append([]float64(nil), e.encInputDelay[1:]...)
 	}
 	e.side.encInputDelay = append([]float64(nil), e.encInputDelay...)

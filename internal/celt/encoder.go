@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,17 @@ import (
 
 var encDebug = os.Getenv("OPUS_ENC_DEBUG") != ""
 var encTrace = os.Getenv("OPUS_ENC_TRACE") != ""
+
+// biasedLogE subtracts a quarter of the previous error from a band's log
+// energy if that is within 2 of the previous frame's. Whether it is, is hard
+// to predict, so it subtracts either the bias or zero. The bits of |d|
+// compare like its value, with NaN above all others.
+func biasedLogE(logE, prev, prevError float32) float32 {
+	d := math.Float32bits(logE-prev) &^ (1 << 31)
+	stable := uint32((int64(d) - int64(math.Float32bits(2))) >> 63)
+	bias := math.Float32bits(float32(float32(0.25)*prevError)) & stable
+	return logE - math.Float32frombits(bias)
+}
 
 func etr(enc *entcode.Encoder, label string) {
 	if encTrace {
@@ -1104,9 +1116,7 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	for c := 0; c < ch; c++ {
 		for i := start; i < end; i++ {
 			idx := c*numBands + i
-			if d := float32(logE[idx]) - float32(e.prevBandEnergies[idx]); d < 2 && d > -2 {
-				logE[idx] = float64(float32(logE[idx]) - float32(float32(0.25)*float32(e.energyError[idx])))
-			}
+			logE[idx] = float64(biasedLogE(float32(logE[idx]), float32(e.prevBandEnergies[idx]), float32(e.energyError[idx])))
 		}
 	}
 

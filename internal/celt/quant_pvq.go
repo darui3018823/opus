@@ -1379,8 +1379,13 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 	if qs == nil {
 		qs = new(quantAllBandsScratch)
 	}
-	norm := zeroedFloat32(&qs.norm, C*normLen)
-	scratch := zeroedFloat32(&qs.scratch, M*int(eBands[nbEBands]))
+	// Only a reconstruction is folded from, so without the RDO there is
+	// neither a fold spectrum nor a use for the collapse masks.
+	var norm, scratch []float32
+	if thetaRdo {
+		norm = zeroedFloat32(&qs.norm, C*normLen)
+		scratch = zeroedFloat32(&qs.scratch, M*int(eBands[nbEBands]))
+	}
 
 	ctx := &bandCtx{
 		i:          start,
@@ -1431,7 +1436,7 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 		if (M*int(eBands[i])-N >= normOffset || i == start+1) && (updateLowband || lowbandOffset == 0) {
 			lowbandOffset = i
 		}
-		if i == start+1 {
+		if i == start+1 && thetaRdo {
 			specialHybridFolding(norm, normSecond(norm, normLen), start, M, dualStereo, normOffset)
 		}
 
@@ -1448,7 +1453,7 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 
 		effectiveLowband := -1
 		var xcm, ycm uint
-		if lowbandOffset != 0 && (spread != spreadAggressive || B > 1 || ctx.tfChange < 0) {
+		if ctx.resynth && lowbandOffset != 0 && (spread != spreadAggressive || B > 1 || ctx.tfChange < 0) {
 			effectiveLowband = M*int(eBands[lowbandOffset]) - normOffset - N
 			if effectiveLowband < 0 {
 				effectiveLowband = 0
@@ -1478,10 +1483,6 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 
 		if dualStereo && i == intensity {
 			dualStereo = false
-			lim := M*int(eBands[i]) - normOffset
-			for j := 0; j < lim; j++ {
-				norm[j] = float32(float32(0.5) * (float32(norm[j]) + float32(norm[normLen+j])))
-			}
 		}
 
 		if dualStereo {

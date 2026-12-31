@@ -144,6 +144,7 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 	short("DotEstimate32", func() { DotEstimate32(f(8), f(7)) })
 	short("StereoAbsEstimate", func() { StereoAbsEstimate(f(8), f(7)) })
 	short("EnergyEstimates", func() { EnergyEstimates(f(8), f(7), true) })
+	short("PitchScores", func() { PitchScores(f(8), f(1), f(8), f(12), 5, 1, 0) })
 	short("Sum32 a", func() { Sum32(f(8), f(7), f(8)) })
 	short("Sum32 b", func() { Sum32(f(8), f(8), f(7)) })
 	transient := func(a, b, tmpA, tmpB, x, lagEnd int) func() {

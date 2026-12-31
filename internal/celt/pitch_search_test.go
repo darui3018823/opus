@@ -4,6 +4,8 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // The functions below follow find_best_pitch, pitch_search and
@@ -314,5 +316,54 @@ func TestRemoveDoublingMatchesReference(t *testing.T) {
 		if p != wp || (g != wg && (g == g || wg == wg)) {
 			t.Fatalf("iter %d N %d T0 %d: got %v %d, want %v %d", iter, N, T0, g, p, wg, wp)
 		}
+	}
+}
+
+// TestPitchEstimatesDecide checks the estimates of the pitch search against
+// the exact search where they decide, and that they do for most signals.
+func TestPitchEstimatesDecide(t *testing.T) {
+	if !kernels.PitchScores(make([]float32, 8), make([]float32, 1), make([]float32, 8), make([]float32, 8), 0, 1, 0) {
+		t.Skip("no fast scores on this build")
+	}
+	r := rand.New(rand.NewSource(4))
+	coarse, fine := 0, 0
+	const trials = 2000
+	for iter := range trials {
+		n := 60 << uint(r.Intn(4))
+		const maxPitch = 979 / 2
+		y := pitchTestSignal(r, n+maxPitch+1)
+		x := y[len(y)-n:]
+		energies := newPitchEnergies(x, y, n)
+
+		xcorr := make([]float32, maxPitch)
+		pitchXcorr32(x, y, xcorr, n, maxPitch)
+		if lag0, lag1, ok := energies.bestCoarse(make([]float32, 2*maxPitch), xcorr, y, n); ok {
+			coarse++
+			want0, want1 := bestCoarsePitches(xcorr, y, n)
+			if min(lag0, lag1) != min(want0, want1) || max(lag0, lag1) != max(want0, want1) {
+				t.Fatalf("iter %d n %d: lags %d and %d, want %d and %d", iter, n, lag0, lag1, want0, want1)
+			}
+		}
+
+		var lags []int
+		var sums []float32
+		at := r.Intn(8)
+		for len(lags) < 1+iter%10 {
+			lags, sums = append(lags, at), append(sums, xcorr[at])
+			at++
+			if len(lags) == 5 {
+				at += r.Intn(maxPitch - 20)
+			}
+		}
+		if lag, ok := energies.bestFine(sums, y, lags); ok {
+			fine++
+			if want := bestFinePitch(sums, y, lags, n); lag != want {
+				t.Fatalf("iter %d n %d: fine lag %d, want %d", iter, n, lag, want)
+			}
+		}
+	}
+	t.Logf("%d coarse and %d fine searches of %d decided", coarse, fine, trials)
+	if coarse < trials/5 || fine < trials/5 {
+		t.Errorf("only %d coarse and %d fine searches of %d decided", coarse, fine, trials)
 	}
 }

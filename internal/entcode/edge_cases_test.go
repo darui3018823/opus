@@ -34,7 +34,7 @@ func TestTellFracCorrectionBoundary(t *testing.T) {
 
 			enc := NewEncoder(32)
 			enc.rng = rng
-			wantEnc := (enc.ecNbitsTotal() << 3) - ((31 << 3) + wantB)
+			wantEnc := (enc.nbits << 3) - ((31 << 3) + wantB)
 			if got := enc.TellFrac(); got != wantEnc {
 				t.Errorf("Encoder.TellFrac b=%d r=%d: got %d, want %d", b, r, got, wantEnc)
 			}

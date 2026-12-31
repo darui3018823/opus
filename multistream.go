@@ -2,6 +2,9 @@ package opus
 
 import (
 	"fmt"
+
+	framing "github.com/darui3018823/opus/internal"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // MultistreamEncoder encodes several elementary Opus streams into one RFC 7845
@@ -15,6 +18,10 @@ type MultistreamEncoder struct {
 	inputBuf     []float64
 	streamBufs   [][]float64
 	analysisBufs [][]float64
+	// rates and packetBuf are encodeLibopus's per-stream rates and packet
+	// under construction.
+	rates     []int
+	packetBuf []byte
 
 	sampleRate        int
 	channels          int
@@ -491,9 +498,7 @@ func (e *MultistreamEncoder) EncodeFloat32(pcm []float32, frameSize int) ([]byte
 		return nil, err
 	}
 	floatPCM := msScratch(&e.inputBuf, required)
-	for i := range floatPCM {
-		floatPCM[i] = float64(pcm[i])
-	}
+	kernels.Float32sToFloat64s(floatPCM, pcm[:required])
 	return e.encodeFloatSelected(floatPCM, frameSize, selectedFrameSize, 24, false)
 }
 
@@ -531,19 +536,11 @@ func (e *MultistreamEncoder) encodeFloatSelected(callerPCM []float64, frameSize,
 	for stream, enc := range e.encoders {
 		streamChannels := enc.Channels()
 		streamPCM := e.streamScratch(stream, selectedFrameSize*streamChannels)
-		for codedChannel := 0; codedChannel < streamChannels; codedChannel++ {
-			mapped := stream*2 + codedChannel
-			if stream >= e.coupledStreams {
-				mapped = stream + e.coupledStreams
-			}
-			inputChannel := findMappedChannel(e.mapping, byte(mapped))
-			if inputChannel < 0 {
-				return nil, fmt.Errorf("%w: coded channel %d is unmapped", ErrInvalidState, mapped)
-			}
-			for i := 0; i < selectedFrameSize; i++ {
-				streamPCM[i*streamChannels+codedChannel] = pcm[i*e.channels+inputChannel]
-			}
+		left, right, err := e.streamInputs(stream)
+		if err != nil {
+			return nil, err
 		}
+		gatherPCM(streamPCM, pcm, e.channels, left, right)
 		// The multistream encoder selected the frame size: the stream's
 		// own expert duration does not apply.
 		enc.inputLSBDepth, enc.inputIntegerAPI = 24, integerInput
@@ -622,9 +619,16 @@ type MultistreamDecoder struct {
 	coupledStreams int
 	mapping        []byte
 	decoders       []*Decoder
-	// outBuf holds the mapped PCM of the int16 and projection paths, which
-	// convert it before returning.
-	outBuf []float32
+	// routes and silent are the mapping per stream (decoderRoutes).
+	routes [][]msRoute
+	silent []int
+	// streamPCM holds every stream's PCM of the current call. A decoded
+	// packet's PCM is the elementary decoder's own buffer.
+	streamPCM [][]float32
+	// Buffers reused between calls.
+	split    msPacketSplitter
+	int16Buf []int16
+	int32Buf []int32
 }
 
 // NewMultistreamDecoder creates a multistream decoder. channels and streams
@@ -649,6 +653,7 @@ func NewMultistreamDecoder(sampleRate, channels, streams, coupledStreams int, ma
 		}
 		decoders[stream] = dec
 	}
+	routes, silent := decoderRoutes(mapping, streams, coupledStreams)
 	return &MultistreamDecoder{
 		sampleRate:     sampleRate,
 		channels:       channels,
@@ -656,6 +661,9 @@ func NewMultistreamDecoder(sampleRate, channels, streams, coupledStreams int, ma
 		coupledStreams: coupledStreams,
 		mapping:        append([]byte(nil), mapping...),
 		decoders:       decoders,
+		routes:         routes,
+		silent:         silent,
+		streamPCM:      make([][]float32, streams),
 	}, nil
 }
 
@@ -726,45 +734,66 @@ func (d *MultistreamDecoder) GetLastPacketDuration() int {
 
 // DecodeFloat decodes a multistream packet to interleaved float64 PCM.
 func (d *MultistreamDecoder) DecodeFloat(data []byte) ([]float64, error) {
-	pcm, err := d.decodeMapped(data, false, true)
-	return widenPCM(pcm), err
-}
-
-// decodeMapped decodes every elementary stream and maps it to the output
-// channels. softClip is opus_multistream_decode's OPTIONAL_CLIP: the int16
-// API soft-clips each stream with its own memory before the mapping.
-// With reuse the result is d.outBuf, valid until the next decode; otherwise
-// it is caller-owned.
-func (d *MultistreamDecoder) decodeMapped(data []byte, softClip, reuse bool) ([]float32, error) {
-	packets, duration, err := splitMultistreamPackets(data, d.streams, d.sampleRate)
+	duration, err := d.decodePacket(data, false)
 	if err != nil {
 		return nil, err
 	}
-	var out []float32
-	if reuse {
-		d.outBuf = growFloat32s(d.outBuf, duration*d.channels)
-		out = d.outBuf
-		clear(out)
-	} else {
-		out = make([]float32, duration*d.channels)
-	}
-	for stream, packet := range packets {
-		decode := d.decoders[stream].decodeFloatShared
-		if softClip {
-			decode = d.decoders[stream].decodeSoftClipped
-		}
-		streamPCM, err := decode(packet)
-		if err != nil {
-			return nil, fmt.Errorf("stream %d: %w", stream, err)
-		}
-		d.mapStreamFloat(out, streamPCM, stream, duration)
-	}
+	out := make([]float64, duration*d.channels)
+	d.writeFloat64(out, duration)
 	return out, nil
+}
+
+// decodePacket splits a multistream packet and decodes every elementary
+// stream into d.streamPCM. It returns the duration.
+func (d *MultistreamDecoder) decodePacket(data []byte, softClip bool) (int, error) {
+	packets, duration, err := d.split.split(data, d.streams, d.sampleRate)
+	if err != nil {
+		return 0, err
+	}
+	return duration, d.decodeStreams(packets, softClip)
+}
+
+// decodeStreams decodes every elementary packet into d.streamPCM. softClip is
+// opus_multistream_decode's OPTIONAL_CLIP: the int16 API soft-clips each
+// stream with its own memory before the mapping.
+func (d *MultistreamDecoder) decodeStreams(packets [][]byte, softClip bool) error {
+	for stream, packet := range packets {
+		var err error
+		if softClip {
+			d.streamPCM[stream], err = d.decoders[stream].decodeSoftClipped(packet)
+		} else {
+			d.streamPCM[stream], err = d.decoders[stream].decodeFloatShared(packet)
+		}
+		if err != nil {
+			return fmt.Errorf("stream %d: %w", stream, err)
+		}
+	}
+	return nil
 }
 
 // DecodeFloat32 decodes a multistream packet to interleaved float32 PCM.
 func (d *MultistreamDecoder) DecodeFloat32(data []byte) ([]float32, error) {
-	return d.decodeMapped(data, false, false)
+	duration, err := d.decodePacket(data, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]float32, duration*d.channels)
+	d.writeFloat32(out, duration)
+	return out, nil
+}
+
+// decodePacketSized is decodePacket for a caller's buffer: it fails before
+// any stream is decoded if the buffer holds fewer than duration*channels
+// samples.
+func (d *MultistreamDecoder) decodePacketSized(data []byte, have, channels int, softClip bool) (int, error) {
+	packets, duration, err := d.split.split(data, d.streams, d.sampleRate)
+	if err != nil {
+		return 0, err
+	}
+	if required := duration * channels; have < required {
+		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, have, required)
+	}
+	return duration, d.decodeStreams(packets, softClip)
 }
 
 // Decode decodes a multistream packet to interleaved int16 PCM.
@@ -774,19 +803,11 @@ func (d *MultistreamDecoder) Decode(data []byte, pcm []int16) (int, error) {
 		// Like opus_decode with no packet: conceal a buffer's worth.
 		return d.DecodePLC(pcm, len(pcm)/d.channels)
 	}
-	duration, err := multistreamPacketDuration(data, d.streams, d.sampleRate)
+	duration, err := d.decodePacketSized(data, len(pcm), d.channels, true)
 	if err != nil {
 		return 0, err
 	}
-	required := duration * d.channels
-	if len(pcm) < required {
-		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
-	}
-	floatPCM, err := d.decodeMapped(data, true, true)
-	if err != nil {
-		return 0, err
-	}
-	float32ToInt16(pcm[:required], floatPCM)
+	d.writeInt16(pcm[:duration*d.channels], duration)
 	return duration, nil
 }
 
@@ -804,41 +825,54 @@ func (d *MultistreamDecoder) DecodePLC(pcm []int16, frameSize int) (int, error) 
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
 
-	floatPCM, err := d.DecodePLCFloat32(frameSize)
-	if err != nil {
+	if err := d.concealStreams(frameSize); err != nil {
 		return 0, err
 	}
-	float32ToInt16(pcm[:required], floatPCM)
+	d.writeInt16(pcm[:required], frameSize)
 	return frameSize, nil
 }
 
 // DecodePLCFloat performs packet-loss concealment on every elementary stream
 // and returns interleaved float64 PCM.
 func (d *MultistreamDecoder) DecodePLCFloat(frameSize int) ([]float64, error) {
-	pcm, err := d.DecodePLCFloat32(frameSize)
-	return widenPCM(pcm), err
+	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
+	if err := d.concealStreams(frameSize); err != nil {
+		return nil, err
+	}
+	out := make([]float64, frameSize*d.channels)
+	d.writeFloat64(out, frameSize)
+	return out, nil
 }
 
 // DecodePLCFloat32 is DecodePLCFloat with float32 output.
 func (d *MultistreamDecoder) DecodePLCFloat32(frameSize int) ([]float32, error) {
 	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
+	if err := d.concealStreams(frameSize); err != nil {
+		return nil, err
+	}
+	out := make([]float32, frameSize*d.channels)
+	d.writeFloat32(out, frameSize)
+	return out, nil
+}
+
+// concealStreams conceals frameSize samples, already clamped, of every
+// elementary stream into d.streamPCM.
+func (d *MultistreamDecoder) concealStreams(frameSize int) error {
 	if !isValidLossFrameSize(frameSize, d.sampleRate) {
-		return nil, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
+		return fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
 	}
 	for stream, dec := range d.decoders {
 		if err := dec.validatePLCState(frameSize); err != nil {
-			return nil, fmt.Errorf("stream %d: %w", stream, err)
+			return fmt.Errorf("stream %d: %w", stream, err)
 		}
 	}
-	out := make([]float32, frameSize*d.channels)
 	for stream, dec := range d.decoders {
-		streamPCM, err := dec.DecodePLCFloat32(frameSize)
-		if err != nil {
-			return nil, fmt.Errorf("stream %d: %w", stream, err)
+		var err error
+		if d.streamPCM[stream], err = dec.DecodePLCFloat32(frameSize); err != nil {
+			return fmt.Errorf("stream %d: %w", stream, err)
 		}
-		d.mapStreamFloat(out, streamPCM, stream, frameSize)
 	}
-	return out, nil
+	return nil
 }
 
 // DecodePLC24 performs packet-loss concealment to signed 24-bit PCM in int32.
@@ -851,11 +885,10 @@ func (d *MultistreamDecoder) DecodePLC24(pcm []int32, frameSize int) (int, error
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodePLCFloat32(frameSize)
-	if err != nil {
+	if err := d.concealStreams(frameSize); err != nil {
 		return 0, err
 	}
-	float32ToInt24(pcm[:required], floatPCM)
+	d.writeInt24(pcm[:required], frameSize)
 	return frameSize, nil
 }
 
@@ -868,11 +901,10 @@ func (d *MultistreamDecoder) DecodeFEC(data []byte, pcm []int16) (int, error) {
 	if len(data) == 0 {
 		return d.DecodePLC(pcm, len(pcm)/d.channels)
 	}
-	packets, duration, err := splitMultistreamPackets(data, d.streams, d.sampleRate)
+	duration, err := multistreamPacketDuration(data, d.streams, d.sampleRate)
 	if err != nil {
 		return 0, err
 	}
-	_ = packets
 	return d.DecodeFECWithDuration(data, pcm, duration)
 }
 
@@ -891,7 +923,7 @@ func (d *MultistreamDecoder) prepareFEC(data []byte, frameSize int) ([][]byte, i
 		}
 		return nil, frameSize, nil
 	}
-	packets, duration, err := splitMultistreamPackets(data, d.streams, d.sampleRate)
+	packets, duration, err := d.split.split(data, d.streams, d.sampleRate)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -915,11 +947,10 @@ func (d *MultistreamDecoder) DecodeFECWithDuration(data []byte, pcm []int16, fra
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.decodeFECPrepared(packets, frameSize)
-	if err != nil {
+	if err := d.recoverStreams(packets, frameSize); err != nil {
 		return 0, err
 	}
-	float32ToInt16(pcm[:required], floatPCM)
+	d.writeInt16(pcm[:required], frameSize)
 	return frameSize, nil
 }
 
@@ -928,8 +959,16 @@ func (d *MultistreamDecoder) DecodeFECWithDuration(data []byte, pcm []int16, fra
 // frameSize samples (opus_multistream_decode_native: len == 0 runs the PLC
 // whatever decode_fec says).
 func (d *MultistreamDecoder) DecodeFECFloat(data []byte, frameSize int) ([]float64, error) {
-	pcm, err := d.DecodeFECFloat32(data, frameSize)
-	return widenPCM(pcm), err
+	packets, frameSize, err := d.prepareFEC(data, frameSize)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.recoverStreams(packets, frameSize); err != nil {
+		return nil, err
+	}
+	out := make([]float64, frameSize*d.channels)
+	d.writeFloat64(out, frameSize)
+	return out, nil
 }
 
 // DecodeFECFloat32 is DecodeFECFloat with float32 output.
@@ -938,45 +977,78 @@ func (d *MultistreamDecoder) DecodeFECFloat32(data []byte, frameSize int) ([]flo
 	if err != nil {
 		return nil, err
 	}
-	return d.decodeFECPrepared(packets, frameSize)
+	if err := d.recoverStreams(packets, frameSize); err != nil {
+		return nil, err
+	}
+	out := make([]float32, frameSize*d.channels)
+	d.writeFloat32(out, frameSize)
+	return out, nil
 }
 
-func (d *MultistreamDecoder) decodeFECPrepared(packets [][]byte, frameSize int) ([]float32, error) {
+// recoverStreams decodes the recovery data of the packets from prepareFEC for
+// frameSize lost samples of every elementary stream into d.streamPCM. No
+// stream's state changes unless every stream succeeds.
+func (d *MultistreamDecoder) recoverStreams(packets [][]byte, frameSize int) error {
 	if packets == nil {
-		return d.DecodePLCFloat32(frameSize)
+		return d.concealStreams(frameSize)
 	}
 	// Preflight every child before any decoder state advances.
 	for stream, packet := range packets {
 		if err := d.decoders[stream].validateFECState(packet, frameSize); err != nil {
-			return nil, fmt.Errorf("stream %d: %w", stream, err)
+			return fmt.Errorf("stream %d: %w", stream, err)
 		}
 	}
 
-	staged := make([]*Decoder, len(d.decoders))
-	out := make([]float32, frameSize*d.channels)
-	var err error
+	// Only reading SILK recovery data can still fail, so only those streams
+	// decode on a copy of their state; the others wait until these have
+	// succeeded and then conceal in place.
+	var stagedBuf [8]*Decoder
+	staged := stagedBuf[:]
+	if len(packets) > len(staged) {
+		staged = make([]*Decoder, len(packets))
+	}
+	finish := func(commit bool) {
+		for stream := range packets {
+			if staged[stream] != nil {
+				d.decoders[stream].finishStage(staged[stream], commit)
+			}
+		}
+	}
 	for stream, packet := range packets {
-		staged[stream], err = d.decoders[stream].stage()
-		if err != nil {
-			return nil, fmt.Errorf("stream %d: %w", stream, err)
+		dec := d.decoders[stream]
+		if dec.fecConceals(packet, frameSize) {
+			continue
 		}
-		// staged[stream] is already a copy, so decode FEC on it in place
-		// instead of through DecodeFECFloat, which would copy it again.
-		var streamPCM []float32
-		if len(packet) == 0 {
-			streamPCM, err = staged[stream].DecodePLCFloat32(frameSize)
-		} else if err = staged[stream].validateFECState(packet, frameSize); err == nil {
-			streamPCM, err = staged[stream].decodeFECStaged(packet, frameSize, nil)
+		var err error
+		if staged[stream], err = dec.stage(); err == nil {
+			d.streamPCM[stream], err = staged[stream].decodeFECStaged(packet, frameSize, nil)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("stream %d: %w", stream, err)
+			finish(false)
+			return fmt.Errorf("stream %d: %w", stream, err)
 		}
-		d.mapStreamFloat(out, streamPCM, stream, frameSize)
 	}
-	for stream := range staged {
-		d.decoders[stream].finishStage(staged[stream], true)
+	finish(true)
+	for stream, packet := range packets {
+		if staged[stream] != nil {
+			continue
+		}
+		var err error
+		if d.streamPCM[stream], err = d.decoders[stream].decodeFECStaged(packet, frameSize, nil); err != nil {
+			return fmt.Errorf("stream %d: %w", stream, err)
+		}
 	}
-	return out, nil
+	return nil
+}
+
+// fecConceals reports whether decodeFECFloat only conceals: a packet that
+// passed validateFECState holds no SILK layer, follows a CELT-only one, or
+// has frames longer than the loss.
+func (d *Decoder) fecConceals(packet []byte, frameSize int) bool {
+	config, _, _ := framing.ParseTOC(packet[0])
+	mode, _, frameSize48 := framing.ParseTOCConfig(config)
+	return frameSize < frameSize48*d.sampleRate/SampleRate48kHz ||
+		mode == framing.ModeCELTOnly || d.previousPacketMode() == framing.ModeCELTOnly
 }
 
 // DecodeFEC24 decodes recovery data to signed 24-bit PCM stored in int32.
@@ -989,28 +1061,11 @@ func (d *MultistreamDecoder) DecodeFEC24(data []byte, pcm []int32, frameSize int
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.decodeFECPrepared(packets, frameSize)
-	if err != nil {
+	if err := d.recoverStreams(packets, frameSize); err != nil {
 		return 0, err
 	}
-	float32ToInt24(pcm[:required], floatPCM)
+	d.writeInt24(pcm[:required], frameSize)
 	return frameSize, nil
-}
-
-func (d *MultistreamDecoder) mapStreamFloat(out, streamPCM []float32, stream, duration int) {
-	streamChannels := d.decoders[stream].Channels()
-	for outputChannel, mapped := range d.mapping {
-		if mapped == 255 {
-			continue
-		}
-		sourceStream, sourceChannel := codedChannelLocation(int(mapped), d.coupledStreams)
-		if sourceStream != stream || sourceChannel >= streamChannels {
-			continue
-		}
-		for i := 0; i < duration; i++ {
-			out[i*d.channels+outputChannel] = streamPCM[i*streamChannels+sourceChannel]
-		}
-	}
 }
 
 // Decode24 decodes a multistream packet to signed 24-bit PCM in int32 values.
@@ -1020,19 +1075,11 @@ func (d *MultistreamDecoder) Decode24(data []byte, pcm []int32) (int, error) {
 		// Like opus_decode24 with no packet: conceal a buffer's worth.
 		return d.DecodePLC24(pcm, len(pcm)/d.channels)
 	}
-	duration, err := multistreamPacketDuration(data, d.streams, d.sampleRate)
+	duration, err := d.decodePacketSized(data, len(pcm), d.channels, false)
 	if err != nil {
 		return 0, err
 	}
-	required := duration * d.channels
-	if len(pcm) < required {
-		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
-	}
-	floatPCM, err := d.decodeMapped(data, false, true)
-	if err != nil {
-		return 0, err
-	}
-	float32ToInt24(pcm[:required], floatPCM)
+	d.writeInt24(pcm[:duration*d.channels], duration)
 	return duration, nil
 }
 
@@ -1149,54 +1196,81 @@ func makeSelfDelimitedPacket(packet []byte) ([]byte, error) {
 	return out, nil
 }
 
+// msPacketSplitter splits multistream packets into elementary ones, reusing
+// its buffers: a result is valid until the next split.
+type msPacketSplitter struct {
+	packets [][]byte
+	buf     []byte
+}
+
 func splitMultistreamPackets(data []byte, streams, sampleRate int) ([][]byte, int, error) {
-	if streams < 1 {
-		return nil, 0, fmt.Errorf("%w: invalid stream count %d", ErrBadArg, streams)
-	}
+	return new(msPacketSplitter).split(data, streams, sampleRate)
+}
+
+func (s *msPacketSplitter) split(data []byte, streams, sampleRate int) ([][]byte, int, error) {
 	// Every stream takes at least a byte, so a count the data cannot hold
-	// ends in an error below.
-	packets := make([][]byte, 0, min(streams, len(data)))
+	// ends in an error.
+	if n := min(streams, len(data)); cap(s.packets) < n {
+		s.packets = make([][]byte, 0, n)
+	}
+	s.packets, s.buf = s.packets[:0], s.buf[:0]
+	duration, err := walkMultistreamPacket(data, streams, sampleRate, s)
+	if err != nil {
+		return nil, 0, err
+	}
+	return s.packets, duration, nil
+}
+
+// walkMultistreamPacket validates a multistream packet and returns its
+// duration. With a non-nil s it also collects the elementary packets.
+func walkMultistreamPacket(data []byte, streams, sampleRate int, s *msPacketSplitter) (int, error) {
+	if streams < 1 {
+		return 0, fmt.Errorf("%w: invalid stream count %d", ErrBadArg, streams)
+	}
 	offset := 0
 	duration := 0
 	for stream := 0; stream < streams; stream++ {
-		var packet []byte
-		var used int
+		var samples int
 		var err error
 		if stream == streams-1 {
 			if offset >= len(data) {
-				return nil, 0, fmt.Errorf("%w: missing stream %d", ErrInvalidPacket, stream)
+				return 0, fmt.Errorf("%w: missing stream %d", ErrInvalidPacket, stream)
 			}
 			// The streams decode synchronously and keep no reference, so
 			// the last stream's bytes are not copied.
-			packet = data[offset:len(data):len(data)]
-			used = len(data) - offset
-		} else {
-			packet, used, err = parseSelfDelimitedPacket(data[offset:])
-			if err != nil {
-				return nil, 0, fmt.Errorf("stream %d: %w", stream, err)
+			packet := data[offset:len(data):len(data)]
+			var info packetMetadata
+			info, err = inspectPacket(packet, sampleRate)
+			samples = info.totalSamples
+			if s != nil {
+				s.packets = append(s.packets, packet)
 			}
+		} else {
+			var h selfDelimitedHeader
+			if err = h.parse(data[offset:]); err == nil {
+				samples, err = h.duration(sampleRate)
+			}
+			if err == nil && s != nil {
+				start := len(s.buf)
+				s.buf = h.appendPacket(s.buf, data[offset:])
+				s.packets = append(s.packets, s.buf[start:len(s.buf):len(s.buf)])
+			}
+			offset += h.consumed
 		}
-		info, err := inspectPacket(packet, sampleRate)
 		if err != nil {
-			return nil, 0, fmt.Errorf("stream %d: %w", stream, err)
+			return 0, fmt.Errorf("stream %d: %w", stream, err)
 		}
 		if stream == 0 {
-			duration = info.totalSamples
-		} else if info.totalSamples != duration {
-			return nil, 0, fmt.Errorf("%w: stream %d duration %d differs from %d", ErrInvalidPacket, stream, info.totalSamples, duration)
+			duration = samples
+		} else if samples != duration {
+			return 0, fmt.Errorf("%w: stream %d duration %d differs from %d", ErrInvalidPacket, stream, samples, duration)
 		}
-		packets = append(packets, packet)
-		offset += used
 	}
-	if offset != len(data) {
-		return nil, 0, fmt.Errorf("%w: %d trailing bytes", ErrInvalidPacket, len(data)-offset)
-	}
-	return packets, duration, nil
+	return duration, nil
 }
 
 func multistreamPacketDuration(data []byte, streams, sampleRate int) (int, error) {
-	_, duration, err := splitMultistreamPackets(data, streams, sampleRate)
-	return duration, err
+	return walkMultistreamPacket(data, streams, sampleRate, nil)
 }
 
 // MultistreamPacketGetNumSamples returns a multistream packet's duration in
@@ -1205,44 +1279,59 @@ func MultistreamPacketGetNumSamples(data []byte, streams, sampleRate int) (int, 
 	return multistreamPacketDuration(data, streams, sampleRate)
 }
 
+// parseSelfDelimitedPacket returns the ordinary form of the self-delimited
+// packet data starts with, without its padding, and the bytes it takes.
 func parseSelfDelimitedPacket(data []byte) ([]byte, int, error) {
-	if len(data) < 2 {
-		return nil, 0, fmt.Errorf("%w: truncated self-delimited packet", ErrInvalidPacket)
+	var h selfDelimitedHeader
+	if err := h.parse(data); err != nil {
+		return nil, 0, err
 	}
-	toc := data[0]
-	code := int(toc & 3)
+	return h.appendPacket(nil, data), h.consumed, nil
+}
+
+// selfDelimitedHeader is the framing of a self-delimited packet (RFC 6716
+// appendix B).
+type selfDelimitedHeader struct {
+	toc      byte
+	cbr      bool // equal frame sizes, not coded one by one
+	count    int
+	sizes    [maxPacketFrames]int16
+	payload  int // offset of the first frame
+	size     int // bytes of all frames
+	consumed int // bytes of the packet, padding included
+}
+
+func (h *selfDelimitedHeader) parse(data []byte) error {
+	if len(data) < 2 {
+		return fmt.Errorf("%w: truncated self-delimited packet", ErrInvalidPacket)
+	}
+	h.toc = data[0]
 	pos := 1
 	count := 1
 	cbr := false
 	padding := 0
-	sizes := make([]int, 0, 48)
+	coded := 0 // frame sizes read so far
 
-	switch code {
+	switch h.toc & 3 {
 	case 0:
 	case 1:
 		count, cbr = 2, true
 	case 2:
 		count = 2
-		n, used, err := parseOpusFrameLength(data[pos:])
-		if err != nil {
-			return nil, 0, fmt.Errorf("%w: %v", ErrInvalidPacket, err)
-		}
-		sizes = append(sizes, n)
-		pos += used
 	case 3:
 		if pos >= len(data) {
-			return nil, 0, fmt.Errorf("%w: missing frame count", ErrInvalidPacket)
+			return fmt.Errorf("%w: missing frame count", ErrInvalidPacket)
 		}
 		ch := data[pos]
 		pos++
 		count = int(ch & 0x3F)
-		if count < 1 || count > 48 {
-			return nil, 0, fmt.Errorf("%w: invalid frame count %d", ErrInvalidPacket, count)
+		if count < 1 || count > maxPacketFrames {
+			return fmt.Errorf("%w: invalid frame count %d", ErrInvalidPacket, count)
 		}
 		if ch&0x40 != 0 {
 			for {
 				if pos >= len(data) {
-					return nil, 0, fmt.Errorf("%w: missing padding count", ErrInvalidPacket)
+					return fmt.Errorf("%w: missing padding count", ErrInvalidPacket)
 				}
 				p := int(data[pos])
 				pos++
@@ -1251,79 +1340,96 @@ func parseSelfDelimitedPacket(data []byte) ([]byte, int, error) {
 					// Check before adding so the accumulation cannot wrap a
 					// 32-bit int on a long run of 0xFF bytes.
 					if remaining < 254 || padding > remaining-254 {
-						return nil, 0, fmt.Errorf("%w: self-delimited padding exceeds input", ErrInvalidPacket)
+						return fmt.Errorf("%w: self-delimited padding exceeds input", ErrInvalidPacket)
 					}
 					padding += 254
 					continue
 				}
 				if padding > remaining || p > remaining-padding {
-					return nil, 0, fmt.Errorf("%w: self-delimited padding exceeds input", ErrInvalidPacket)
+					return fmt.Errorf("%w: self-delimited padding exceeds input", ErrInvalidPacket)
 				}
 				padding += p
 				break
 			}
 		}
 		cbr = ch&0x80 == 0
-		if !cbr {
-			for i := 0; i < count-1; i++ {
-				n, used, err := parseOpusFrameLength(data[pos:])
-				if err != nil {
-					return nil, 0, fmt.Errorf("%w: %v", ErrInvalidPacket, err)
-				}
-				sizes = append(sizes, n)
-				pos += used
+	}
+	total := 0
+	if !cbr {
+		for ; coded < count-1; coded++ {
+			n, used, err := parseOpusFrameLength(data[pos:])
+			if err != nil {
+				return fmt.Errorf("%w: %v", ErrInvalidPacket, err)
 			}
+			h.sizes[coded] = int16(n) // at most MaxFrameBytes
+			total += n
+			pos += used
 		}
 	}
 
 	last, used, err := parseOpusFrameLength(data[pos:])
 	if err != nil {
-		return nil, 0, fmt.Errorf("%w: missing self-delimited length: %v", ErrInvalidPacket, err)
+		return fmt.Errorf("%w: missing self-delimited length: %v", ErrInvalidPacket, err)
 	}
 	pos += used
-	if last > MaxFrameBytes {
-		return nil, 0, fmt.Errorf("%w: frame length %d", ErrInvalidPacket, last)
+	for ; coded < count; coded++ {
+		h.sizes[coded] = int16(last)
+		total += last
 	}
-	if cbr {
-		sizes = sizes[:0]
-		for i := 0; i < count; i++ {
-			sizes = append(sizes, last)
+	h.cbr, h.count = cbr, count
+	h.payload, h.size = pos, total
+	if padding > len(data)-pos || total > len(data)-pos-padding {
+		return fmt.Errorf("%w: self-delimited packet exceeds input", ErrInvalidPacket)
+	}
+	h.consumed = pos + total + padding
+	return nil
+}
+
+// duration is inspectPacket's totalSamples of the packet, with its errors.
+func (h *selfDelimitedHeader) duration(sampleRate int) (int, error) {
+	if sampleRate == 0 {
+		return 0, nil
+	}
+	if !isValidOpusRate(sampleRate) {
+		return 0, fmt.Errorf("%w: %w: %d", ErrBadArg, ErrUnsupportedSampleRate, sampleRate)
+	}
+	config, _, _ := framing.ParseTOC(h.toc)
+	return packetDurationSamples(config, h.count, sampleRate)
+}
+
+// appendPacket appends the ordinary packet with the frames of data, framed
+// as packOpusFrames does.
+func (h *selfDelimitedHeader) appendPacket(dst, data []byte) []byte {
+	if dst == nil {
+		dst = make([]byte, 0, h.payload+h.size)
+	}
+	toc := h.toc &^ 3
+	switch {
+	case h.count == 1:
+		dst = append(dst, toc)
+	case h.count == 2 && h.cbr:
+		dst = append(dst, toc|1)
+	case h.count == 2:
+		dst = appendOpusFrameLength(append(dst, toc|2), int(h.sizes[0]))
+	case h.cbr:
+		dst = append(dst, toc|3, byte(h.count))
+	default:
+		dst = append(dst, toc|3, 0x80|byte(h.count))
+		for _, n := range h.sizes[:h.count-1] {
+			dst = appendOpusFrameLength(dst, int(n))
 		}
-	} else {
-		sizes = append(sizes, last)
 	}
-	if len(sizes) != count {
-		return nil, 0, fmt.Errorf("%w: got %d frame sizes for %d frames", ErrInvalidPacket, len(sizes), count)
+	return append(dst, data[h.payload:h.payload+h.size]...)
+}
+
+// appendOpusFrameLength appends encodeOpusFrameLength(n) for an n of at most
+// MaxFrameBytes.
+func appendOpusFrameLength(dst []byte, n int) []byte {
+	if n < 252 {
+		return append(dst, byte(n))
 	}
-	payloadBytes := 0
-	for _, size := range sizes {
-		if size < 0 || size > MaxFrameBytes {
-			return nil, 0, fmt.Errorf("%w: invalid frame length %d", ErrInvalidPacket, size)
-		}
-		payloadBytes += size
-	}
-	if padding > len(data)-pos || payloadBytes > len(data)-pos-padding {
-		return nil, 0, fmt.Errorf("%w: self-delimited packet exceeds input", ErrInvalidPacket)
-	}
-	consumed := pos + padding + payloadBytes
-	frames := make([][]byte, count)
-	framePos := pos
-	for i, size := range sizes {
-		frames[i] = data[framePos : framePos+size]
-		framePos += size
-	}
-	vbr := !cbr
-	if count == 1 {
-		vbr = false
-	}
-	payload, canonicalCode, err := packOpusFrames(frames, vbr)
-	if err != nil {
-		return nil, 0, err
-	}
-	packet := make([]byte, 1, 1+len(payload))
-	packet[0] = toc&0xFC | byte(canonicalCode)
-	packet = append(packet, payload...)
-	return packet, consumed, nil
+	b0 := 252 + (n & 3)
+	return append(dst, byte(b0), byte((n-b0)>>2))
 }
 
 // clampMultistreamFrameSize is opus_multistream_decode_native's

@@ -5,6 +5,7 @@ import (
 
 	framing "github.com/darui3018823/opus/internal"
 	"github.com/darui3018823/opus/internal/celt"
+	"github.com/darui3018823/opus/internal/kernels"
 )
 
 // msMappingType is libopus's MappingType: how opus_multistream_encode_native
@@ -76,7 +77,10 @@ func (e *MultistreamEncoder) ModePolicy() ModePolicy {
 // ambisonics_rate_allocation, each rate at least 500 b/s. It returns the
 // rates and their sum.
 func (e *MultistreamEncoder) libopusRateAllocation(frameSize int) ([]int, int) {
-	rates := make([]int, e.streams)
+	if len(e.rates) != e.streams {
+		e.rates = make([]int, e.streams)
+	}
+	rates := e.rates
 	fs := e.sampleRate
 	if e.mappingType == msMappingAmbisonics {
 		var total int
@@ -137,16 +141,14 @@ func (e *MultistreamEncoder) libopusRateAllocation(frameSize int) ([]int, int) {
 // encodeLibopus is opus_multistream_encode_native. callerPCM holds the
 // caller's callerFrameSize samples per channel (analysis_pcm and
 // analysis_frame_size), of which the first frameSize are coded. lsbDepth
-// is the input's depth (16 for int16, 24 otherwise); analysisPCM, when not
-// nil, is the callerFrameSize-sample input the elementary encoders'
-// tonality analysis reads instead of callerPCM (the projection encoder's
-// unmixed channels).
-func (e *MultistreamEncoder) encodeLibopus(callerPCM []float64, callerFrameSize, frameSize, lsbDepth int, integerInput bool, analysisPCM []float64) ([]byte, error) {
+// is the input's depth (16 for int16, 24 otherwise). mixed, when not nil,
+// holds the frameSize samples of every channel to code, one channel after the
+// other, in place of callerPCM, which then only feeds the elementary
+// encoders' tonality analysis (the projection encoder's unmixed channels).
+func (e *MultistreamEncoder) encodeLibopus(callerPCM []float64, callerFrameSize, frameSize, lsbDepth int, integerInput bool, mixed []float32) ([]byte, error) {
 	fs := e.sampleRate
 	pcm := callerPCM[:frameSize*e.channels]
-	if analysisPCM == nil && callerFrameSize > frameSize {
-		analysisPCM = callerPCM
-	}
+	separateAnalysis := mixed != nil || callerFrameSize > frameSize
 	vbr := e.encoders[0].rateMode != celt.RateModeCBR
 	smallest := e.streams*2 - 1
 	if fs/frameSize == 10 {
@@ -205,30 +207,24 @@ func (e *MultistreamEncoder) encodeLibopus(callerPCM []float64, callerFrameSize,
 		}
 	}
 
-	out := make([]byte, 0, 1275)
+	out := e.packetBuf[:0]
 	last := e.streams - 1
 	for s, enc := range e.encoders {
 		streamChannels := enc.Channels()
 		streamPCM := e.streamScratch(s, frameSize*streamChannels)
-		var streamAnalysis []float64
-		if analysisPCM != nil {
-			streamAnalysis = e.analysisScratch(s, callerFrameSize*streamChannels)
+		left, right, err := e.streamInputs(s)
+		if err != nil {
+			return nil, err
 		}
-		for codedChannel := 0; codedChannel < streamChannels; codedChannel++ {
-			mapped := s*2 + codedChannel
-			if s >= e.coupledStreams {
-				mapped = s + e.coupledStreams
-			}
-			inputChannel := findMappedChannel(e.mapping, byte(mapped))
-			if inputChannel < 0 {
-				return nil, fmt.Errorf("%w: coded channel %d is unmapped", ErrInvalidState, mapped)
-			}
-			for i := 0; i < frameSize; i++ {
-				streamPCM[i*streamChannels+codedChannel] = pcm[i*e.channels+inputChannel]
-			}
-			for i := 0; i < len(streamAnalysis)/streamChannels; i++ {
-				streamAnalysis[i*streamChannels+codedChannel] = analysisPCM[i*e.channels+inputChannel]
-			}
+		if mixed == nil {
+			gatherPCM(streamPCM, pcm, e.channels, left, right)
+		} else {
+			e.gatherPlanes(streamPCM, mixed, frameSize, left, right)
+		}
+		var streamAnalysis []float64
+		if separateAnalysis {
+			streamAnalysis = e.analysisScratch(s, callerFrameSize*streamChannels)
+			gatherPCM(streamAnalysis, callerPCM, e.channels, left, right)
 		}
 		// Number of bytes left (+ToC); reserve one byte for the last stream
 		// and two for the others.
@@ -261,28 +257,62 @@ func (e *MultistreamEncoder) encodeLibopus(callerPCM []float64, callerFrameSize,
 		if err != nil {
 			return nil, fmt.Errorf("stream %d: %w", s, err)
 		}
-		framed, err := msRepacketize(packet, s != last, !vbr && s == last, maxDataBytes-len(out))
+		out, err = appendRepacketized(out, packet, s != last, !vbr && s == last, maxDataBytes-len(out))
 		if err != nil {
 			return nil, fmt.Errorf("stream %d: %w", s, err)
 		}
-		out = append(out, framed...)
 	}
+	e.packetBuf = out
 	if commit != nil {
 		commit()
 	}
-	return out, nil
+	return append([]byte(nil), out...), nil
 }
 
-// msRepacketize is opus_repacketizer_cat followed by
+// streamInputs returns the input channels stream codes; right is -1 for a
+// mono stream.
+func (e *MultistreamEncoder) streamInputs(stream int) (left, right int, err error) {
+	first, last := stream+e.coupledStreams, stream+e.coupledStreams
+	if stream < e.coupledStreams {
+		first, last = 2*stream, 2*stream+1
+	}
+	inputs := [2]int{-1, -1}
+	for coded := first; coded <= last; coded++ {
+		input := findMappedChannel(e.mapping, byte(coded))
+		if input < 0 {
+			return 0, 0, fmt.Errorf("%w: coded channel %d is unmapped", ErrInvalidState, coded)
+		}
+		inputs[coded-first] = input
+	}
+	return inputs[0], inputs[1], nil
+}
+
+// gatherPlanes is gatherPCM for planar input of frames samples per channel.
+func (e *MultistreamEncoder) gatherPlanes(dst []float64, planes []float32, frames, left, right int) {
+	l := planes[left*frames:][:frames]
+	if right < 0 {
+		kernels.Float32sToFloat64s(dst, l)
+		return
+	}
+	r := planes[right*frames:][:frames]
+	dst = dst[:2*len(l)]
+	for i, v := range l {
+		dst[2*i], dst[2*i+1] = float64(v), float64(r[i])
+	}
+}
+
+// appendRepacketized is opus_repacketizer_cat followed by
 // opus_repacketizer_out_range_impl over all frames of packet (no
-// extensions): the frames are reframed (dropping the packet's padding),
-// self-delimited when selfDelimited, and padded to maxLen when pad.
-func msRepacketize(packet []byte, selfDelimited, pad bool, maxLen int) ([]byte, error) {
+// extensions), appended to dst: the frames are reframed (dropping the
+// packet's padding), self-delimited when selfDelimited, and padded to maxLen
+// when pad.
+func appendRepacketized(dst, packet []byte, selfDelimited, pad bool, maxLen int) ([]byte, error) {
 	if _, err := inspectPacket(packet, SampleRate48kHz); err != nil {
 		return nil, err
 	}
 	toc := packet[0] & 0xfc
-	frames, err := splitOpusFrames(packet[1:], int(packet[0]&3))
+	var frameBuf [maxPacketFrames][]byte
+	frames, err := splitOpusFramesInto(frameBuf[:0], packet[1:], int(packet[0]&3))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPacket, err)
 	}
@@ -293,92 +323,84 @@ func msRepacketize(packet []byte, selfDelimited, pad bool, maxLen int) ([]byte, 
 		}
 		return 1
 	}
-	appendSize := func(b []byte, n int) []byte {
-		l, _ := encodeOpusFrameLength(n)
-		return append(b, l...)
+	lastLen := len(frames[count-1])
+	vbr := false
+	payload := 0
+	sizes := 0 // bytes of the sizes of all frames but the last
+	for i, f := range frames {
+		vbr = vbr || len(f) != len(frames[0])
+		payload += len(f)
+		if i < count-1 {
+			sizes += sizeLen(len(f))
+		}
 	}
-	totSize := 0
+	delimiter := 0
 	if selfDelimited {
-		totSize = sizeLen(len(frames[count-1]))
+		delimiter = sizeLen(lastLen)
 	}
-	var head []byte
-	switch count {
-	case 1:
-		totSize += len(frames[0]) + 1
-		head = []byte{toc}
-	case 2:
-		if len(frames[1]) == len(frames[0]) {
-			totSize += 2*len(frames[0]) + 1
-			head = []byte{toc | 1}
-		} else {
-			totSize += len(frames[0]) + len(frames[1]) + 2 + sizeLen(len(frames[0])) - 1
-			head = appendSize([]byte{toc | 2}, len(frames[0]))
-		}
+
+	totSize := delimiter + 1 + payload
+	if count == 2 && vbr {
+		totSize += sizes
 	}
-	if count > 2 || (pad && totSize < maxLen) {
-		// Code 3: restart for the padding case.
-		totSize = 0
-		if selfDelimited {
-			totSize = sizeLen(len(frames[count-1]))
-		}
-		vbr := false
-		for i := 1; i < count; i++ {
-			vbr = vbr || len(frames[i]) != len(frames[0])
-		}
+	switch {
+	case count > 2 || (pad && totSize < maxLen):
+		// Code 3.
+		totSize = delimiter + 2 + payload
+		flags := byte(count)
 		if vbr {
-			totSize += 2
-			for i := 0; i < count-1; i++ {
-				totSize += sizeLen(len(frames[i])) + len(frames[i])
-			}
-			totSize += len(frames[count-1])
-			head = []byte{toc | 3, byte(count) | 0x80}
-		} else {
-			totSize += count*len(frames[0]) + 2
-			head = []byte{toc | 3, byte(count)}
+			totSize += sizes
+			flags |= 0x80
+		}
+		if totSize > maxLen {
+			return nil, ErrBufferTooSmall
 		}
 		padAmount := 0
 		if pad {
 			padAmount = maxLen - totSize
 		}
 		if padAmount != 0 {
-			head[1] |= 0x40
+			flags |= 0x40
+		}
+		dst = append(dst, toc|3, flags)
+		if padAmount != 0 {
 			nb255 := (padAmount - 1) / 255
 			for i := 0; i < nb255; i++ {
-				head = append(head, 255)
+				dst = append(dst, 255)
 			}
-			head = append(head, byte(padAmount-255*nb255-1))
-			totSize += padAmount
+			dst = append(dst, byte(padAmount-255*nb255-1))
+			padAmount -= nb255 + 1
 		}
 		if vbr {
-			for i := 0; i < count-1; i++ {
-				head = appendSize(head, len(frames[i]))
+			for _, f := range frames[:count-1] {
+				dst = appendOpusFrameLength(dst, len(f))
 			}
 		}
-		if totSize > maxLen {
-			return nil, ErrBufferTooSmall
-		}
-		out := head
 		if selfDelimited {
-			out = appendSize(out, len(frames[count-1]))
+			dst = appendOpusFrameLength(dst, lastLen)
 		}
 		for _, f := range frames {
-			out = append(out, f...)
+			dst = append(dst, f...)
 		}
 		// Without extensions the padding is filled with zeros.
-		for len(out) < totSize {
-			out = append(out, 0)
+		for ; padAmount > 0; padAmount-- {
+			dst = append(dst, 0)
 		}
-		return out, nil
-	}
-	if totSize > maxLen {
+		return dst, nil
+	case totSize > maxLen:
 		return nil, ErrBufferTooSmall
+	case count == 1:
+		dst = append(dst, toc)
+	case !vbr:
+		dst = append(dst, toc|1)
+	default:
+		dst = appendOpusFrameLength(append(dst, toc|2), len(frames[0]))
 	}
-	out := head
 	if selfDelimited {
-		out = appendSize(out, len(frames[count-1]))
+		dst = appendOpusFrameLength(dst, lastLen)
 	}
 	for _, f := range frames {
-		out = append(out, f...)
+		dst = append(dst, f...)
 	}
-	return out, nil
+	return dst, nil
 }

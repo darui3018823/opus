@@ -150,6 +150,7 @@ func frameTracesEnabled() bool { return frameTraceUsers.Load() > 0 }
 // coarseScratch holds the range coder snapshots and the intra-pass energies
 // of quantCoarseEnergy's intra/inter decision, reused across frames.
 type coarseScratch struct {
+	passes                   [2]coarsePass
 	encStart, encIntra       entcode.Encoder
 	oldEBandsIntra, errIntra []float64
 }

@@ -124,6 +124,112 @@ func quantCoarseEnergyImpl(enc *entcode.Encoder, start, end int, eBands, oldEBan
 	return badness
 }
 
+// eProbSizes has the frequencies of eProbTables' models.
+var eProbSizes = func() (t [4][2][21]entcode.LaplaceSizes) {
+	for lm := range t {
+		for intra := range t[lm] {
+			for b := range t[lm][intra] {
+				t[lm][intra][b] = eProbTables[lm][intra][b].Sizes()
+			}
+		}
+	}
+	return
+}()
+
+// coarsePass is the outcome of quant_coarse_energy_impl for one of the two
+// predictors, with the values of all channels of a band next to each other.
+type coarsePass struct {
+	tell     entcode.Counter
+	qi       [2 * MaxBands]int32
+	old, err [2 * MaxBands]float32
+}
+
+// coarseEnergyPasses runs quant_coarse_energy_impl without writing the
+// symbols, for the inter predictor (0) and the intra predictor (1). Side by
+// side, their chains of dependent operations overlap. It returns false if the bits are so scarce, or a value
+// so unusual, that quantCoarseEnergyImpl has to handle the frame. Otherwise
+// every residual is coded as it is and the badness is zero.
+func coarseEnergyPasses(passes *[2]coarsePass, start, end int, eBands, oldEBands []float64,
+	budget, C, lm int, maxDecay float32, nbEBands int) bool {
+	coef := [2]float32{float32(predCoef[lm]), 0}
+	beta := [2]float32{float32(betaCoef[lm]), float32(betaIntra)}
+	var prev [2][2]float32
+	k := 0
+	for i := start; i < end; i++ {
+		// Up to this many bits spent, nothing is limited.
+		limit := budget - 3*C*(end-i) - 30
+		for c := range C {
+			idx := i + c*nbEBands
+			x := float32(eBands[idx])
+			old := float32(oldEBands[idx])
+			oldE := max(old, -9)
+			decayBound := max(old, -28) - maxDecay
+			for p := range passes {
+				pass := &passes[p]
+				predicted := float32(coef[p] * oldE)
+				before := prev[p][c]
+				f := float32(x-predicted) - before
+				v := float32(0.5) + f
+				if !(v > -1000 && v < 1000) {
+					return false
+				}
+				// floor(v): zero or at least 2^-26, v+1024 is exact.
+				qi := int(int32(float64(v)+1024)) - 1024
+				if qi < 0 && x < decayBound {
+					qi = min(qi+int(decayBound-x), 0)
+				}
+				size := eProbSizes[lm][p][i][min(iabs(qi), len(entcode.LaplaceSizes{})-1)]
+				if pass.tell.ECTell() > limit || size == 0 {
+					return false
+				}
+				pass.tell.Laplace(size, qi == 0)
+				q := float32(qi)
+				pass.qi[k] = int32(qi)
+				pass.err[k] = f - q
+				pass.old[k] = float32(predicted+before) + q
+				prev[p][c] = float32(before+q) - float32(beta[p]*q)
+			}
+			k++
+		}
+	}
+	return true
+}
+
+// coarseEnergyFast is quantCoarseEnergy's choice between the predictors for
+// frames with enough bits for coarseEnergyPasses. When it returns false it has changed nothing.
+func (e *Encoder) coarseEnergyFast(enc *entcode.Encoder, start, end int, eBands, oldEBands []float64,
+	budget int, errOut []float64, C, lm int, maxDecay float32, intraBias int32, nbEBands int) (coded, intra bool) {
+	if e.lfe || end > min(NumBands48000, MaxBands) || enc.ECTell()+3 > budget {
+		return false, false
+	}
+	passes := &e.coarse.passes
+	for p := range passes {
+		passes[p].tell = enc.Counter()
+		passes[p].tell.BitLogp(p == 1, 3)
+	}
+	if !coarseEnergyPasses(passes, start, end, eBands, oldEBands, budget, C, lm, maxDecay, nbEBands) {
+		return false, false
+	}
+	best := 0
+	if int32(passes[0].tell.TellFrac())+intraBias > int32(passes[1].tell.TellFrac()) {
+		best = 1
+	}
+	pass := &passes[best]
+	enc.EncodeBitLogp(best == 1, 3)
+	k := 0
+	for i := start; i < end; i++ {
+		for c := range C {
+			idx := i + c*nbEBands
+			qi := int(pass.qi[k])
+			enc.EncodeLaplaceTable(&qi, &eProbTables[lm][best][i])
+			errOut[idx] = float64(pass.err[k])
+			oldEBands[idx] = float64(pass.old[k])
+			k++
+		}
+	}
+	return true, best == 1
+}
+
 // quantCoarseEnergy mirrors quant_coarse_energy: the intra decision from the
 // delayed-intra distortion follower, the optional two-pass intra/inter
 // comparison (complexity >= 4) and the follower update. eBands is bandLogE
@@ -152,39 +258,18 @@ func (e *Encoder) quantCoarseEnergy(enc *entcode.Encoder, start, end, effEnd int
 	if e.lfe {
 		maxDecay = 3
 	}
-	encStart := enc.CloneInto(&e.coarse.encStart)
-
-	oldEBandsIntra := growFloat64(e.coarse.oldEBandsIntra, len(oldEBands))
-	e.coarse.oldEBandsIntra = oldEBandsIntra
-	copy(oldEBandsIntra, oldEBands)
-	errIntra := growFloat64(e.coarse.errIntra, len(errOut))
-	e.coarse.errIntra = errIntra
-	clear(errIntra)
-
-	badness1 := 0
-	if twoPass || intra {
-		badness1 = quantCoarseEnergyImpl(enc, start, end, eBands, oldEBandsIntra, budget, tell,
-			&eProbTables[lm][1], errIntra, C, lm, true, maxDecay, nbEBands, e.lfe)
-	}
-
-	if !intra {
-		tellIntra := int32(enc.TellFrac())
-		encIntra := enc.CloneInto(&e.coarse.encIntra)
-		enc.Restore(encStart)
-		interIdx := 0
-		badness2 := quantCoarseEnergyImpl(enc, start, end, eBands, oldEBands, budget, tell,
-			&eProbTables[lm][interIdx], errOut, C, lm, false, maxDecay, nbEBands, e.lfe)
-		if twoPass && (badness1 < badness2 || (badness1 == badness2 && int32(enc.TellFrac())+intraBias > tellIntra)) {
-			enc.Restore(encIntra)
-			// OPUS_COPY(..., C*m->nbEBands): the channel-major arrays have an
-			// nbEBands stride, so the second channel sits past C*end.
-			copy(oldEBands, oldEBandsIntra)
-			copy(errOut, errIntra)
-			intra = true
+	switch {
+	case intra:
+		quantCoarseEnergyImpl(enc, start, end, eBands, oldEBands, budget, tell,
+			&eProbTables[lm][1], errOut, C, lm, true, maxDecay, nbEBands, e.lfe)
+	case !twoPass:
+		quantCoarseEnergyImpl(enc, start, end, eBands, oldEBands, budget, tell,
+			&eProbTables[lm][0], errOut, C, lm, false, maxDecay, nbEBands, e.lfe)
+	default:
+		var coded bool
+		if coded, intra = e.coarseEnergyFast(enc, start, end, eBands, oldEBands, budget, errOut, C, lm, maxDecay, intraBias, nbEBands); !coded {
+			intra = e.coarseEnergySlow(enc, start, end, eBands, oldEBands, budget, tell, errOut, C, lm, maxDecay, intraBias, nbEBands)
 		}
-	} else {
-		copy(oldEBands, oldEBandsIntra)
-		copy(errOut, errIntra)
 	}
 
 	if intra {
@@ -194,6 +279,35 @@ func (e *Encoder) quantCoarseEnergy(enc *entcode.Encoder, start, end, effEnd int
 		e.delayedIntra = float32(float32(pc*pc)*e.delayedIntra) + newDistortion
 	}
 	return intra
+}
+
+// coarseEnergySlow is the general choice between the predictors: it codes the
+// frame with both and keeps the better one. It returns whether that is intra.
+func (e *Encoder) coarseEnergySlow(enc *entcode.Encoder, start, end int, eBands, oldEBands []float64,
+	budget, tell int, errOut []float64, C, lm int, maxDecay float32, intraBias int32, nbEBands int) bool {
+	encStart := enc.CloneInto(&e.coarse.encStart)
+	oldEBandsIntra := growFloat64(e.coarse.oldEBandsIntra, len(oldEBands))
+	e.coarse.oldEBandsIntra = oldEBandsIntra
+	copy(oldEBandsIntra, oldEBands)
+	errIntra := growFloat64(e.coarse.errIntra, len(errOut))
+	e.coarse.errIntra = errIntra
+	clear(errIntra)
+	badness1 := quantCoarseEnergyImpl(enc, start, end, eBands, oldEBandsIntra, budget, tell,
+		&eProbTables[lm][1], errIntra, C, lm, true, maxDecay, nbEBands, e.lfe)
+	tellIntra := int32(enc.TellFrac())
+	encIntra := enc.CloneInto(&e.coarse.encIntra)
+	enc.Restore(encStart)
+	badness2 := quantCoarseEnergyImpl(enc, start, end, eBands, oldEBands, budget, tell,
+		&eProbTables[lm][0], errOut, C, lm, false, maxDecay, nbEBands, e.lfe)
+	if badness1 < badness2 || (badness1 == badness2 && int32(enc.TellFrac())+intraBias > tellIntra) {
+		enc.Restore(encIntra)
+		// OPUS_COPY(..., C*m->nbEBands): the channel-major arrays have an
+		// nbEBands stride, so the second channel sits past C*end.
+		copy(oldEBands, oldEBandsIntra)
+		copy(errOut, errIntra)
+		return true
+	}
+	return false
 }
 
 // quantFineEnergy mirrors quant_fine_energy (prev_quant == NULL).

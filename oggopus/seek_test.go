@@ -507,7 +507,9 @@ func TestReaderSeekPCMNonzeroInitialGranule(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		totalPlayable := int64(packets * 960)
+		// RFC 7845 section 4.5: the initial offset does not consume pre-skip,
+		// so the playable length is decoded samples minus the full pre-skip.
+		totalPlayable := int64(packets*960) - 312
 		if err := r.SeekPCM(totalPlayable + 1); !errors.Is(err, ErrSeekOutOfRange) {
 			t.Fatalf("SeekPCM(%d) = %v, want ErrSeekOutOfRange", totalPlayable+1, err)
 		}
@@ -539,33 +541,87 @@ func TestReaderSeekPCMNonzeroInitialGranule(t *testing.T) {
 		}
 	})
 
-	t.Run("OffsetPartiallyConsumesPreSkip", func(t *testing.T) {
+	t.Run("OffsetPreservesFullPreSkip", func(t *testing.T) {
 		var buf bytes.Buffer
 		w, err := NewWriter(&buf, 2, Head{Version: 1, Channels: 1, PreSkip: 1200}, Tags{Vendor: "live"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		pkt := []byte{0xf8, 0x01, 0x02}
-		// Initial offset = 600 (granule 1560 for 960-sample packet); remaining pre-skip = 600, playable = 360.
-		if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: 1560, EOS: true}); err != nil {
+		// Initial offset = 600; two 960-sample packets end at granule 2520.
+		// The full 1200-sample pre-skip is discarded, leaving 720 playable.
+		if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: 1560}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: 2520, EOS: true}); err != nil {
 			t.Fatal(err)
 		}
 		r, err := NewReader(bytes.NewReader(buf.Bytes()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r.SeekPCM(361); !errors.Is(err, ErrSeekOutOfRange) {
-			t.Fatalf("SeekPCM(361) = %v, want ErrSeekOutOfRange", err)
+		if err := r.SeekPCM(721); !errors.Is(err, ErrSeekOutOfRange) {
+			t.Fatalf("SeekPCM(721) = %v, want ErrSeekOutOfRange", err)
 		}
 		if err := r.SeekPCM(100); err != nil {
+			t.Fatal(err)
+		}
+		var playable int
+		var discards []int
+		for {
+			p, err := r.NextPacket()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			discards = append(discards, p.DiscardStart)
+			playable += p.Duration48k - p.DiscardStart - p.DiscardEnd
+		}
+		if playable != 620 {
+			t.Fatalf("SeekPCM(100): playable=%d, want 620", playable)
+		}
+		if len(discards) != 2 || discards[0] != 960 || discards[1] != 340 {
+			t.Fatalf("SeekPCM(100): discards=%v, want [960 340]", discards)
+		}
+	})
+
+	t.Run("PreSkipLongerThanDecodedOnEOSPage", func(t *testing.T) {
+		var buf bytes.Buffer
+		w, err := NewWriter(&buf, 3, Head{Version: 1, Channels: 1, PreSkip: 1200}, Tags{Vendor: "live"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt := []byte{0xf8, 0x01, 0x02}
+		if err := w.WritePacket(pkt, PacketWriteOptions{GranulePosition: 1560, EOS: true}); err != nil {
+			t.Fatal(err)
+		}
+		data := append([]byte(nil), buf.Bytes()...)
+		r, err := NewReader(bytes.NewReader(data))
+		if err != nil {
 			t.Fatal(err)
 		}
 		p, err := r.NextPacket()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := p.Duration48k - p.DiscardStart - p.DiscardEnd; got != 260 {
-			t.Fatalf("SeekPCM(100): playable=%d, want 260 (discardStart=%d)", got, p.DiscardStart)
+		if p.DiscardStart != p.Duration48k || p.DiscardEnd != 0 {
+			t.Fatalf("packet timing = duration %d start %d end %d", p.Duration48k, p.DiscardStart, p.DiscardEnd)
+		}
+		if _, err := r.NextPacket(); !errors.Is(err, io.EOF) {
+			t.Fatalf("after only packet: %v, want EOF", err)
+		}
+
+		r, err = NewReader(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.SeekPCM(0); err != nil {
+			t.Fatalf("SeekPCM(0) with zero playable samples: %v", err)
+		}
+		if _, err := r.NextPacket(); !errors.Is(err, io.EOF) {
+			t.Fatalf("NextPacket after SeekPCM(0): %v, want EOF", err)
 		}
 	})
 }

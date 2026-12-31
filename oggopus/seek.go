@@ -54,6 +54,9 @@ func (r *Reader) SeekPCM(sample int64) (err error) {
 		r.haveLinkStart = true
 	}
 	playable := r.linkFinalGranule - r.linkStartGranule
+	if playable < 0 {
+		playable = 0
+	}
 	if sample < 0 || sample > playable {
 		return fmt.Errorf("%w: sample %d outside [0,%d]", ErrSeekOutOfRange, sample, playable)
 	}
@@ -113,7 +116,8 @@ func (r *Reader) SeekPCM(sample int64) (err error) {
 
 // findLogicalStreamStart determines the granule position of playable sample 0
 // for the current link, accounting for any non-zero initial granule offset
-// (RFC 7845 section 4.2) as well as PreSkip.
+// (RFC 7845 section 4.5) as well as PreSkip. The initial offset shifts the
+// timestamp without consuming any pre-skip samples.
 func (r *Reader) findLogicalStreamStart() (int64, error) {
 	if _, err := r.seeker.Seek(r.audioOffset, io.SeekStart); err != nil {
 		return 0, err
@@ -131,7 +135,7 @@ func (r *Reader) findLogicalStreamStart() (int64, error) {
 					return 0, fmt.Errorf("%w: got %d, want %d", ErrSerial, packets.serial, r.Serial())
 				}
 				if packets.haveSkippedGranule {
-					return max(packets.skippedGranule, int64(r.Head.PreSkip)), nil
+					return packets.skippedGranule + int64(r.Head.PreSkip), nil
 				}
 				return int64(r.Head.PreSkip), nil
 			}
@@ -158,7 +162,7 @@ func (r *Reader) findLogicalStreamStart() (int64, error) {
 		return int64(r.Head.PreSkip), nil
 	}
 	if packets.haveSkippedGranule {
-		return max(packets.skippedGranule, int64(r.Head.PreSkip)), nil
+		return packets.skippedGranule + int64(r.Head.PreSkip), nil
 	}
 	if last.GranulePosition < 0 {
 		return 0, fmt.Errorf("%w: completed audio page has no granule position", ErrInvalidOpusStream)
@@ -167,7 +171,7 @@ func (r *Reader) findLogicalStreamStart() (int64, error) {
 	if last.GranulePosition >= pageDuration {
 		firstPageStart = last.GranulePosition - pageDuration
 	}
-	return max(firstPageStart, int64(r.Head.PreSkip)), nil
+	return firstPageStart + int64(r.Head.PreSkip), nil
 }
 
 func findLogicalStreamEnd(rs io.ReadSeeker, start, end int64, serial uint32) (int64, int64, error) {

@@ -263,10 +263,6 @@ func (r *Reader) readAudioPage() error {
 		r.previousPageGranule = r.packets.skippedGranule
 		r.haveAudioGranule = true
 		r.packets.haveSkippedGranule = false
-		if r.previousPageGranule > 0 && r.preSkipRemaining > 0 {
-			alreadySkipped := min(int64(r.preSkipRemaining), r.previousPageGranule)
-			r.preSkipRemaining -= int(alreadySkipped)
-		}
 	}
 
 	naturalEnd := pageDuration
@@ -296,12 +292,10 @@ func (r *Reader) readAudioPage() error {
 		pageStart = granule - pageDuration
 	}
 	if !hadAudioGranule && !r.haveLinkStart && !r.seekDiscardActive {
-		r.linkStartGranule = max(pageStart, int64(r.Head.PreSkip))
+		// RFC 7845 section 4.5: a nonzero initial granule position shifts
+		// the PCM timeline but does not consume any of the pre-skip.
+		r.linkStartGranule = pageStart + int64(r.Head.PreSkip)
 		r.haveLinkStart = true
-	}
-	if !r.haveAudioGranule && pageStart > 0 && r.preSkipRemaining > 0 {
-		alreadySkipped := min(int64(r.preSkipRemaining), pageStart)
-		r.preSkipRemaining -= int(alreadySkipped)
 	}
 
 	for i := range pagePackets {

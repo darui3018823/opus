@@ -32,7 +32,9 @@ func Exp2(x float32) (float32, bool) {
 	// Biased by 128 the argument is positive, so the conversion truncates
 	// downwards and r is in [0, 1/64).
 	x64 := float64(x) + 128
-	k := uint(x64 * 64)
+	// The index is below 15872, so uint32 keeps the conversion on the
+	// 32-bit lowering that has no out-of-range FMA correction path.
+	k := uint32(x64 * 64)
 	r := x64 - float64(float64(k)*(1.0/64))
 	p := exp2C4 + float64(r*exp2C5)
 	p = exp2C3 + float64(r*p)

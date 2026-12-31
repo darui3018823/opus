@@ -1,6 +1,7 @@
 package opus
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -1119,14 +1120,17 @@ func (e *Encoder) encodeDecidedFrameCore(pcm []float64, frameSize, nFrames, maxD
 		if e.libopusModePolicy {
 			celtMax = maxDataBytes - 1
 		}
-		compressed, err := e.encodeOneCELTFrameMax(celtPCM, celtMax)
+		compressed, err := e.encodeOneCELTFrameShared(celtPCM, celtMax)
 		if err != nil {
 			return nil, err
 		}
 		e.prevMode = framing.ModeCELTOnly
 		e.prevStreamChannels = streamChannels
 		e.lastFinalRange = e.celtEncoder.FinalRange()
-		return append([]byte{toc}, compressed...), nil
+		packet := make([]byte, 1+len(compressed))
+		packet[0] = toc
+		copy(packet[1:], compressed)
+		return packet, nil
 	}
 
 	// Encode each 20 ms chunk continuously (the resampler and CELT encoder keep
@@ -2351,12 +2355,14 @@ func celtEncoderIndex(frameSize int) int {
 // encodeOneCELTFrame resamples one 20 ms PCM chunk (if needed) and encodes it
 // into a single CELT frame payload (no TOC byte).
 func (e *Encoder) encodeOneCELTFrame(pcm []float64) ([]byte, error) {
-	return e.encodeOneCELTFrameMax(pcm, 0)
+	frame, err := e.encodeOneCELTFrameShared(pcm, 0)
+	return bytes.Clone(frame), err
 }
 
-// encodeOneCELTFrameMax is encodeOneCELTFrame with nb_compr_bytes bounded by
-// maxBytes when maxBytes > 0 (opus_encode_frame_native's max_data_bytes - 1).
-func (e *Encoder) encodeOneCELTFrameMax(pcm []float64, maxBytes int) ([]byte, error) {
+// encodeOneCELTFrameShared is encodeOneCELTFrame with nb_compr_bytes bounded
+// by maxBytes when maxBytes > 0 (opus_encode_frame_native's max_data_bytes -
+// 1). The next CELT frame overwrites the result.
+func (e *Encoder) encodeOneCELTFrameShared(pcm []float64, maxBytes int) ([]byte, error) {
 	streamChannels := e.celtStreamChannels()
 	e.celtEncoder.SetStreamChannels(streamChannels)
 	if width := celtOnlyStereoWidthQ14(e.celtEquivRate(streamChannels)); e.stereoWidthFades(width) {
@@ -2373,7 +2379,7 @@ func (e *Encoder) encodeOneCELTFrameMax(pcm []float64, maxBytes int) ([]byte, er
 	var compressed []byte
 	var err error
 	if maxBytes > 0 {
-		compressed, err = e.celtEncoder.EncodeMax(celtInput, maxBytes)
+		compressed, err = e.celtEncoder.EncodeMaxShared(celtInput, maxBytes)
 	} else {
 		compressed, err = e.celtEncoder.Encode(celtInput)
 	}

@@ -3390,6 +3390,10 @@ type Decoder struct {
 	// pcmScratch backs the PCM a packet decode returns internally, reused
 	// between calls (the float APIs copy their result out).
 	pcmScratch []float32
+
+	// spare is the decoder DecodeFEC works on before its state is committed
+	// (stage), kept between calls. It holds no state of its own.
+	spare *Decoder
 	// direct16 is set during Decode if a SILK frame that needs no processing
 	// in float may go straight to the caller's buffer; direct16Len is then the
 	// number of values written.
@@ -5226,10 +5230,11 @@ func (d *Decoder) DecodePLC(pcm []int16, frameSize int) (int, error) {
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodePLCFloat32(frameSize)
+	floatPCM, err := d.concealPacket(frameSize, d.pcmScratch)
 	if err != nil {
 		return 0, err
 	}
+	d.pcmScratch = floatPCM
 	float32ToInt16(pcm[:required], floatPCM)
 	return frameSize, nil
 }
@@ -5244,10 +5249,11 @@ func (d *Decoder) DecodePLC24(pcm []int32, frameSize int) (int, error) {
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodePLCFloat32(frameSize)
+	floatPCM, err := d.concealPacket(frameSize, d.pcmScratch)
 	if err != nil {
 		return 0, err
 	}
+	d.pcmScratch = floatPCM
 	float32ToInt24(pcm[:required], floatPCM)
 	return frameSize, nil
 }
@@ -5265,10 +5271,15 @@ func (d *Decoder) DecodePLCFloat(frameSize int) ([]float64, error) {
 // DecodePLCFloat32 performs packet-loss concealment and returns interleaved
 // float32 PCM. frameSize follows DecodePLC semantics.
 func (d *Decoder) DecodePLCFloat32(frameSize int) ([]float32, error) {
+	return d.concealPacket(frameSize, nil)
+}
+
+// concealPacket is DecodePLCFloat32 into buf if that is large enough.
+func (d *Decoder) concealPacket(frameSize int, buf []float32) ([]float32, error) {
 	if err := d.validatePLCState(frameSize); err != nil {
 		return nil, err
 	}
-	pcm, err := d.decodePLCFloat(frameSize)
+	pcm, err := d.decodePLCInto(buf, frameSize)
 	if err != nil {
 		return nil, err
 	}
@@ -5313,13 +5324,23 @@ func (d *Decoder) validatePLCState(frameSize int) error {
 }
 
 func (d *Decoder) decodePLCFloat(frameSize int) ([]float32, error) {
+	return d.decodePLCInto(nil, frameSize)
+}
+
+// decodePLCInto is decodePLCFloat into buf if that is large enough.
+func (d *Decoder) decodePLCInto(buf []float32, frameSize int) ([]float32, error) {
+	if cap(buf) < frameSize*d.channels {
+		buf = make([]float32, frameSize*d.channels)
+	}
+	out := buf[:0]
 	lossMode := d.previousLossMode()
 	if lossMode == -1 {
-		return make([]float32, frameSize*d.channels), nil
+		out = buf[:frameSize*d.channels]
+		clear(out)
+		return out, nil
 	}
 
 	if lossMode == framing.ModeCELTOnly {
-		out := make([]float32, 0, frameSize*d.channels)
 		for remaining := frameSize; remaining > 0; {
 			chunk := lossDecodeChunk(min(remaining, d.plcFrameSize), d.sampleRate, lossMode)
 			frame, err := d.decodeCELTPLCFrame(chunk, false)
@@ -5352,7 +5373,6 @@ func (d *Decoder) decodePLCFloat(frameSize int) ([]float32, error) {
 		return nil, fmt.Errorf("%w: SILK decoder for %d kHz and %d channels", ErrInvalidState, rateKHz, d.lossChannels)
 	}
 	d.syncSILKPrimary(ri, ci)
-	out := make([]float32, 0, frameSize*d.channels)
 	for remaining := frameSize; remaining > 0; {
 		chunk := lossDecodeChunk(min(remaining, d.plcFrameSize), d.sampleRate, lossMode)
 		decodeSamples := chunk
@@ -5524,7 +5544,7 @@ func (d *Decoder) DecodeFECWithDuration(data []byte, pcm []int16, frameSize int)
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodeFECFloat32(data, frameSize)
+	floatPCM, err := d.recoverPacket(data, frameSize, true)
 	if err != nil {
 		return 0, err
 	}
@@ -5543,7 +5563,7 @@ func (d *Decoder) DecodeFEC24(data []byte, pcm []int32, frameSize int) (int, err
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodeFECFloat32(data, frameSize)
+	floatPCM, err := d.recoverPacket(data, frameSize, true)
 	if err != nil {
 		return 0, err
 	}
@@ -5564,29 +5584,42 @@ func (d *Decoder) DecodeFECFloat(data []byte, frameSize int) ([]float64, error) 
 
 // DecodeFECFloat32 is DecodeFECFloat with float32 output.
 func (d *Decoder) DecodeFECFloat32(data []byte, frameSize int) ([]float32, error) {
+	return d.recoverPacket(data, frameSize, false)
+}
+
+// recoverPacket is DecodeFECFloat32. With scratch set the result is only valid
+// until the next call on d.
+func (d *Decoder) recoverPacket(data []byte, frameSize int, scratch bool) ([]float32, error) {
 	if len(data) == 0 {
 		return d.DecodePLCFloat32(frameSize)
 	}
 	if err := d.validateFECState(data, frameSize); err != nil {
 		return nil, err
 	}
-	staged, err := d.cloneState()
+	staged, err := d.stage()
 	if err != nil {
 		return nil, err
 	}
-	pcm, err := staged.decodeFECStaged(data, frameSize)
+	var buf []float32
+	if scratch {
+		buf = staged.pcmScratch
+	}
+	pcm, err := staged.decodeFECStaged(data, frameSize, buf)
+	if scratch && err == nil {
+		staged.pcmScratch = pcm
+	}
+	d.finishStage(staged, err == nil)
 	if err != nil {
 		return nil, err
 	}
-	*d = *staged
 	return pcm, nil
 }
 
 // decodeFECStaged is DecodeFECFloat32 on a decoder that is already a staged
 // copy (cloneState): it advances d in place, so the caller commits d only
 // when every step succeeds. data must have passed validateFECState.
-func (d *Decoder) decodeFECStaged(data []byte, frameSize int) ([]float32, error) {
-	pcm, finalRange, err := d.decodeFECFloat(data, frameSize)
+func (d *Decoder) decodeFECStaged(data []byte, frameSize int, buf []float32) ([]float32, error) {
+	pcm, finalRange, err := d.decodeFECInto(buf, data, frameSize)
 	if err != nil {
 		return nil, err
 	}
@@ -5596,13 +5629,15 @@ func (d *Decoder) decodeFECStaged(data []byte, frameSize int) ([]float32, error)
 	return pcm, nil
 }
 
-func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32, error) {
+// decodeFECInto decodes recovery data into buf if that is large enough.
+func (d *Decoder) decodeFECInto(buf []float32, data []byte, frameSize int) ([]float32, uint32, error) {
 	info, err := inspectPacket(data, d.sampleRate)
 	if err != nil {
 		return nil, 0, err
 	}
 	config, _, countCode := framing.ParseTOC(data[0])
-	frames, err := splitOpusFrames(data[1:], countCode)
+	var frameBuf [maxPacketFrames][]byte
+	frames, err := splitOpusFramesInto(frameBuf[:0], data[1:], countCode)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: %v", ErrInvalidPacket, err)
 	}
@@ -5612,10 +5647,13 @@ func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32,
 	// predecessor, or a loss shorter than one packet frame is all-PLC.
 	packetFrameSize := info.samplesPerFrame
 	if frameSize < packetFrameSize || info.mode == ModeCELTOnly || d.previousPacketMode() == framing.ModeCELTOnly {
-		pcm, err := d.decodePLCFloat(frameSize)
+		pcm, err := d.decodePLCInto(buf, frameSize)
 		return pcm, 0, err
 	}
-	out := make([]float32, 0, frameSize*d.channels)
+	if cap(buf) < frameSize*d.channels {
+		buf = make([]float32, frameSize*d.channels)
+	}
+	out := buf[:0]
 	if prefix := frameSize - packetFrameSize; prefix > 0 {
 		plc, err := d.decodePLCFloat(prefix)
 		if err != nil {
@@ -5783,67 +5821,89 @@ func (d *Decoder) cloneState() (*Decoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	clone.frameSize = d.frameSize
-	clone.internalFrameSize = d.internalFrameSize
-	clone.prevMode = d.prevMode
-	clone.prevRedundancy = d.prevRedundancy
-	clone.lastPacketDuration = d.lastPacketDuration
-	clone.lastPacketConfig = d.lastPacketConfig
-	clone.lastPacketChannels = d.lastPacketChannels
-	clone.lossConfig = d.lossConfig
-	clone.plcFrameSize = d.plcFrameSize
-	clone.softclipMem = d.softclipMem
-	clone.lossChannels = d.lossChannels
-	clone.lastFinalRange = d.lastFinalRange
-	clone.lastPitch = d.lastPitch
-	clone.silkPitch48 = d.silkPitch48
-	clone.gainQ8 = d.gainQ8
-	clone.phaseInversionDisabled = d.phaseInversionDisabled
-	clone.prevSilkInternalCh = d.prevSilkInternalCh
-	clone.silkRSInKHz = d.silkRSInKHz
-	clone.silkSMid = d.silkSMid
-	clone.silkActiveRi = d.silkActiveRi
-	clone.silkStereoDec = nil
+	if err := d.copyStateTo(clone); err != nil {
+		return nil, err
+	}
+	return clone, nil
+}
 
-	clone.celtDecoderHook = d.celtDecoderHook
+// stage returns a copy of d for work that must not change d if it fails. The
+// copy is the decoder that finishStage kept from the last such call, if any.
+func (d *Decoder) stage() (*Decoder, error) {
+	staged := d.spare
+	if staged == nil {
+		return d.cloneState()
+	}
+	d.spare = nil
+	if err := d.copyStateTo(staged); err != nil {
+		return nil, err
+	}
+	return staged, nil
+}
+
+// finishStage ends the use of a decoder from stage, which becomes the state of
+// d if commit is set. The other one is kept for the next stage.
+func (d *Decoder) finishStage(staged *Decoder, commit bool) {
+	if commit {
+		*d, *staged = *staged, *d
+	}
+	staged.spare = nil
+	d.spare = staged
+}
+
+// copyStateTo makes dst, a decoder of the same sample rate and channel count,
+// continue exactly as d would. dst keeps its own buffers and codec instances.
+func (d *Decoder) copyStateTo(dst *Decoder) error {
+	own := *dst
+	*dst = *d
+	dst.celtDecoders, dst.silkDecoders, dst.silkRS = own.celtDecoders, own.silkDecoders, own.silkRS
+	dst.pcmScratch, dst.silkResampled = own.pcmScratch, own.silkResampled
+	dst.silkDelayed, dst.silkOutL, dst.silkOutR = own.silkDelayed, own.silkOutL, own.silkOutR
+	dst.rangeDec = entcode.Decoder{}
+	dst.lastCeltDec, dst.silkStereoDec = nil, nil
+	dst.direct16, dst.direct16Len = nil, 0
+	dst.spare = nil
+
 	for bw := range d.celtDecoders {
 		for lm, src := range d.celtDecoders[bw] {
 			if src == nil {
+				dst.celtDecoders[bw][lm] = nil
 				continue
 			}
-			dst, err := clone.celtDecoder(bw, lm)
+			dec, err := dst.celtDecoder(bw, lm)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			dst.CopyAllStateFrom(src)
+			dec.CopyAllStateFrom(src)
 			if src == d.lastCeltDec {
-				clone.lastCeltDec = dst
+				dst.lastCeltDec = dec
 			}
 		}
 	}
-	clone.silkPendingAfterCELT = d.silkPendingAfterCELT
 	for ri := range d.silkDecoders {
 		for ci, src := range d.silkDecoders[ri] {
 			if src == nil {
+				dst.silkDecoders[ri][ci] = nil
 				continue
 			}
-			dst, err := clone.silkDecoder(ri, ci)
+			dec, err := dst.silkDecoder(ri, ci)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			dst.CopyAllStateFrom(src)
+			dec.CopyAllStateFrom(src)
 		}
 	}
-	clone.silkPrimaryOwner = d.silkPrimaryOwner
 	for ch, src := range d.silkRS {
-		if src != nil {
-			clone.silkRS[ch] = new(silk.Resampler)
-			clone.silkRS[ch].CopyStateFrom(src)
-		} else {
-			clone.silkRS[ch] = nil
+		if src == nil {
+			dst.silkRS[ch] = nil
+			continue
 		}
+		if dst.silkRS[ch] == nil {
+			dst.silkRS[ch] = new(silk.Resampler)
+		}
+		dst.silkRS[ch].CopyStateFrom(src)
 	}
-	return clone, nil
+	return nil
 }
 
 var silkDecoderRates = [3]int{8000, 12000, 16000}

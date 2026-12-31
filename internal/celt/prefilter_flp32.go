@@ -187,13 +187,6 @@ type pitchSearchScratch struct {
 	xLP4, yLP4, xcorr []float32
 }
 
-// pitchSearch32 is pitch_search: a coarse search at 4x decimation, a fine
-// search at 2x around the two best candidates and a pseudo-interpolation.
-func pitchSearch32(xLP []float32, y []float32, length, maxPitch int) int {
-	var sc pitchSearchScratch
-	return pitchSearch32Scratch(xLP, y, length, maxPitch, &sc)
-}
-
 func pitchSearch32Scratch(xLP []float32, y []float32, length, maxPitch int, sc *pitchSearchScratch) int {
 	lag := length + maxPitch
 	x4Len := length >> 2

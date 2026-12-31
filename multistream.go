@@ -920,7 +920,7 @@ func (d *MultistreamDecoder) DecodeFECFloat32(data []byte, frameSize int) ([]flo
 	staged := make([]*Decoder, len(d.decoders))
 	out := make([]float32, frameSize*d.channels)
 	for stream, packet := range packets {
-		staged[stream], err = d.decoders[stream].cloneState()
+		staged[stream], err = d.decoders[stream].stage()
 		if err != nil {
 			return nil, fmt.Errorf("stream %d: %w", stream, err)
 		}
@@ -930,7 +930,7 @@ func (d *MultistreamDecoder) DecodeFECFloat32(data []byte, frameSize int) ([]flo
 		if len(packet) == 0 {
 			streamPCM, err = staged[stream].DecodePLCFloat32(frameSize)
 		} else if err = staged[stream].validateFECState(packet, frameSize); err == nil {
-			streamPCM, err = staged[stream].decodeFECStaged(packet, frameSize)
+			streamPCM, err = staged[stream].decodeFECStaged(packet, frameSize, nil)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("stream %d: %w", stream, err)
@@ -938,7 +938,7 @@ func (d *MultistreamDecoder) DecodeFECFloat32(data []byte, frameSize int) ([]flo
 		d.mapStreamFloat(out, streamPCM, stream, frameSize)
 	}
 	for stream := range staged {
-		*d.decoders[stream] = *staged[stream]
+		d.decoders[stream].finishStage(staged[stream], true)
 	}
 	return out, nil
 }

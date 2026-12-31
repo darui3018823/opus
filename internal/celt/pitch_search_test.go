@@ -292,7 +292,7 @@ func TestPitchSearchMatchesReference(t *testing.T) {
 		if r.Intn(4) == 0 {
 			x = pitchTestSignal(r, length/2)
 		}
-		if got, want := pitchSearch32(x, y, length, maxPitch), pitchSearchRef(x, y, length, maxPitch); got != want {
+		if got, want := pitchSearch32Scratch(x, y, length, maxPitch, new(pitchSearchScratch)), pitchSearchRef(x, y, length, maxPitch); got != want {
 			t.Fatalf("iter %d length %d: got %d, want %d", iter, length, got, want)
 		}
 	}

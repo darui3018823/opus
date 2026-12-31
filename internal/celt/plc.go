@@ -37,6 +37,7 @@ type plcScratch struct {
 	freq         []float32
 	exc          []float32
 	firTmp, ext  []float32
+	search       pitchSearchScratch
 }
 
 func (d *Decoder) plcBuffers() *plcScratch {
@@ -68,7 +69,7 @@ func (d *Decoder) plcPitchSearch() int {
 	}
 	lp := zeroedF32(&sc.lp, decodeBufferSize>>1)
 	pitchDownsample32(mem, lp, decodeBufferSize>>1, C)
-	pitch := pitchSearch32(lp[plcPitchLagMax>>1:], lp, decodeBufferSize-plcPitchLagMax, plcPitchLagMax-plcPitchLagMin)
+	pitch := pitchSearch32Scratch(lp[plcPitchLagMax>>1:], lp, decodeBufferSize-plcPitchLagMax, plcPitchLagMax-plcPitchLagMin, &d.plcBuffers().search)
 	return plcPitchLagMax - pitch
 }
 

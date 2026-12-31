@@ -492,10 +492,7 @@ func TestDecoderPLCImmediatelyAfterTrailingRedundancy(t *testing.T) {
 		t.Fatalf("transition state mode=%d redundancy=%v, want hybrid+trailing redundancy", dec.prevMode, dec.prevRedundancy)
 	}
 
-	expectedState, err := dec.cloneState()
-	if err != nil {
-		t.Fatal(err)
-	}
+	expectedState := dec.cloneState()
 	expectedState.prevMode = framing.ModeCELTOnly
 	expectedState.prevRedundancy = false
 	want, err := expectedState.decodePLCFloat(frameSize)

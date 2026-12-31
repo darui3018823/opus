@@ -5581,10 +5581,7 @@ func (d *Decoder) DecodeFECFloat32(data []byte, frameSize int) ([]float32, error
 	if err := d.validateFECState(data, frameSize); err != nil {
 		return nil, err
 	}
-	staged, err := d.cloneState()
-	if err != nil {
-		return nil, err
-	}
+	staged := d.cloneState()
 	pcm, err := staged.decodeFECStaged(data, frameSize)
 	if err != nil {
 		return nil, err
@@ -5791,11 +5788,10 @@ func (d *Decoder) validateFECState(data []byte, frameSize int) error {
 	return nil
 }
 
-func (d *Decoder) cloneState() (*Decoder, error) {
-	clone, err := NewDecoder(d.sampleRate, d.channels)
-	if err != nil {
-		return nil, err
-	}
+// cloneState copies the decoder's state for a decode that may fail. The work
+// buffers are left out.
+func (d *Decoder) cloneState() *Decoder {
+	clone := &Decoder{sampleRate: d.sampleRate, channels: d.channels}
 	clone.frameSize = d.frameSize
 	clone.internalFrameSize = d.internalFrameSize
 	clone.prevMode = d.prevMode
@@ -5824,11 +5820,9 @@ func (d *Decoder) cloneState() (*Decoder, error) {
 			if src == nil {
 				continue
 			}
-			dst, err := clone.celtDecoder(bw, lm)
-			if err != nil {
-				return nil, err
-			}
+			dst := new(celt.Decoder) // CopyAllStateFrom sets every field
 			dst.CopyAllStateFrom(src)
+			clone.celtDecoders[bw][lm] = dst
 			if src == d.lastCeltDec {
 				clone.lastCeltDec = dst
 			}
@@ -5843,11 +5837,12 @@ func (d *Decoder) cloneState() (*Decoder, error) {
 	for ri := range d.silkDecoders {
 		for ci := range d.silkDecoders[ri] {
 			src := d.silkDecoders[ri][ci]
-			dst := clone.silkDecoders[ri][ci]
-			if src == nil || dst == nil {
+			if src == nil {
 				continue
 			}
-			dst.dec.CopyAllStateFrom(src.dec)
+			dst := new(silk.Decoder)
+			dst.CopyAllStateFrom(src.dec)
+			clone.silkDecoders[ri][ci] = &silkRateInfo{dec: dst}
 		}
 	}
 	clone.silkPrimaryOwner = d.silkPrimaryOwner
@@ -5855,11 +5850,9 @@ func (d *Decoder) cloneState() (*Decoder, error) {
 		if src != nil {
 			clone.silkRS[ch] = new(silk.Resampler)
 			clone.silkRS[ch].CopyStateFrom(src)
-		} else {
-			clone.silkRS[ch] = nil
 		}
 	}
-	return clone, nil
+	return clone
 }
 
 // celtDecoder returns the CELT decoder for bandwidth index bw and frame-size

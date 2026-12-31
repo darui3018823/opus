@@ -39,9 +39,12 @@ func hashInt16PCM(pcm []int16) string {
 
 // Golden packet payloads verified bit-exact against plain-C libopus 1.6.1.
 const (
-	paritySILKWBStereoHex = "4c07fd57ad6772312585cb5fb5d3fcd02ec21a1c"
-	parityCELTFBStereoHex = "fc61c1f2fa05a48daafe1f41d7ec22fd77647a6ccb51f082e614ceda14d4cc299fe122453f2d6e21663eb867e8e3c922e670a4142a7c7b64504c92425749f1cf94180ad2e28c09618898b52fa3ff9b5a2c8e43dbc0c67cfb43103101f43a535b6ab3459c7f53ec4107ad0c2e8aa720bbdecdddfd955ae25e57d4b2c5cdb85d950d648465da42d2fb176364312b386d138241839480defe4fabc667114c85bc2b8134c4a220f2c25888ad84ee878de810049b483650f5fa0c3f55"
-	parityHybridFECHex    = "78f3c42b53f22257bc0bc664d8c52dce56f69c240c23d6e0"
+	paritySILKNBStereoHex   = "0807c6e0d6e27598"
+	paritySILKWBMonoHex     = "480993b0cec0e4f44ea39b00a57bd3a8c120"
+	paritySILKWBStereoHex   = "4c07fd57ad6772312585cb5fb5d3fcd02ec21a1c"
+	parityHybridFBStereoHex = "7c07fd45340a74ff22fa11c042cb8feddbf35cc88a9fbea927cd93817518c0a37ab4a8d099c6bc9f"
+	parityCELTFBStereoHex   = "fc61c1f2fa05a48daafe1f41d7ec22fd77647a6ccb51f082e614ceda14d4cc299fe122453f2d6e21663eb867e8e3c922e670a4142a7c7b64504c92425749f1cf94180ad2e28c09618898b52fa3ff9b5a2c8e43dbc0c67cfb43103101f43a535b6ab3459c7f53ec4107ad0c2e8aa720bbdecdddfd955ae25e57d4b2c5cdb85d950d648465da42d2fb176364312b386d138241839480defe4fabc667114c85bc2b8134c4a220f2c25888ad84ee878de810049b483650f5fa0c3f55"
+	parityHybridFECHex      = "78f3c42b53f22257bc0bc664d8c52dce56f69c240c23d6e0"
 )
 
 func TestDecoderParityTransitionPLCGain(t *testing.T) {
@@ -139,5 +142,43 @@ func TestDecoderParityRedundancyPoolFEC(t *testing.T) {
 	}
 	if !sawTrailingRed {
 		t.Fatal("encoder sequence did not emit a trailing redundancy frame")
+	}
+}
+
+func TestDecoderParityPerFrameSILKHybridSetup(t *testing.T) {
+	silkNBStereo := mustDecodeHex(t, paritySILKNBStereoHex)
+	silkWBMono := mustDecodeHex(t, paritySILKWBMonoHex)
+	silkWBStereo := mustDecodeHex(t, paritySILKWBStereoHex)
+	hybFBStereo := mustDecodeHex(t, parityHybridFBStereoHex)
+	celtFBStereo := mustDecodeHex(t, parityCELTFBStereoHex)
+
+	silkLeadShort := append([]byte{(silkWBMono[0] &^ 3) | 2, 1, 0x00}, silkWBMono[1:]...)
+	silkTrailShort := append([]byte{(silkWBStereo[0] &^ 3) | 2, byte(len(silkWBStereo) - 1)}, silkWBStereo[1:]...)
+	silkTrailShort = append(silkTrailShort, 0x00)
+	hybLeadShort := append([]byte{(hybFBStereo[0] &^ 3) | 2, 1, 0x00}, hybFBStereo[1:]...)
+
+	wantHashes := []string{
+		"6d4dd31ddf78240c",
+		"0644c511aa18f83d",
+		"9b1510ccf43a4ef0",
+		"667db06b3c005f4b",
+		"4779c519e087b094",
+	}
+
+	d, err := NewDecoder(48000, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for idx, pkt := range [][]byte{silkNBStereo, silkLeadShort, silkTrailShort, celtFBStereo, hybLeadShort} {
+		pcm, err := d.DecodeFloat32(pkt)
+		if err != nil {
+			t.Fatalf("step %d: %v", idx, err)
+		}
+		if got := hashFloat32PCM(pcm); got != wantHashes[idx] {
+			t.Fatalf("step %d pcm hash = %s, want %s (libopus 1.6.1)", idx, got, wantHashes[idx])
+		}
+	}
+	if got := d.FinalRange(); got != 0x009daa06 {
+		t.Fatalf("finalRange = %08x, want 009daa06", got)
 	}
 }

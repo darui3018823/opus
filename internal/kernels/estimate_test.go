@@ -18,11 +18,15 @@ func checkEstimates(t *testing.T, r *rand.Rand, trial int) {
 	nan := float32(math.NaN())
 	bufX[0], bufX[n+1], bufY[0], bufY[n+1] = nan, nan, nan, nan
 	x, y := bufX[1:n+1], bufY[1:n+1]
-	var dot, mag, lr, ms float32
+	var dot, mag, lr, ms, xx, yy, mm, ss float32
 	for i := range x {
 		p := float32(x[i] * y[i])
 		dot += p
 		mag += fabs32(p)
+		xx += float32(x[i] * x[i])
+		yy += float32(y[i] * y[i])
+		mm += float32((x[i] + y[i]) * (x[i] + y[i]))
+		ss += float32((x[i] - y[i]) * (x[i] - y[i]))
 		lr += fabs32(x[i]) + fabs32(y[i])
 		ms += fabs32(x[i]+y[i]) + fabs32(x[i]-y[i])
 	}
@@ -37,10 +41,22 @@ func checkEstimates(t *testing.T, r *rand.Rand, trial int) {
 	gotLR, gotMS := StereoAbsEstimate(x, y)
 	near("left/right", gotLR, lr, lr)
 	near("mid/side", gotMS, ms, ms)
+	gotXX, gotYY := EnergyEstimates(x, y, false)
+	near("left energy", gotXX, xx, xx)
+	near("right energy", gotYY, yy, yy)
+	gotMM, gotSS := EnergyEstimates(x, y, true)
+	near("mid energy", gotMM, mm, mm)
+	near("side energy", gotSS, ss, ss)
 	if n > 0 {
 		x[r.Intn(n)] = nan
 		gotDot, gotMag = DotEstimate32(x, y)
 		gotLR, gotMS = StereoAbsEstimate(x, y)
+		gotXX, _ = EnergyEstimates(x, y, false)
+		_, gotYY = EnergyEstimates(y, x, false)
+		gotMM, gotSS = EnergyEstimates(x, y, true)
+		if gotXX == gotXX || gotYY == gotYY || gotMM == gotMM || gotSS == gotSS {
+			t.Fatalf("n %d: NaN lost in the energies", n)
+		}
 		if gotDot == gotDot || gotMag == gotMag || gotLR == gotLR || gotMS == gotMS {
 			t.Fatalf("n %d: NaN lost", n)
 		}

@@ -143,6 +143,7 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 	short("Mul32 b", func() { Mul32(f(8), f(8), f(7)) })
 	short("DotEstimate32", func() { DotEstimate32(f(8), f(7)) })
 	short("StereoAbsEstimate", func() { StereoAbsEstimate(f(8), f(7)) })
+	short("EnergyEstimates", func() { EnergyEstimates(f(8), f(7), true) })
 	short("Sum32 a", func() { Sum32(f(8), f(7), f(8)) })
 	short("Sum32 b", func() { Sum32(f(8), f(8), f(7)) })
 	transient := func(a, b, tmpA, tmpB, x, lagEnd int) func() {

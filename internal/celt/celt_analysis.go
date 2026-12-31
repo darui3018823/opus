@@ -635,6 +635,11 @@ func tfAnalysis(end int, isTransient bool, tfRes []int, lambda int, X []float32,
 		bw := int(EBands48000[i+1]) - int(EBands48000[i])
 		N := bw << uint(lm)
 		narrow := bw == 1
+		if N == 1 {
+			// There is nothing to split.
+			metric[i] = -1
+			continue
+		}
 		metric[i] = tfBandMetric32(&levels, X[tfChan*n0+(int(EBands48000[i])<<uint(lm)):][:N], N, lm, isTransient, narrow, bias)
 	}
 

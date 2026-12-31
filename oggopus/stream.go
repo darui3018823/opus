@@ -90,11 +90,16 @@ func readLinkHeaders(packets *PacketReader) (Packet, Head, Tags, error) {
 	if err != nil {
 		return Packet{}, Head{}, Tags{}, err
 	}
+	// RFC 7845 section 3: the comment header begins on the second page.
+	tagsStartPage := packets.nextSeq
 	// OpusTags may be much larger than an audio packet (RFC 7845 section 5.2).
 	packets.maxPacketSize = maxCommentHeaderSize
 	tagsPacket, err := packets.Next()
 	if err != nil {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: read OpusTags: %w", ErrInvalidOpusStream, err)
+	}
+	if packets.completedStartSeq != tagsStartPage {
+		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: OpusTags does not begin on the second page", ErrInvalidOpusStream)
 	}
 	if tagsPacket.BOS || tagsPacket.GranulePosition != 0 || !tagsPacket.LastPacketOnPage || len(packets.partial) != 0 {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: OpusTags must finish its page with granule 0", ErrInvalidOpusStream)

@@ -494,3 +494,28 @@ func TestOggOpusReaderRejectsHeadersWithTrailingPacketData(t *testing.T) {
 		t.Fatalf("OpusTags with trailing packet prefix: %v, want ErrInvalidOpusStream", err)
 	}
 }
+
+func TestOggOpusReaderRejectsCommentNotOnSecondPage(t *testing.T) {
+	head, err := (Head{Version: 1, Channels: 1}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, err := (Tags{Vendor: "test"}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := []Page{
+		{Version: StreamVersion, HeaderType: HeaderBOS, GranulePosition: 0, Serial: 19, Sequence: 0, Segments: []byte{byte(len(head))}, Data: head},
+		{Version: StreamVersion, GranulePosition: -1, Serial: 19, Sequence: 1},
+		{Version: StreamVersion, GranulePosition: 0, Serial: 19, Sequence: 2, Segments: []byte{byte(len(tags))}, Data: tags},
+	}
+	var stream bytes.Buffer
+	for _, page := range pages {
+		if err := WritePage(&stream, page); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := NewReader(bytes.NewReader(stream.Bytes())); !errors.Is(err, ErrInvalidOpusStream) {
+		t.Fatalf("comment on page 2 error = %v, want ErrInvalidOpusStream", err)
+	}
+}

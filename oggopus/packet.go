@@ -58,6 +58,8 @@ type PacketReader struct {
 	skippedGranule     int64
 	haveSkippedGranule bool
 	seenPage           bool
+	partialStartSeq    uint32
+	completedStartSeq  uint32
 	// maxPacketSize overrides MaxPacketSize when positive. Reader raises it
 	// while assembling the possibly huge OpusTags comment header.
 	maxPacketSize int
@@ -195,6 +197,9 @@ func (r *PacketReader) readPage() error {
 		if i == 0 && len(r.partial) == 0 && page.BOS() {
 			r.partialBOS = true
 		}
+		if len(r.partial) == 0 {
+			r.partialStartSeq = page.Sequence
+		}
 		size := int(lace)
 		if limit := r.packetLimit(); len(r.partial)+size > limit {
 			r.partial = nil
@@ -210,6 +215,7 @@ func (r *PacketReader) readPage() error {
 				PageSequence: page.Sequence,
 				BOS:          r.partialBOS,
 			})
+			r.completedStartSeq = r.partialStartSeq
 			r.partial = r.partial[:0]
 			r.partialBOS = false
 		}

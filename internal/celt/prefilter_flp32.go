@@ -242,7 +242,7 @@ func newPitchEnergies(x4, y []float32, n int) pitchEnergies {
 }
 
 func (e *pitchEnergies) slack(n, k int) float32 {
-	return (float32(float32(n+n/2+16)*e.total) + float32(k)) * (1.0 / (1 << 23))
+	return float32((float32(float32(n+n/2+16)*e.total) + float32(k)) * (1.0 / (1 << 23)))
 }
 
 // bestCoarse is bestCoarsePitches, with the lags in any order. ok is false if
@@ -292,7 +292,7 @@ func lowestScore(score, xcorr, slack float32) float32 {
 	if !(num > minPitchNum) {
 		return 0
 	}
-	return num / (num/score + 2*slack)
+	return num / (num/score + float32(2*slack))
 }
 
 // bestFine is bestFinePitch. ok is false if the estimates cannot tell.

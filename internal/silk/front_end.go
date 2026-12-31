@@ -372,7 +372,7 @@ func (e *Encoder) addAntiDenormalOffsets32() {
 		if idx >= len(e.xBuf32) {
 			break
 		}
-		e.xBuf32[idx] += float32(1-(i&2)) * 1e-6
+		e.xBuf32[idx] += float32(float32(1-(i&2)) * 1e-6)
 	}
 }
 

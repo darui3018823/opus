@@ -401,7 +401,7 @@ func silkPitchAnalysisCoreF32Scratch(
 			crossCorr = xcorr[maxLag4kHz-d]
 			b0 := float64(frame4F32[basis])
 			b1 := float64(frame4F32[basis+sfLength8kHz])
-			normalizer += b0*b0 - b1*b1
+			normalizer += float64(b0*b0) - float64(b1*b1)
 			c0[d] = f32(c0[d] + f32(2*crossCorr/normalizer))
 		}
 		target += sfLength8kHz
@@ -572,7 +572,7 @@ func silkPitchAnalysisCoreF32Scratch(
 		ccmaxNewB := ccmaxNew - float32(shortlagBias*lagLog2)
 		if prevLag > 0 {
 			deltaLagLog2Sqr := lagLog2 - prevLagLog2
-			deltaLagLog2Sqr = deltaLagLog2Sqr * deltaLagLog2Sqr
+			deltaLagLog2Sqr = float32(deltaLagLog2Sqr * deltaLagLog2Sqr)
 			ccmaxNewB = ccmaxNewB - float32(prevlagBiasCorr*deltaLagLog2Sqr)/(deltaLagLog2Sqr+0.5)
 		}
 		if ccmaxNewB > ccmaxB && ccmaxNew > thres2 {
@@ -716,8 +716,8 @@ func (p *pitchStage3) calcEnergy(frameF []float32, startLag, sfLength int) {
 		first, last := frameF[basis-n+1:basis], frameF[basis+sfLength-n+1:basis+sfLength]
 		for i := 1; i < n; i++ {
 			out, in := float64(last[len(last)-i]), float64(first[len(first)-i])
-			energy -= out * out
-			energy += in * in
+			energy -= float64(out * out)
+			energy += float64(in * in)
 			sf.energy[i] = f32(energy)
 		}
 		target += sfLength

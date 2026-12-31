@@ -242,19 +242,19 @@ func silkNoiseShapeAnalysisF32Into(out *silkNoiseShapeOutputs, in silkNoiseShape
 	*out = silkNoiseShapeOutputs{}
 
 	// GAIN CONTROL
-	snrAdjDB := float32(in.snrDBQ7) * float32(1.0/128.0)
-	inputQuality := float32(0.5*float32(in.inputQualityBandQ15[0]+in.inputQualityBandQ15[1])) * float32(1.0/32768.0)
+	snrAdjDB := float32(float32(in.snrDBQ7) * float32(1.0/128.0))
+	inputQuality := float32(float32(0.5*float32(in.inputQualityBandQ15[0]+in.inputQualityBandQ15[1])) * float32(1.0/32768.0))
 	codingQuality := float32(1.0 / (1.0 + math.Exp(-float64(float32(0.25)*(snrAdjDB-20.0)))))
 	out.inputQuality = float64(inputQuality)
 	out.codingQuality = float64(codingQuality)
 	if !in.useCBR {
-		b := float32(1.0) - float32(in.speechActivityQ8)*float32(1.0/256.0)
-		snrAdjDB = snrAdjDB - float32(float32(float32(float32(bgSNRDecrDB)*codingQuality)*(float32(0.5)+float32(0.5*inputQuality)))*b)*b
+		b := float32(1.0) - float32(float32(in.speechActivityQ8)*float32(1.0/256.0))
+		snrAdjDB = snrAdjDB - float32(float32(float32(float32(float32(bgSNRDecrDB)*codingQuality)*(float32(0.5)+float32(0.5*inputQuality)))*b)*b)
 	}
 	if in.signalType == SignalTypeVoiced {
 		snrAdjDB = snrAdjDB + float32(float32(harmSNRIncrDB)*float32(in.ltpCorr))
 	} else {
-		snrAdjDB = snrAdjDB + float32((float32(float32(-0.4)*float32(in.snrDBQ7))*float32(1.0/128.0)+6.0)*(float32(1.0)-inputQuality))
+		snrAdjDB = snrAdjDB + float32((float32(float32(float32(-0.4)*float32(in.snrDBQ7))*float32(1.0/128.0))+6.0)*(float32(1.0)-inputQuality))
 	}
 
 	// SPARSENESS PROCESSING
@@ -287,7 +287,7 @@ func silkNoiseShapeAnalysisF32Into(out *silkNoiseShapeOutputs, in silkNoiseShape
 	// Control bandwidth expansion
 	strength := float32(findPitchWhiteNoiseFrac) * float32(in.predGain)
 	bwExp := float32(shapeBandwidthExpansion) / (float32(1.0) + float32(strength*strength))
-	warping := float32(in.warpingQ16)*(1.0/65536.0) + float32(float32(0.01)*codingQuality)
+	warping := float32(float32(in.warpingQ16)*(1.0/65536.0)) + float32(float32(0.01)*codingQuality)
 
 	// Compute noise shaping AR coefs and gains
 	// The subframes' windows and autocorrelations do not depend on each
@@ -373,12 +373,12 @@ func silkNoiseShapeAnalysisF32Into(out *silkNoiseShapeOutputs, in silkNoiseShape
 	gainMult := float32(math.Pow(2.0, float64(float32(-0.16)*snrAdjDB)))
 	gainAdd := shapeGainAdd32
 	for k := 0; k < in.nbSubfr; k++ {
-		g := float32(out.gains[k]) * gainMult
+		g := float32(float32(out.gains[k]) * gainMult)
 		out.gains[k] = float64(g + gainAdd)
 	}
 
 	// Control low-frequency shaping and noise tilt
-	strength = float32(lowFreqShaping) * (float32(1.0) + float32(float32(lowQualityLFShapingDecr)*(float32(in.inputQualityBandQ15[0])*float32(1.0/32768.0)-1.0)))
+	strength = float32(lowFreqShaping) * (float32(1.0) + float32(float32(lowQualityLFShapingDecr)*(float32(float32(in.inputQualityBandQ15[0])*float32(1.0/32768.0))-1.0)))
 	strength = strength * (float32(in.speechActivityQ8) * float32(1.0/256.0))
 	var tilt float32
 	if in.signalType == SignalTypeVoiced {

@@ -1189,3 +1189,40 @@ against v1.10.0):
 Decoding with FEC (`BenchmarkPerfDefaultDecodeFEC`) takes 2 to 9% less time on
 the ARM64 machines and the same on Zen 4. Allocations per frame are those of
 v1.10.0.
+
+## CELT Encoder Pass (2026-12-31)
+
+Eight commits on top of `e15a662` (v1.11.0) remove work from the CELT
+encoder: recording traces that nobody asked for, copies of the packet and the
+range coder, folding state that only a reconstruction needs, exact float sums
+where a bounded estimate already decides, and hard-to-predict branches.
+Packets and final ranges do not change.
+
+48 kHz float input, two music clips, `ApplicationRestrictedLowDelay`, VBR at
+64 kbit/s per channel, i7-11700, one thread. Both versions are in one binary
+and take turns on 40 ms pieces; each piece counts with the median of 21
+rounds. The values are thread cycles at 2.496 GHz, in microseconds per frame.
+In a run of the old version against itself the geometric mean was off by
+0.09%. Other programs were running, so compare within a row's cell only.
+
+| complexity | channels | 2.5 ms | 5 ms | 10 ms | 20 ms |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | 9.24 → 8.02 (-13.2%) | 10.88 → 9.35 (-14.0%) | 14.92 → 13.27 (-11.1%) | 24.50 → 22.41 (-8.6%) |
+| 0 | 2 | 14.03 → 12.22 (-12.9%) | 17.97 → 16.04 (-10.7%) | 25.44 → 23.05 (-9.4%) | 42.98 → 39.66 (-7.7%) |
+| 5 | 1 | 18.99 → 16.17 (-14.9%) | 31.64 → 28.10 (-11.2%) | 37.18 → 33.20 (-10.7%) | 56.72 → 52.30 (-7.8%) |
+| 5 | 2 | 29.77 → 25.89 (-13.0%) | 32.14 → 28.93 (-10.0%) | 41.80 → 38.18 (-8.7%) | 69.12 → 64.68 (-6.4%) |
+| 10 | 1 | 16.44 → 14.03 (-14.7%) | 26.68 → 23.81 (-10.7%) | 41.01 → 37.38 (-8.8%) | 53.11 → 49.72 (-6.4%) |
+| 10 | 2 | 35.49 → 32.20 (-9.3%) | 51.07 → 48.22 (-5.6%) | 58.61 → 54.61 (-6.8%) | 118.79 → 113.25 (-4.7%) |
+
+The geometric mean is -9.9%; at 24 and 128 kbit/s per channel (9 rounds) it is
+-9.7% and -8.9%. ARM64 speed was not measured; the NEON kernels
+only ran in the emulator.
+
+Tried and dropped, because the encoder did not get faster:
+
+- a `pvqPlace` that finds the two largest scores in one pass (AVX2, NEON);
+- a vectorized first pass of `PVQSearch.Search` (0.4-0.6% slower);
+- estimated energies in `remove_doubling` (0.3% slower);
+- rotating the two halves of a split band side by side (0.5% slower);
+- skipping the tf estimates in narrow bands, branch-free maxima in the
+  dynalloc analysis, and no `math.Floor` in the fine energy (within noise).

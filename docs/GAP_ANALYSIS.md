@@ -2,6 +2,10 @@
 
 Last updated: 2026-09-30
 
+> **Historical snapshot (2026-09-30):** この文書は 2026-09-30 時点の記録です。
+> 本文の「現在」「未実装」はその時点の状態を指します。現在の状態は
+> `docs/CURRENT_IMPLEMENTATION.md` を参照してください。
+
 このドキュメントは `docs/CURRENT_IMPLEMENTATION.md` を読んだうえで、
 libopus 1.6.1 と比べて **現在まだ足りていないもの** を優先度ごとに整理したものです。
 実装の権威ある状態記述は `CURRENT_IMPLEMENTATION.md` が持ちます。

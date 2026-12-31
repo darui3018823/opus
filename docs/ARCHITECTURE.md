@@ -54,6 +54,10 @@ Opus dynamically selects between modes based on bandwidth, signal type, and bitr
 
 ## 3. Float vs Fixed-Point Strategy
 
+> Historical plan; the implemented codec follows libopus's precision (float32
+> for the bit-exact paths, with fixed-point sections) as described in
+> `DEVELOPER.md`.
+
 ### Decision: Hybrid Approach
 
 **Primary: float64**

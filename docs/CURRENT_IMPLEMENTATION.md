@@ -1,6 +1,6 @@
 # Current Implementation Snapshot
 
-Last reviewed: 2026-12-27 (`internal/kernels`, performance; the rest 2026-10-09)
+Last reviewed: 2026-12-31 (documentation audit; `internal/kernels` and performance 2026-12-27)
 
 This document describes what the code currently implements. It is intentionally
 more conservative than the roadmap and README marketing text: when this file
@@ -11,8 +11,10 @@ The compatibility target is RFC 6716 and core libopus behavior. DRED, QEXT,
 OSCE/DNN processing, Opus Custom, and the libopus C ABI are outside the
 compatibility claim. Encoder packets are byte-identical to libopus 1.6.1 (a
 float build without SIMD kernels) under `ModePolicyLibopus`, the default since
-v1.5.0; `ModePolicyLegacy` keeps the earlier Go decisions. Opaque packet-extension transport
-does not imply extension codec support. See `docs/LIBOPUS_SCOPE.md` for the
+v1.5.0, in the tested configurations listed under Test Status. The API
+behaviour that differs on purpose is listed in the parity audit below.
+`ModePolicyLegacy` keeps the earlier Go decisions. Opaque packet-extension
+transport does not imply extension codec support. See `docs/LIBOPUS_SCOPE.md` for the
 claim boundary.
 
 ## Public Package
@@ -26,8 +28,8 @@ The `oggopus` subpackage implements Ogg page and Ogg Opus container APIs.
 Constants are in `constants.go` and package-level error values in `errors.go`.
 Public version constants are generated into `version_gen.go` from the
 repository-level `VERSION` file; `go generate ./...` refreshes them and CI
-rejects generated-file drift. `VERSION` holds `1.11.0`, the release candidate
-after `v1.10.0`.
+rejects generated-file drift. `VERSION` holds `1.11.0`, the released version
+tagged `v1.11.0`.
 Release preparation follows [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md),
 and compatibility-breaking cleanup is recorded separately in
 [`docs/V2_API_CANDIDATES.md`](V2_API_CANDIDATES.md).
@@ -259,9 +261,12 @@ PCM, packet, and destination slices are borrowed only for the duration of a
 method call; returned packet and PCM slices are caller-owned.
 
 The top-level encoder uses internal CELT encoders at 48 kHz for 2.5, 5, 10,
-and 20 ms transform geometries. Non-48 kHz CELT input is resampled to 48 kHz
-before CELT encoding. The CELT emitted TOC byte uses the requested valid frame
-duration, with the **coded bandwidth
+and 20 ms transform geometries. Under `ModePolicyLibopus`, non-48 kHz CELT
+input is zero-stuffed to 48 kHz (`st->upsample`) before CELT encoding instead
+of being resampled; `ModePolicyLegacy` resamples it to 48 kHz. The following
+paragraphs up to the transition redundancy describe the `ModePolicyLegacy`
+selection rules; the default policy follows libopus's (see Test Status). The
+CELT emitted TOC byte uses the requested valid frame duration, with the **coded bandwidth
 selected per the input sample rate, target bitrate, explicit bandwidth settings,
 and signal-content detector** (see Slice 2-6 and the post-2-6 notes below); it
 is no longer always fullband.
@@ -299,9 +304,11 @@ config 13; 48 kHz voice emits FB hybrid config 15 when the selected bandwidth is
 fullband. Automatic signal-content bandwidth narrowing runs before hybrid mode
 selection; if the analysed signal narrows below SWB, the encoder falls back to a
 CELT-only packet using that narrower bandwidth. Explicit forced bandwidths still
-take precedence over max-bandwidth caps. Hybrid is currently limited to 20 ms
-Opus frames, optionally packed as standard multi-frame packets for longer public
-frame sizes. For non-redundant VBR/CVBR hybrid frames, CELT now selects the
+take precedence over max-bandwidth caps. In this original Go-policy hybrid path
+(now `ModePolicyLegacy`), hybrid is limited to 20 ms Opus frames, optionally
+packed as standard multi-frame packets for longer public frame sizes; under
+`ModePolicyLibopus`, 10 ms hybrid packets also follow libopus (see Test Status).
+For non-redundant VBR/CVBR hybrid frames, CELT now selects the
 final shared payload size internally after coarse energy, TF, spreading,
 dynamic allocation, and allocation trim, then shrinks the shared entropy coder
 before pulse allocation. Allocation trim includes the frame's TF estimate,
@@ -336,8 +343,9 @@ all three transition forms (verified by
 `TestCGOEncodeRefHybridRedundancyTransition` and
 `TestCGOEncodeRefCELTToSILKRedundancyTransition`).
 
-Supported public encode packet durations are 2.5, 5, and 10 ms CELT packets,
-plus exact 20 ms multiples from 20 through 120 ms. Unsupported frame sizes and
+Supported public encode packet durations are 2.5 and 5 ms (CELT-only), 10 ms
+(every mode; CELT-only under `ModePolicyLegacy`), and exact 20 ms multiples from
+20 through 120 ms. Unsupported frame sizes and
 durations over the Opus 120 ms packet limit are rejected with
 `ErrUnsupportedFrameSize`. `SetExpertFrameDuration` selects any of those fixed
 durations, or `ExpertFrameDurationArgument` to retain the default behavior. In
@@ -411,7 +419,12 @@ and from 1.27 MB/3,464 to 1.17 MB/1,821 for hybrid. Final mono medians were
 benchmark retained 384-4,880 median live bytes and all predictive digests
 remain unchanged.
 
-### Phase 2: Production CELT Encoder (In Progress)
+### Phase 2: Production CELT Encoder (Historical Slice Record)
+
+> These slice notes record the original Go encoder development. Under the
+> default `ModePolicyLibopus`, mode, bandwidth, rate-control, DTX and FEC
+> decisions follow libopus as described under Test Status; the remaining
+> `ModePolicyLegacy` limitations are listed at the end of this section.
 
 #### Slice 2-1: VBR/CVBR Rate Control (Complete)
 - **Status:** Complete
@@ -616,22 +629,23 @@ remain unchanged.
 
 Encoder limitations of `ModePolicyLegacy` (under the default
 `ModePolicyLibopus` the mode, bandwidth, rate control, DTX and FEC follow
-libopus and the packets are byte-identical; see the libopus-policy notes
-under Test Status):
+libopus and the packets are byte-identical in the tested configurations; see
+the libopus-policy notes under Test Status):
 
-- `application` and `SignalType` drive encoder heuristics and can select the
-  limited low-bitrate SILK-only path, including stereo and 24/48 kHz input
-  downsampled to WB SILK, and the initial high-bitrate 24/48 kHz hybrid voice
-  path.
-- VBR/CVBR affects CELT target sizing and non-redundant hybrid packet sizing,
-  but broader SILK/hybrid rate control remains simplified rather than
-  libopus-equivalent full mode/rate control.
-- Both float32 and float64 PCM encoding APIs are available.
-- The public encoder exposes limited SILK-only and hybrid speech paths; it does
-  not yet expose full libopus-equivalent SILK/hybrid mode selection.
+- Under `ModePolicyLegacy`, `application` and `SignalType` drive heuristics
+  that select the limited low-bitrate SILK-only path, including stereo and
+  24/48 kHz input downsampled to WB SILK, and the original high-bitrate 24/48
+  kHz hybrid voice path.
+- Under `ModePolicyLegacy`, VBR/CVBR affects CELT target sizing and
+  non-redundant hybrid packet sizing, but broader SILK/hybrid rate control
+  remains simplified rather than libopus-equivalent full mode/rate control.
+- Under `ModePolicyLegacy`, SILK-only and hybrid selection remains the limited
+  historical path rather than libopus's mode selection; `ModePolicyLibopus`
+  follows libopus.
 - Under `ModePolicyLegacy` the packets are not bit-exact with libopus (the
   CELT, SILK and hybrid layers are the ported libopus code, but the Go policy
   chooses different modes, bandwidths and rates).
+- Both float32 and float64 PCM encoding APIs are available.
 
 ### Decoder
 
@@ -662,12 +676,10 @@ Implemented public entry points:
 Accepted sample rates are `8000`, `12000`, `16000`, `24000`, and `48000`.
 Accepted channel counts are mono and stereo.
 
-`NewDecoder` pre-creates:
-
-- CELT decoders for 4 bandwidth groups, 4 CELT frame durations, and mono/stereo.
-- SILK decoders for 8/12/16 kHz, 10/20 ms frame decoders, and mono/stereo.
-- Resamplers when the packet-internal rate differs from the requested output
-  rate.
+`NewDecoder` creates one SILK decoder for each of 8/12/16 kHz and mono/stereo;
+the 10/20 ms frame duration is switched in place. CELT decoders (4 bandwidth
+groups, 4 frame durations) are created on first use. CELT output below 48 kHz
+is decimated inside the CELT decoder, as libopus's `st->downsample` does.
 
 `DecodeFloat` parses the Opus TOC byte. Configs `< 16` go through the SILK or
 hybrid path; configs `>= 16` go through the CELT-only path. CELT count codes
@@ -693,8 +705,9 @@ Current decoder behavior and limitations:
   on mono-to-stereo switches, and mid-only PLC.
 - `DecodePLC` supports CELT-only, SILK-only, and hybrid streams. Before the
   first successful packet and after reset it returns zero concealment, matching
-  libopus. The requested duration may be any positive 2.5 ms multiple through
-  120 ms. Hybrid concealment sums the independently concealed SILK low band and
+  libopus. The requested duration may be any positive 2.5 ms multiple; the
+  multistream and projection decoders conceal at most 120 ms per call, as
+  libopus does. Hybrid concealment sums the independently concealed SILK low band and
   CELT high band through the normal resampler/channel paths. Successful PLC sets
   `FinalRange` to zero. SILK PLC is a port of libopus `silk/PLC.c`,
   `silk/CNG.c`, and the post-loss paths of `silk/decode_frame.c`,
@@ -900,18 +913,24 @@ The CELT package contains the most active Opus parity work:
 
 The decoder tracks energy history, log-energy history, overlap state,
 post-filter state, preemphasis memory, and `lastFinalRange` for reference
-comparison. The public Opus decoder copies CELT state between the pre-created
+comparison. The public Opus decoder copies CELT state between its
 decoder variants so one logical stream can switch frame size, bandwidth, or
 channel layout.
 
 The CELT encoder performs MDCT analysis, transient/patch-transient decisions,
 TF analysis, band energy computation, coarse energy coding, bit allocation,
 dynamic allocation, stereo/intensity decisions, anti-collapse, final fine energy,
-and PVQ encoding. It emits standard CELT-only Opus packets and is cross-checked
-against libopus decoding, but it is not documented as bit-exact with libopus's
-encoder.
+and PVQ encoding. It emits standard CELT-only Opus packets, is cross-checked
+against libopus decoding, and is byte-identical to the plain-C libopus 1.6.1
+encoder in the `ModePolicyLibopus` configurations listed under Test Status.
 
 ### `internal/silk`
+
+> The narrative below records the chronological porting history of the
+> internal SILK encoder. Statements such as "not yet", "homebrew" or
+> "simplified" describe their dated checkpoint; under the default
+> `ModePolicyLibopus`, the public encoder follows libopus 1.6.1's SILK and
+> hybrid policy as recorded under Test Status.
 
 The SILK package contains:
 
@@ -1133,7 +1152,8 @@ and the encoder now frames its input like libopus: the SILK encoder codes
 each frame from a `ltp_mem | frame | LA_SHAPE_MS` look-ahead buffer (the
 coded frame trails the caller's frame by 5 ms) and the Opus layer delays the
 CELT input by Fs/250, so `Lookahead()` reports Fs/400 + Fs/250 (312 samples
-at 48 kHz, Fs/400 for restricted low delay), and every packet's input is
+at 48 kHz, Fs/400 for restricted low delay and restricted CELT), and every
+packet's input is
 high-pass conditioned first (VOIP: `hp_cutoff` following the SILK
 pitch-driven cutoff; otherwise the 3 Hz `dc_reject`; unit-exact against the
 libopus float bodies, `TestCGOInputConditioningExact`,
@@ -1613,7 +1633,8 @@ reference comparison.
 - Multistream/surround provide core encode/decode, mapping, aggregate bitrate,
   per-stream state access, and libopus's surround analysis and energy mask
   (VBR target, dynalloc, trim and SILK/hybrid rate) with LFE coding; under
-  `ModePolicyLibopus` they are byte-identical to libopus. They do not mirror
+  `ModePolicyLibopus` they are byte-identical to libopus in the tested
+  configurations. They do not mirror
   every libopus multistream CTL.
 - Public PLC covers CELT-only, SILK-only, and hybrid streams for mono, stereo,
   multistream, and surround output.
@@ -1640,8 +1661,7 @@ reference comparison.
 - Decoder conformance and reference validation passes the official vectors and
   the covered libopus comparisons. Parity with a libopus built with SIMD
   kernels is a non-goal; `ModePolicyLegacy` remains available but is not
-  libopus-exact. The residual differences found by the libopus parity audit
-  are listed below.
+  libopus-exact.
 
 ## libopus Parity Audit (2026-10)
 
@@ -1662,7 +1682,15 @@ libopus 1.6 or later). Results on the fix branch:
   disabled 16/16; repacketizer, pad/unpad (single and multistream) and
   `PacketHasLBRR` agree with libopus on every audited input.
 
-Residual differences:
+The decoder and encoder items of the following list were open at the time of
+the audit (2026-10) and have been fixed since, through v1.11.0. On 2026-12-31 the
+decoder audit ran without a difference (random loss 768/768, odd PLC durations
+336/336, FEC 522/522, spliced vectors 160/160, multistream 192/192), and so did
+a repeat of the VoIP in-band FEC sweep (120/120 cells). Still
+in effect, on purpose, are the decoder's handling of empty float packets and its
+getters before the first packet, and the API and projection `Encode24` items.
+
+Residual differences at the audit:
 
 - Decoder: long noise-based CELT concealment drifts by a few LSB after
   about eight consecutive losses; the concealment after a SILK packet with
@@ -1859,13 +1887,12 @@ Behavior changes from the audit fixes that callers can observe:
 ## Practical Use Today
 
 The codebase is a Pure Go Opus implementation with a decoder that passes all 12
-official RFC 8251 vectors and the libopus 1.6.1 reference comparison. The
-encoder has a CELT path with the current quality pipeline, standard packet
-output, and libopus decode cross-checks, plus a narrow low-bitrate SILK-only
-speech path, an initial high-bitrate 24/48 kHz hybrid voice path, and public
-multistream/surround/projection packet support cross-checked with libopus.
-Packet extensions and single-stream Ogg Opus containers are available through
-public Pure Go APIs. Under the default `ModePolicyLibopus` the
-single-stream, multistream, surround and projection encoders produce packets
-byte-identical to libopus 1.6.1; `ModePolicyLegacy` keeps the earlier Go mode
-selection and is not bit-exact.
+official RFC 8251 vectors and the libopus 1.6.1 reference comparison. Under the
+default `ModePolicyLibopus`, the single-stream encoder follows libopus 1.6.1's
+automatic mode, bandwidth, channel, rate-control, DTX and FEC decisions, and
+the multistream, surround and projection encoders follow
+`opus_multistream_encode_native`. The tested configurations produce packets
+byte-identical to libopus 1.6.1; the API semantics that differ on purpose are
+listed in the libopus parity audit above. `ModePolicyLegacy` keeps the earlier
+Go mode selection and is not bit-exact. Packet extensions and Ogg Opus
+containers are available through public Pure Go APIs.

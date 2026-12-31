@@ -1,6 +1,6 @@
 # CTL and Helper Parity Matrix
 
-Last reviewed: 2026-10-09
+Last reviewed: 2026-12-31
 
 Baseline: libopus 1.6.1 public headers:
 
@@ -22,7 +22,7 @@ marked `Out of scope` rather than treated as core parity.
 | `OPUS_RESET_STATE` | Present | Equivalent | Encoder/decoder/multistream/surround/projection reset methods; reset and sequence tests cover retained configuration versus cleared history |
 | `OPUS_GET_FINAL_RANGE` | Present | Equivalent | `FinalRange` getters; codec, PLC/FEC, multistream, and predictive digest tests |
 | `OPUS_GET_SAMPLE_RATE` | Present | Equivalent | `SampleRate` getters; constructor/control tests |
-| `OPUS_GET_BANDWIDTH` | Present | Equivalent | Encoder and decoder `Bandwidth`/`GetBandwidth`; `packet_test.go` and bandwidth tests |
+| `OPUS_GET_BANDWIDTH` | Present | Partial | Single-stream, multistream and surround `Bandwidth`/`GetBandwidth`. The decoder getters are equivalent; the encoder getters predict the bandwidth from the settings instead of reporting the last coded one (use `PacketGetBandwidth`); `packet_test.go` and bandwidth tests. `ProjectionEncoder` has `Bandwidth` but no `GetBandwidth`; `ProjectionDecoder` has neither (see Projection CTLs) |
 | `OPUS_SET_PHASE_INVERSION_DISABLED` | Present | Equivalent | `SetPhaseInversionDisabled`; `phase_inversion_test.go` |
 | `OPUS_GET_PHASE_INVERSION_DISABLED` | Present | Equivalent | `PhaseInversionDisabled`; `phase_inversion_test.go` |
 | `OPUS_GET_IN_DTX` | Present | Equivalent | `InDTX`; DTX and silence-carrier tests |
@@ -34,15 +34,15 @@ marked `Out of scope` rather than treated as core parity.
 | `OPUS_SET_APPLICATION` / `OPUS_GET_APPLICATION` | Present | Full | `SetApplication`, `Application`; VOIP, AUDIO, RESTRICTED_LOWDELAY, and libopus 1.6's RESTRICTED_SILK / RESTRICTED_CELT (fixed at creation, as in libopus). The mode policy follows libopus under `ModePolicyLibopus`, the default since v1.5.0 (the restricted SILK / CELT applications always use it); `ModePolicyLegacy` keeps the earlier Go decisions. Unlike libopus, the three original applications may still be changed after the first packet |
 | `OPUS_SET_BITRATE` / `OPUS_GET_BITRATE` | Present | Full | `SetBitrate`, `Bitrate`, `EffectiveBitrate`; positive requests are clamped to [500, 750000 x channels] and non-positive ones rejected, as libopus does (multistream/surround/projection: [500, 750000] per input channel) |
 | `OPUS_SET_MAX_BANDWIDTH` / `OPUS_GET_MAX_BANDWIDTH` | Present | Equivalent | `SetMaxBandwidth`, `MaxBandwidth`; bandwidth selection and round-trip tests |
-| `OPUS_SET_BANDWIDTH` / `OPUS_GET_BANDWIDTH` | Present | Equivalent | `SetBandwidth`, `Bandwidth`, `GetBandwidth`; bandwidth selection and libopus reference tests |
+| `OPUS_SET_BANDWIDTH` / `OPUS_GET_BANDWIDTH` | Present | Partial | `SetBandwidth` is equivalent; `Bandwidth` and `GetBandwidth` predict the bandwidth from the settings instead of reporting the last coded one; bandwidth selection and libopus reference tests |
 | `OPUS_SET_COMPLEXITY` / `OPUS_GET_COMPLEXITY` | Present | Equivalent | `SetComplexity`, `Complexity`; control tests cover accepted range and getter state |
 | `OPUS_SET_INBAND_FEC` / `OPUS_GET_INBAND_FEC` | Present | Equivalent | `SetInbandFECMode`, `InbandFECMode` take 0, 1 and 2 (2 keeps music out of SILK for FEC); `SetInbandFEC`, `InbandFEC` select 0 or 1. Changing the settings keeps the pending LBRR frames as libopus does; libopus parity audit (`fec-loss`) |
-| `OPUS_SET_PACKET_LOSS_PERC` / `OPUS_GET_PACKET_LOSS_PERC` | Present | Partial | `SetPacketLossPerc`, `PacketLossPerc`; codec tuning is wired, but the void Go setter clamps out-of-range values instead of returning libopus's `OPUS_BAD_ARG` |
+| `OPUS_SET_PACKET_LOSS_PERC` / `OPUS_GET_PACKET_LOSS_PERC` | Present | Partial | `SetPacketLossPerc`, `PacketLossPerc`; codec tuning is wired, and values outside 0..100 are ignored (leaving the previous setting) as libopus leaves it unchanged, but the void Go setter cannot return libopus's `OPUS_BAD_ARG` |
 | `OPUS_SET_DTX` / `OPUS_GET_DTX` | Present | Equivalent | `SetDTX`, `DTX`; DTX, digital-silence, and pending-LBRR tests |
 | `OPUS_SET_VBR` / `OPUS_GET_VBR` | Present | Equivalent | `SetVBR`, `VBR`; byte-identical to libopus under `ModePolicyLibopus` in the audited cells (residuals: see `docs/CURRENT_IMPLEMENTATION.md`) |
 | `OPUS_SET_VBR_CONSTRAINT` / `OPUS_GET_VBR_CONSTRAINT` | Present | Equivalent | `SetVBRConstraint`, `VBRConstraint`; independent of the VBR setting as in libopus (kept while in CBR, reported in CBR) |
 | `OPUS_SET_FORCE_CHANNELS` / `OPUS_GET_FORCE_CHANNELS` | Present | Equivalent | `SetForceChannels`, `ForceChannels`; forced-mono packet and state-propagation tests |
-| `OPUS_SET_SIGNAL` / `OPUS_GET_SIGNAL` | Present | Partial | `SetSignalType`, `SignalType`; request state is independent from Application, but mode and quality policy is narrower |
+| `OPUS_SET_SIGNAL` / `OPUS_GET_SIGNAL` | Present | Equivalent | `SetSignalType`, `SignalType`; request state is independent from Application. Under `ModePolicyLibopus` the hint sets the voice estimate as in libopus; under `ModePolicyLegacy` it only steers the Go mode and bandwidth rules |
 | `OPUS_GET_LOOKAHEAD` | Present | Full | `Lookahead` returns Fs/400 + Fs/250 (the Opus-layer delay compensation), or Fs/400 for RESTRICTED_LOWDELAY / RESTRICTED_CELT, as libopus |
 | `OPUS_SET_LSB_DEPTH` / `OPUS_GET_LSB_DEPTH` | Present | Full | `SetLSBDepth`, `LSBDepth`; min(call depth, setting) drives the CELT silence test and dynalloc noise floor, the tonality analysis and (libopus policy) the digital-silence / DTX decisions; the sweep covers it |
 | `OPUS_SET_EXPERT_FRAME_DURATION` / `OPUS_GET_EXPERT_FRAME_DURATION` | Present | Equivalent | `SetExpertFrameDuration`, `ExpertFrameDuration`; all-rate/PCM/multistream tests and `opusref` semantic comparisons |
@@ -106,4 +106,4 @@ marked `Out of scope` rather than treated as core parity.
 | `OPUS_PROJECTION_GET_DEMIXING_MATRIX_GAIN` | Present | Equivalent | `MappingMatrix.Gain`; matrix validation and projection interoperability tests |
 | `OPUS_PROJECTION_GET_DEMIXING_MATRIX_SIZE` | Present | Equivalent | Matrix dimensions and serialized byte size; construction/serialization tests |
 | `OPUS_PROJECTION_GET_DEMIXING_MATRIX` | Present | Equivalent | `MappingMatrix.Bytes` and projection decoder construction; round-trip and libopus tests |
-| Generic/multistream CTLs on projection states | Present | Equivalent | `ProjectionEncoder` forwards every encoder control to its inner multistream encoder, as `opus_projection_encoder_ctl` does; `ProjectionDecoder` provides gain, PLC and FEC |
+| Generic/multistream CTLs on projection states | Present | Partial | `ProjectionEncoder` forwards most encoder controls to its inner multistream encoder but lacks the `GetBandwidth` alias (`Bandwidth` exists). `ProjectionDecoder` provides `FinalRange`, `StreamDecoder`, gain, PLC and explicit-duration FEC, but lacks the aggregate `Bandwidth`/`GetBandwidth`, `Mapping`, `GetLastPacketDuration`, legacy `DecodeFEC`, and phase-inversion controls. Per-stream access through `StreamDecoder` covers the remaining controls |

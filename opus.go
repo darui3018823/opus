@@ -146,9 +146,12 @@ type Encoder struct {
 	// count of the last SILK-coded packet (0 after a SILK re-init), which
 	// drives the resampler hand-over on mono<->stereo transitions.
 	silkPrevChannels int
-	// silkStaleSideBuf is the side channel's inputBuf during a stereo ->
-	// mono prefill at a new SILK rate (see silkInternalRateControl).
-	silkStaleSideBuf []int16
+	// silkStaleSideBuf / silkStaleSideDelay / silkStaleSideRes hold the side
+	// channel's old-rate inputBuf and resampler state during a stereo -> mono
+	// rate switch or prefill (see silkInternalRateControl / switchSILKRateMidStream).
+	silkStaleSideBuf   []int16
+	silkStaleSideDelay []int16
+	silkStaleSideRes   *silk.Resampler
 	// silkMinInternalRate / silkMaxInternalRate are the packet's
 	// silk_mode.minInternalSampleRate / maxInternalSampleRate.
 	silkMinInternalRate, silkMaxInternalRate int
@@ -2389,6 +2392,11 @@ func (e *Encoder) encodeOneCELTFrameMax(pcm []float64, maxBytes int) ([]byte, er
 // SILK front end applies the resampler's delay itself. The result holds
 // int16/32768 values and has exactly want samples (interleaved).
 func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
+	defer func() {
+		e.silkStaleSideBuf = nil
+		e.silkStaleSideDelay = nil
+		e.silkStaleSideRes = nil
+	}()
 	if e.channels == 2 && e.streamChannels == 1 {
 		// nChannelsAPI == 2, nChannelsInternal == 1: combine L/R before the
 		// mono channel's resampler; on the first mono frame after a stereo
@@ -2396,6 +2404,18 @@ func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 		e.silkDownmix = silk.DownmixToMonoInto(e.silkDownmix, pcm)
 		mono := e.silkDownmix
 		if len(e.silkInputResamplers) == 0 {
+			if e.silkPrevChannels == 2 && e.silkStaleSideRes != nil {
+				// New rate equals API rate, old side channel ran at a different
+				// rate: compute the old side resampler output for the first
+				// mono frame and let the front end average it before inputBuf+1.
+				firstIn := min(len(mono), e.sampleRate*e.silkFrameMsOrDefault()/1000)
+				in := slices.Grow(e.silkInScratch[0][:0], firstIn)[:firstIn]
+				silk.Float2Int16s(in, mono[:firstIn])
+				e.silkInScratch[0] = in
+				out1 := e.silkStaleSideRes.ProcessAppend(e.silkResScratch[1][:0], in)
+				e.silkResScratch[1] = out1
+				e.silkEncoder.SetFirstFrameSideAverage(out1, e.silkStaleSideBuf)
+			}
 			return mono
 		}
 		in := slices.Grow(e.silkInScratch[0][:0], len(mono))[:len(mono)]
@@ -2403,25 +2423,43 @@ func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 		e.silkInScratch[0] = in
 		out0 := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in)
 		e.silkResScratch[0] = out0
-		if e.silkPrevChannels == 2 && len(e.silkInputResamplers) > 1 {
+		if e.silkPrevChannels == 2 {
 			// Only the first SILK frame is averaged (nFramesEncoded == 0),
 			// and only its input runs through the side resampler.
 			firstIn := min(len(in), e.sampleRate*e.silkFrameMsOrDefault()/1000)
-			out1 := e.silkInputResamplers[1].ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
-			e.silkResScratch[1] = out1
 			firstOut := min(len(out0), e.silkSampleRate*e.silkFrameMsOrDefault()/1000)
-			for i := range out0[:firstOut] {
-				switch {
-				case i < len(out1):
-					out0[i] = int16((int32(out0[i]) + int32(out1[i])) >> 1)
-				case e.silkStaleSideBuf != nil:
-					// The side channel ran at a lower rate: past its own
-					// output, its inputBuf holds what earlier frames left.
-					var stale int32
-					if 2+i < len(e.silkStaleSideBuf) {
-						stale = int32(e.silkStaleSideBuf[2+i])
+			var out1 []int16
+			switch {
+			case e.silkStaleSideDelay != nil:
+				// Old side channel ran at the API rate (pure delay line).
+				d := len(e.silkStaleSideDelay)
+				out1 = slices.Grow(e.silkResScratch[1][:0], firstIn)[:firstIn]
+				copy(out1, e.silkStaleSideDelay[:min(d, firstIn)])
+				if firstIn > d {
+					copy(out1[d:], in[:firstIn-d])
+				}
+				e.silkResScratch[1] = out1
+			case e.silkStaleSideRes != nil:
+				out1 = e.silkStaleSideRes.ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
+				e.silkResScratch[1] = out1
+			case len(e.silkInputResamplers) > 1:
+				out1 = e.silkInputResamplers[1].ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
+				e.silkResScratch[1] = out1
+			}
+			if out1 != nil {
+				for i := range out0[:firstOut] {
+					switch {
+					case i < len(out1):
+						out0[i] = int16((int32(out0[i]) + int32(out1[i])) >> 1)
+					case e.silkStaleSideBuf != nil:
+						// The side channel ran at a lower rate: past its own
+						// output, its inputBuf holds what earlier frames left.
+						var stale int32
+						if 2+i < len(e.silkStaleSideBuf) {
+							stale = int32(e.silkStaleSideBuf[2+i])
+						}
+						out0[i] = int16((int32(out0[i]) + stale) >> 1)
 					}
-					out0[i] = int16((int32(out0[i]) + stale) >> 1)
 				}
 			}
 		}
@@ -3273,9 +3311,15 @@ func (e *Encoder) Reset() error {
 		}
 	}
 	if silkRate, ok := silkEncodeSampleRate(e.sampleRate); ok && e.silkSampleRate != silkRate {
+		var allowSwitch, inWB bool
+		if e.silkEncoder != nil {
+			allowSwitch = e.silkEncoder.AllowBandwidthSwitch()
+			inWB = e.silkEncoder.InWBModeWithoutVariableLP()
+		}
 		if err := e.rebuildSILKEncoder(silkRate); err != nil {
 			return err
 		}
+		e.silkEncoder.HoldControlState(allowSwitch, inWB)
 	} else if e.silkEncoder != nil {
 		e.silkEncoder.Reset()
 		for _, r := range e.silkInputResamplers {
@@ -3306,6 +3350,9 @@ func (e *Encoder) Reset() error {
 	e.silkOpusCanSwitch = false
 	e.nonfinalFrame = false
 	e.silkPrevChannels = 0
+	e.silkStaleSideBuf = nil
+	e.silkStaleSideDelay = nil
+	e.silkStaleSideRes = nil
 	clear(e.celtPrefillTail)
 	e.streamStarted = false
 	e.peakSignalEnergy = 0

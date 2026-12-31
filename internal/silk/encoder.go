@@ -150,11 +150,22 @@ type Encoder struct {
 	prevStreamChannels int
 	toMono             bool
 
+	// firstSideAvgActive/firstSideOut/firstSideStaleBuf handle a stereo -> mono
+	// switch whose new rate equals the API rate while the old side resampler ran
+	// at a different rate: the first mono frame averages the equal-rate mid
+	// resampler output with the old side resampler output before inputBuf+1.
+	firstSideAvgActive bool
+	firstSideOut       []int16
+	firstSideStaleBuf  []int16
 	// Input buffer (silk_encoder_state_FLP.x_buf): [ltp_mem_length history |
 	// frame_length coded frame | LA_SHAPE_MS look-ahead] in [-1,1]. New input
 	// lands at xBuf[ltpMem+laShape:], so the coded frame trails the caller's
 	// frame by LA_SHAPE_MS (5 ms) exactly as in libopus. pitchHist aliases the
 	// history region.
+	// xBuf is libopus's fixed-size silk_encoder_state_FLP.x_buf
+	// (2*MAX_FRAME_LENGTH + LA_SHAPE_MS*MAX_FS_KHZ = 720 samples). Keeping the
+	// full array across 10/20 ms and mid-stream rate switches preserves the
+	// untouched tail that silk_setup_resamplers reads on a rate switch.
 	xBuf      []float64
 	pitchHist []float64 // Past ltp_mem_length input samples, [-1,1]
 	// Front end (front_end.go): the Opus-layer input rate, the libopus
@@ -417,7 +428,7 @@ func NewEncoderWithFrameMs(sampleRate, channels, frameMs int) (*Encoder, error) 
 		ltpState:         make([]int16, silkLTPMemLengthMs*(sampleRate/1000)),
 		nsq:              newSilkNSQState(frameSize, silkLTPMemLengthMs*(sampleRate/1000)),
 
-		xBuf:                 make([]float64, (peLtpMemLengthMs+silkLAShapeMs)*(sampleRate/1000)+frameSize),
+		xBuf:                 make([]float64, silkMaxXBufLen),
 		prevLagForPitch:      0,
 		ltpCorrState:         0,
 		firstFrameAfterReset: true,
@@ -602,7 +613,6 @@ func (e *Encoder) EncodeMultiWithEncoder(enc *entcode.Encoder, pcm []float64, nF
 			e.side.pendingLBRR, e.side.pendingLBRRFrames = nil, 0
 		}
 	}
-	e.beginDTXPacket()
 	if streamChannels == 2 {
 		defer func() { e.prevStreamChannels = 2 }()
 		return e.encodeMultiStereoWithEncoder(enc, pcm, nFrames)
@@ -614,6 +624,7 @@ func (e *Encoder) EncodeMultiWithEncoder(enc *entcode.Encoder, pcm []float64, nF
 		}
 		defer func() { e.prevStreamChannels = 1 }()
 	}
+	e.beginDTXPacket()
 	prevPacketFrames := e.packetFrames
 	e.packetFrames = nFrames
 	defer func() {
@@ -712,6 +723,9 @@ func (e *Encoder) encodeMultiStereoWithEncoder(enc *entcode.Encoder, pcm []float
 	if e.prevStreamChannels == 1 {
 		e.enterStereoStream()
 	}
+	// silk_Encode sets inDTX = useDTX on every channel after any mono ->
+	// stereo side-channel re-initialisation (enc_API.c:253,273).
+	e.beginDTXPacket()
 	// nFramesPerPacket for both channels (silk_LTP_scale_ctrl's round_loss).
 	prevPacketFrames, prevSidePacketFrames := e.packetFrames, e.side.packetFrames
 	e.packetFrames, e.side.packetFrames = nFrames, nFrames
@@ -1179,6 +1193,9 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 // past the coded frame regardless of the complexity-dependent la_shape.
 const silkLAShapeMs = 5
 
+// silkMaxXBufLen is libopus's 2*MAX_FRAME_LENGTH + LA_SHAPE_MS*MAX_FS_KHZ.
+const silkMaxXBufLen = 2*silkMaxFrameLength + silkLAShapeMs*16
+
 // ltpMemLength returns ltp_mem_length in samples.
 func (e *Encoder) ltpMemLength() int {
 	return peLtpMemLengthMs * (e.sampleRate / 1000)
@@ -1196,13 +1213,15 @@ func (e *Encoder) pushInputFrame(input []float64) []float64 {
 	ltpMem := e.ltpMemLength()
 	la := e.laShapeLength()
 	want := ltpMem + la + e.frameSize
-	if len(e.xBuf) != want {
-		e.xBuf = make([]float64, want)
+	if len(e.xBuf) < silkMaxXBufLen {
+		buf := make([]float64, silkMaxXBufLen)
+		copy(buf, e.xBuf)
+		e.xBuf = buf
 	}
 	e.pitchHist = e.xBuf[:ltpMem]
-	copy(e.xBuf[ltpMem+la:], input[:e.frameSize])
+	copy(e.xBuf[ltpMem+la:want], input[:e.frameSize])
 	e.addAntiDenormalOffsets()
-	e.lastXBuf = append(e.lastXBuf[:0], e.xBuf...)
+	e.lastXBuf = append(e.lastXBuf[:0], e.xBuf[:want]...)
 	return e.xBuf[ltpMem : ltpMem+e.frameSize]
 }
 
@@ -1222,10 +1241,11 @@ func (e *Encoder) codedFrameLookahead() []float64 {
 // Like libopus it leaves the last frame's input in the tail, which a
 // mid-stream rate switch resamples with the history (silk_setup_resamplers).
 func (e *Encoder) advanceInputBuffer() {
-	if len(e.xBuf) < e.frameSize {
+	keep := e.ltpMemLength() + e.laShapeLength()
+	if len(e.xBuf) < e.frameSize+keep {
 		return
 	}
-	copy(e.xBuf, e.xBuf[e.frameSize:])
+	copy(e.xBuf[:keep], e.xBuf[e.frameSize:e.frameSize+keep])
 }
 
 // snapshotFrameStateInto stores the same state as snapshotFrameState in
@@ -2511,6 +2531,15 @@ func (e *Encoder) AllowBandwidthSwitch() bool {
 	return e.allowBandwidthSwitch
 }
 
+// HoldControlState sets the held encControl outputs (allowBandwidthSwitch and
+// inWBmodeWithoutVariableLP) so they survive a rate rebuild inside
+// OPUS_RESET_STATE, matching libopus's silk_InitEncoder(..., &dummy).
+func (e *Encoder) HoldControlState(allowBandwidthSwitch, inWBWithoutLP bool) {
+	e.heldAllowBandwidthSwitch = allowBandwidthSwitch
+	e.heldInWBWithoutLP = inWBWithoutLP
+	e.controlHeld = true
+}
+
 func (e *Encoder) LastSILKInfo() (signalType, offset int) {
 	st := e.prevSignalType
 	return st, int(silkQuantizationOffsetsQ10[st>>1][e.lastQuantOffsetType])
@@ -3223,12 +3252,13 @@ func (e *Encoder) SetOpusActivity(activity int) {
 func (e *Encoder) PacketDTX() bool { return e.lastPacketDTX }
 
 // NoSpeechDTX is SILK's part of OPUS_GET_IN_DTX: every coded channel has
-// been inactive for NB_SPEECH_FRAMES_BEFORE_DTX frames.
+// been inactive for NB_SPEECH_FRAMES_BEFORE_DTX frames. When only the mid
+// channel was coded (prev_decode_only_middle), the side channel is skipped.
 func (e *Encoder) NoSpeechDTX() bool {
 	if e.noSpeechCounter < silkNBSpeechFramesBeforeDTX {
 		return false
 	}
-	if e.streamChannels == 2 && e.side != nil {
+	if e.streamChannels == 2 && e.side != nil && !e.prevOnlyMiddle {
 		return e.side.noSpeechCounter >= silkNBSpeechFramesBeforeDTX
 	}
 	return true

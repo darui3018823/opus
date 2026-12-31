@@ -25,11 +25,6 @@ func (e *Encoder) SetFrameMs(ms int) error {
 
 		// x_buf keeps its full fixed-size storage across 10/20 ms switches
 		// (matching libopus's static x_buf[720]); only pitchHist is re-sliced.
-		if len(e.xBuf) < silkMaxXBufLen {
-			xBuf := make([]float64, silkMaxXBufLen)
-			copy(xBuf, e.xBuf)
-			e.xBuf = xBuf
-		}
 		e.pitchHist = e.xBuf[:ltpMem]
 
 		// NSQ: xq / sLTP_shp keep their first ltp_mem_length samples.

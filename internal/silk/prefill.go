@@ -110,22 +110,25 @@ func (e *Encoder) prefillFrame(frame []float64) {
 	e.lpFilterFrame(frame)
 	ltpMem := e.ltpMemLength()
 	la := e.laShapeLength()
-	if len(e.xBuf) < silkMaxXBufLen {
-		buf := make([]float64, silkMaxXBufLen)
-		copy(buf, e.xBuf)
-		e.xBuf = buf
-	}
+	e.syncXBuf()
 	e.pitchHist = e.xBuf[:ltpMem]
 	end := ltpMem + la
 	copy(e.xBuf[end:end+n], frame)
+	for i, v := range frame {
+		s := float32(v * 32768)
+		e.xBuf32[end+i] = s
+		e.xBuf16[end+i] = silkFloat2Int16Even(float64(s))
+	}
 	step := n >> 3
 	for i := 0; i < 8; i++ {
 		idx := end + i*step
-		v := float32(e.xBuf[idx] * 32768)
-		v += float32(float32(1-(i&2)) * 1e-6)
+		v := e.xBuf32[idx] + float32(1-(i&2))*1e-6
+		e.xBuf32[idx] = v
 		e.xBuf[idx] = float64(v) / 32768
 	}
 	copy(e.xBuf[:end], e.xBuf[n:n+end])
+	copy(e.xBuf32[:end], e.xBuf32[n:n+end])
+	copy(e.xBuf16[:end], e.xBuf16[n:n+end])
 	e.frameCounter++
 }
 
@@ -173,10 +176,10 @@ func (e *Encoder) CarryPacketState(src *Encoder) {
 	// and inputBuf[1] is sStereo.sMid[1], which the re-init keeps: the
 	// oldest sample of the old line.
 	mono := e.channels == 1 || e.streamChannels == 1
-	e.encInputDelay = make([]float64, e.frontEndDelay(mono))
+	e.encInputDelay = make([]int16, e.frontEndDelay(mono))
 	if mono && len(e.encInputDelay) > 0 {
 		if e.channels == 2 && src.prevStreamChannels == 2 {
-			e.encInputDelay[0] = float64(src.stereoState.sMid[1]) / 32768
+			e.encInputDelay[0] = src.stereoState.sMid[1]
 		} else if len(src.encInputDelay) > 0 {
 			e.encInputDelay[0] = src.encInputDelay[0]
 		}
@@ -184,6 +187,6 @@ func (e *Encoder) CarryPacketState(src *Encoder) {
 	// On a stereo -> mono prefill at equal rate, only the mid channel is
 	// re-initialised; the side channel keeps its equal-rate resampler delay.
 	if e.channels == 2 && e.streamChannels == 1 && src.prevStreamChannels == 2 && e.side != nil && src.side != nil && e.sampleRate == src.sampleRate {
-		e.side.encInputDelay = append([]float64(nil), src.side.encInputDelay...)
+		e.side.encInputDelay = append([]int16(nil), src.side.encInputDelay...)
 	}
 }

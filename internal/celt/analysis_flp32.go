@@ -192,15 +192,16 @@ func transientAnalysis32(p *transientPasses, C int, allowWeakTransients bool, to
 		// Harmonic mean discarding the unreliable boundaries; the data is
 		// smooth, so only 1/4th of the samples are used.
 		unmask := 0
+		scale := float32(64 * norm)
 		for i := 12; i < len2-5; i += 4 {
-			v := math.Floor(float64(float32(float32(64*norm) * float32(tmp[i]+float32(1e-15)))))
-			if v < 0 {
-				v = 0
+			v := scale * (tmp[i] + float32(1e-15))
+			var idx int
+			if v >= 127 {
+				idx = 127
+			} else if v > 0 {
+				idx = int(v)
 			}
-			if v > 127 {
-				v = 127
-			}
-			unmask += transientInvTable[int(v)]
+			unmask += transientInvTable[idx]
 		}
 		// Normalize, compensate for the 1/4th of the sample and the factor of
 		// 6 in the inverse table.
@@ -287,32 +288,40 @@ func noiseFloors(lsbDepth int) (floors [NumBands48000]float32) {
 func dynallocAnalysis32Scratch(bandLogE, bandLogE2, oldBandE []float64, nbEBands, start, end, C, lsbDepth, lm int,
 	isTransient, vbr, constrainedVBR bool, effectiveBytes int, lfe bool, surroundDynalloc []float64,
 	toneFreq, toneishness float32, analysis *AnalysisInfo, wantImportance bool, sc *dynallocScratch) dynallocAnalysisResult {
+	return dynallocAnalysis32Fast(bandLogE, bandLogE2, oldBandE, nbEBands, start, end, C, lsbDepth, lm,
+		isTransient, vbr, constrainedVBR, effectiveBytes, lfe, surroundDynalloc, toneFreq, toneishness, analysis, wantImportance, sc, true, true)
+}
+
+// dynallocAnalysis32Fast skips the spreadWeight and maxDepth work when the
+// caller will not read them (e.g. hybrid frames).
+func dynallocAnalysis32Fast(bandLogE, bandLogE2, oldBandE []float64, nbEBands, start, end, C, lsbDepth, lm int,
+	isTransient, vbr, constrainedVBR bool, effectiveBytes int, lfe bool, surroundDynalloc []float64,
+	toneFreq, toneishness float32, analysis *AnalysisInfo, wantImportance bool, sc *dynallocScratch, needSpread, needMaxDepth bool) dynallocAnalysisResult {
 	if sc == nil {
 		sc = &dynallocScratch{}
 	}
 	if cap(sc.ints) < 3*nbEBands {
 		sc.ints = make([]int, 3*nbEBands)
 	}
-	if cap(sc.f32) < (C+1)*nbEBands {
-		sc.f32 = make([]float32, (C+1)*nbEBands)
-	}
-	if cap(sc.mask) < nbEBands {
-		sc.mask = make([]float32, nbEBands)
-		sc.sig = make([]float32, nbEBands)
-	}
 	ints := sc.ints[:3*nbEBands]
-	for i := range ints {
-		ints[i] = 0
-	}
-	f32 := sc.f32[:(C+1)*nbEBands]
-	for i := range f32 {
-		f32[i] = 0
-	}
+	clear(ints)
 	res := dynallocAnalysisResult{
 		offsets:      ints[:nbEBands:nbEBands],
 		importance:   ints[nbEBands : 2*nbEBands : 2*nbEBands],
 		spreadWeight: ints[2*nbEBands : 3*nbEBands : 3*nbEBands],
 	}
+	skipDyn := effectiveBytes < 30+5*lm || lfe
+	if skipDyn && !needSpread && !needMaxDepth {
+		for i := start; i < end; i++ {
+			res.importance[i] = 13
+		}
+		return res
+	}
+	if cap(sc.f32) < (C+1)*nbEBands {
+		sc.f32 = make([]float32, (C+1)*nbEBands)
+	}
+	f32 := sc.f32[:(C+1)*nbEBands]
+	clear(f32)
 	follower := f32[: C*nbEBands : C*nbEBands]
 	bandLogE3 := f32[C*nbEBands : (C+1)*nbEBands : (C+1)*nbEBands]
 	if sc.noiseDepth != lsbDepth {
@@ -320,22 +329,27 @@ func dynallocAnalysis32Scratch(bandLogE, bandLogE2, oldBandE []float64, nbEBands
 	}
 	noiseFloor := &sc.noiseFloor
 	maxDepth := float32(-31.9)
-	for c := 0; c < C; c++ {
-		for i := 0; i < end; i++ {
-			if d := float32(bandLogE[c*nbEBands+i]) - noiseFloor[i]; d > maxDepth {
-				maxDepth = d
+	if needSpread || needMaxDepth {
+		for c := 0; c < C; c++ {
+			for i := 0; i < end; i++ {
+				if d := float32(bandLogE[c*nbEBands+i]) - noiseFloor[i]; d > maxDepth {
+					maxDepth = d
+				}
 			}
 		}
+		res.maxDepth = maxDepth
 	}
-	res.maxDepth = maxDepth
-	{
+	if needSpread {
+		if cap(sc.mask) < nbEBands {
+			sc.mask = make([]float32, nbEBands)
+			sc.sig = make([]float32, nbEBands)
+		}
 		// Compute a really simple masking model to avoid taking into account
 		// completely masked bands when computing the spreading decision.
 		mask := sc.mask[:nbEBands]
 		sig := sc.sig[:nbEBands]
-		for i := range mask {
-			mask[i], sig[i] = 0, 0
-		}
+		clear(mask)
+		clear(sig)
 		for i := 0; i < end; i++ {
 			mask[i] = float32(bandLogE[i]) - noiseFloor[i]
 		}
@@ -381,7 +395,7 @@ func dynallocAnalysis32Scratch(bandLogE, bandLogE2, oldBandE []float64, nbEBands
 	// Make sure that dynamic allocation can't make us bust the budget. We
 	// enable the feature starting at 24 kb/s for 20-ms frames and 96 kb/s for
 	// 2.5 ms frames.
-	if effectiveBytes < 30+5*lm || lfe {
+	if skipDyn {
 		for i := start; i < end; i++ {
 			res.importance[i] = 13
 		}
@@ -862,35 +876,99 @@ func allocTrimAnalysis32(X []float32, bandLogE []float64, nbEBands, end, lm, C, 
 }
 
 // transientBackward1 runs the backward pass that computes the pre-echo
-// threshold, in place, and returns its maximum.
+// threshold, in place (storing every 4th entry read by transientAnalysis32),
+// and returns its maximum.
 func transientBackward1(tmp []float32) (maxE float32) {
-	var mem0 float32
-	for i := len(tmp) - 1; i >= 0; i-- {
+	var mem0, max0 float32
+	i := len(tmp) - 1
+	for ; i >= 0 && i&3 != 3; i-- {
 		mem0 = tmp[i] + float32(float32(0.875)*mem0)
-		v := float32(0.125) * mem0
-		tmp[i] = v
-		if v > maxE {
-			maxE = v
+		if mem0 > max0 {
+			max0 = mem0
+		}
+		if i&3 == 0 {
+			tmp[i] = float32(0.125) * mem0
 		}
 	}
-	return maxE
+	for ; i >= 3; i -= 4 {
+		t := tmp[i-3 : i+1 : i+1]
+		mem0 = t[3] + float32(float32(0.875)*mem0)
+		if mem0 > max0 {
+			max0 = mem0
+		}
+		mem0 = t[2] + float32(float32(0.875)*mem0)
+		if mem0 > max0 {
+			max0 = mem0
+		}
+		mem0 = t[1] + float32(float32(0.875)*mem0)
+		if mem0 > max0 {
+			max0 = mem0
+		}
+		mem0 = t[0] + float32(float32(0.875)*mem0)
+		if mem0 > max0 {
+			max0 = mem0
+		}
+		t[0] = float32(0.125) * mem0
+	}
+	return float32(0.125) * max0
 }
 
 // transientBackward2 is transientBackward1 for two channels at once.
 func transientBackward2(tmpA, tmpB []float32) (maxA, maxB float32) {
-	var memA, memB float32
+	var memA, memB, mA, mB float32
 	tmpB = tmpB[:len(tmpA)]
-	for i := len(tmpA) - 1; i >= 0; i-- {
+	i := len(tmpA) - 1
+	for ; i >= 0 && i&3 != 3; i-- {
 		memA = tmpA[i] + float32(float32(0.875)*memA)
 		memB = tmpB[i] + float32(float32(0.875)*memB)
-		va, vb := float32(0.125)*memA, float32(0.125)*memB
-		tmpA[i], tmpB[i] = va, vb
-		if va > maxA {
-			maxA = va
+		if memA > mA {
+			mA = memA
 		}
-		if vb > maxB {
-			maxB = vb
+		if memB > mB {
+			mB = memB
+		}
+		if i&3 == 0 {
+			tmpA[i] = float32(0.125) * memA
+			tmpB[i] = float32(0.125) * memB
 		}
 	}
-	return maxA, maxB
+	for ; i >= 3; i -= 4 {
+		a := tmpA[i-3 : i+1 : i+1]
+		b := tmpB[i-3 : i+1 : i+1]
+		memA = a[3] + float32(float32(0.875)*memA)
+		memB = b[3] + float32(float32(0.875)*memB)
+		if memA > mA {
+			mA = memA
+		}
+		if memB > mB {
+			mB = memB
+		}
+		memA = a[2] + float32(float32(0.875)*memA)
+		memB = b[2] + float32(float32(0.875)*memB)
+		if memA > mA {
+			mA = memA
+		}
+		if memB > mB {
+			mB = memB
+		}
+		memA = a[1] + float32(float32(0.875)*memA)
+		memB = b[1] + float32(float32(0.875)*memB)
+		if memA > mA {
+			mA = memA
+		}
+		if memB > mB {
+			mB = memB
+		}
+		memA = a[0] + float32(float32(0.875)*memA)
+		memB = b[0] + float32(float32(0.875)*memB)
+		if memA > mA {
+			mA = memA
+		}
+		if memB > mB {
+			mB = memB
+		}
+		a[0] = float32(0.125) * memA
+		b[0] = float32(0.125) * memB
+	}
+	return float32(0.125) * mA, float32(0.125) * mB
 }

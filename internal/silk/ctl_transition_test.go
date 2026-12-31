@@ -73,9 +73,9 @@ func TestEnterStereoStreamDelayLineGuard(t *testing.T) {
 	d := enc.frontEndDelay(false)
 	// Simulate CarryRateSwitchState leaving a d-sample stereo delay line
 	// before enterStereoStream runs.
-	enc.encInputDelay = make([]float64, d)
+	enc.encInputDelay = make([]int16, d)
 	for i := range enc.encInputDelay {
-		enc.encInputDelay[i] = float64(i+1) / 32768
+		enc.encInputDelay[i] = int16(i + 1)
 	}
 	enc.enterStereoStream()
 	if len(enc.encInputDelay) != d {
@@ -84,7 +84,7 @@ func TestEnterStereoStreamDelayLineGuard(t *testing.T) {
 	if len(enc.side.encInputDelay) != d {
 		t.Fatalf("expected side delay len %d, got %d", d, len(enc.side.encInputDelay))
 	}
-	if enc.encInputDelay[0] != float64(1)/32768 {
+	if enc.encInputDelay[0] != 1 {
 		t.Fatalf("expected first delay sample preserved, got %v", enc.encInputDelay[0])
 	}
 }

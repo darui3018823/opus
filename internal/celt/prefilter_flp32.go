@@ -657,6 +657,29 @@ func (e *Encoder) runPrefilter(in [][]float32, N, overlap int, enabled bool, tfE
 	CC := len(in)
 	maxPeriod := combFilterMaxPeriod
 	minPeriod := combFilterMinPeriod
+	if !enabled && e.prefilterGain == 0 {
+		// Fast path (always taken in hybrid and when prefilter is off with zero
+		// previous gain): no comb filtering runs, so update overlap and shift
+		// prefilterMem directly without copying the frame into pre first.
+		if e.prefilterPeriod < minPeriod {
+			e.prefilterPeriod = minPeriod
+		}
+		for c := 0; c < CC; c++ {
+			copy(in[c][:overlap], e.overlap[c])
+			copy(e.overlap[c], in[c][N:N+overlap])
+			mem := e.prefilterMem[c]
+			if N < maxPeriod {
+				copy(mem, mem[N:maxPeriod])
+				copy(mem[maxPeriod-N:], in[c][overlap:overlap+N])
+			} else {
+				copy(mem, in[c][overlap+N-maxPeriod:overlap+N])
+			}
+		}
+		return prefilterResult{
+			pitchIndex: minPeriod,
+			tapset:     e.tapsetDecision,
+		}
+	}
 	// pre is prefilterMem extended by the frame.
 	pre := e.prefilterPre
 	for c := 0; c < CC; c++ {

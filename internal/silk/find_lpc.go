@@ -101,14 +101,20 @@ func silkFindLPCF32Into(
 		aTmpBuf = make([]float64, order)
 		q16Buf = make([]int32, order)
 	}
+	wantInterp := useInterpolatedNLSFs && !firstFrameAfterReset && nbSubfr == 4 && len(prevNLSFQ15) == order
+	var halfCorrArr [kernels.BurgOrder]float64
+	var saveHalf []float64
+	if wantInterp && order <= len(halfCorrArr) {
+		saveHalf = halfCorrArr[:order]
+	}
 	// Burg AR analysis for the full frame
-	a, resNrg := silkBurgModifiedF32Into(aBuf[:order], x[:subfrLength*nbSubfr], minInvGain, subfrLength, nbSubfr, order)
+	a, resNrg := silkBurgModifiedF32Core(aBuf[:order], x[:subfrLength*nbSubfr], minInvGain, subfrLength, nbSubfr, order, saveHalf, nil)
 
-	if useInterpolatedNLSFs && !firstFrameAfterReset && nbSubfr == 4 && len(prevNLSFQ15) == order {
+	if wantInterp {
 		// Optimal solution for last 10 ms (subframes 2 and 3); subtract residual energy here
 		halfSubfr := 2
 		secondStart := halfSubfr * subfrLength
-		aTmp, secondNrg := silkBurgModifiedF32Into(aTmpBuf[:order], x[secondStart:subfrLength*nbSubfr], minInvGain, subfrLength, halfSubfr, order)
+		aTmp, secondNrg := silkBurgModifiedF32Core(aTmpBuf[:order], x[secondStart:subfrLength*nbSubfr], minInvGain, subfrLength, halfSubfr, order, nil, saveHalf)
 		resNrg = float64(float32(resNrg - secondNrg))
 
 		// Convert last-half AR to NLSFs
@@ -117,28 +123,40 @@ func silkFindLPCF32Into(
 		// Search over interpolation indices to find the one with lowest residual energy
 		resNrg2nd := float64(math.MaxFloat32)
 		var nlsf0Arr [silkMaxLPCOrder]int16
-		var aInterpArr [silkMaxLPCOrder]float64
-		var lpcResArr [256]float32
-		nlsf0Q15, aInterp, lpcRes := nlsf0Arr[:], aInterpArr[:], lpcResArr[:]
+		var aQ12Arr [silkMaxLPCOrder]int16
+		var coefArr [silkMaxLPCOrder]float32
+		var lpcResArr [128]float32
+		nlsf0Q15, aQ12, coef32, lpcRes := nlsf0Arr[:], aQ12Arr[:], coefArr[:], lpcResArr[:]
 		if order > len(nlsf0Arr) {
-			nlsf0Q15, aInterp = make([]int16, order), make([]float64, order)
+			nlsf0Q15 = make([]int16, order)
+			aQ12 = make([]int16, order)
+			coef32 = make([]float32, order)
 		}
-		if 2*subfrLength > len(lpcResArr) {
-			lpcRes = make([]float32, 2*subfrLength)
+		resLen := subfrLength - order
+		if resLen > len(lpcResArr) {
+			lpcRes = make([]float32, resLen)
 		}
-		nlsf0Q15, aInterp, lpcRes = nlsf0Q15[:order], aInterp[:order], lpcRes[:2*subfrLength]
+		nlsf0Q15, aQ12, coef32, lpcRes = nlsf0Q15[:order], aQ12[:order], coef32[:order], lpcRes[:resLen]
 
 		for k := 3; k >= 0; k-- {
-			// Interpolate NLSFs for first half
-			silkInterpolate(nlsf0Q15, prevNLSFQ15, targetNLSFQ15, k, order)
+			// Interpolate NLSFs for first half and convert to LPC
+			if k == 0 {
+				aQ12 = nlsfToLPCLibopusInto(aQ12, prevNLSFQ15, order)
+			} else {
+				silkInterpolate(nlsf0Q15, prevNLSFQ15, targetNLSFQ15, k, order)
+				aQ12 = nlsfToLPCLibopusInto(aQ12, nlsf0Q15, order)
+			}
+			for i := 0; i < order; i++ {
+				coef32[i] = float32(aQ12[i]) * (1.0 / 4096.0)
+			}
 
-			// Convert to LPC for residual energy evaluation
-			silkNLSF2AFLP(aInterp, nlsf0Q15, order)
-
-			// Calculate residual energy with LSF interpolation
-			silkLPCAnalysisFilterF32(lpcRes, aInterp, x[:2*subfrLength], order)
-			resNrgInterp := float64(float32(silkEnergyF32(lpcRes[order:subfrLength]) +
-				silkEnergyF32(lpcRes[subfrLength+order:2*subfrLength])))
+			// Calculate residual energy with LSF interpolation on the two first-half
+			// subframes, skipping the discarded cross-subframe warm-up samples.
+			kernels.LPCResidual32(lpcRes, x[:subfrLength], coef32)
+			e0 := silkEnergyF32(lpcRes)
+			kernels.LPCResidual32(lpcRes, x[subfrLength:2*subfrLength], coef32)
+			e1 := silkEnergyF32(lpcRes)
+			resNrgInterp := float64(float32(e0 + e1))
 
 			// Determine whether current interpolated NLSFs are best so far
 			if resNrgInterp < resNrg {

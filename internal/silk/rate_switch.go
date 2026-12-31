@@ -86,11 +86,7 @@ func (e *Encoder) carryChannelRateSwitch(old *Encoder, mono bool) (*Resampler, e
 	newN := bufMs * e.sampleRate / 1000
 	xFIX := make([]int16, oldN)
 	for i := range xFIX {
-		var v float64
-		if i < len(old.xBuf) {
-			v = old.xBuf[i] * 32768
-		}
-		xFIX[i] = silkFloat2Int16Even(v)
+		xFIX[i] = silkFloat2Int16Even(float64(old.xBuf32[i]))
 	}
 	// Even at equal rates the decoder-direction resampler delays its
 	// input (delay_matrix_dec).
@@ -101,11 +97,11 @@ func (e *Encoder) carryChannelRateSwitch(old *Encoder, mono bool) (*Resampler, e
 	xAPI := tmp.Process(xFIX)
 	var res *Resampler
 	var xNew []int16
-	var line []float64
+	var line []int16
 	if mono {
-		var last float64
+		var last int16
 		if old.channels == 2 && old.prevStreamChannels == 2 {
-			last = float64(old.stereoState.sMid[1]) / 32768
+			last = old.stereoState.sMid[1]
 		} else if len(old.encInputDelay) > 0 {
 			last = old.encInputDelay[0]
 		}
@@ -121,7 +117,7 @@ func (e *Encoder) carryChannelRateSwitch(old *Encoder, mono bool) (*Resampler, e
 			if k := len(xAPI) - d + i; k >= 0 {
 				v = xAPI[k]
 			}
-			line = append(line, float64(v)/32768)
+			line = append(line, v)
 		}
 	} else {
 		r, err := NewEncoderResampler(api, e.sampleRate)
@@ -132,14 +128,18 @@ func (e *Encoder) carryChannelRateSwitch(old *Encoder, mono bool) (*Resampler, e
 		res = r
 	}
 	e.encInputDelay = line
-	copy(e.xBuf, old.xBuf)
-	for i := 0; i < newN && i < len(e.xBuf); i++ {
+	copy(e.xBuf32, old.xBuf32)
+	copy(e.xBuf16, old.xBuf16)
+	for i := 0; i < newN && i < len(e.xBuf32); i++ {
 		var v int16
 		if i < len(xNew) {
 			v = xNew[i]
 		}
-		e.xBuf[i] = float64(v) / 32768
+		e.xBuf32[i] = float32(v)
+		e.xBuf16[i] = v
 	}
+	e.xBufStale = true
+	e.syncXBuf()
 	e.pitchHist = e.xBuf[:e.ltpMemLength()]
 	return res, nil
 }

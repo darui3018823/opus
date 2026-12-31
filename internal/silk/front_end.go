@@ -99,37 +99,25 @@ func int16GridInto(dst, src []float64) {
 	}
 }
 
-// frontEndFrame quantises one input frame to the int16 grid and delays it
-// through the front-end delay line, returning the frame the VAD sees and the
-// coder pushes into x_buf. Values stay in [-1,1] (int16 / 32768).
-func (e *Encoder) frontEndFrame(input []float64, mono bool) []float64 {
+// frontEndFrameInt16 delays an already int16-quantised frame through the
+// front-end delay line, returning the frame the VAD sees and the coder pushes
+// into x_buf. When the delay is zero it returns input directly.
+func (e *Encoder) frontEndFrameInt16(input []int16, mono bool) []int16 {
 	n := len(input)
 	d := e.frontEndDelay(mono)
-	var q []float64
 	if d == 0 {
-		// q is the result; callers use it within the frame (the SILK
-		// encoder copies whatever it keeps), so it lives in scratch too.
-		q = scratchSlice(&e.frontEndOut, n)
-	} else {
-		// q is consumed below.
-		q = scratchSlice(&e.frontEndScratch, n)
-	}
-	int16GridInto(q, input)
-	if d == 0 {
-		return q
+		return input
 	}
 	if len(e.encInputDelay) != d {
-		e.encInputDelay = make([]float64, d)
+		e.encInputDelay = make([]int16, d)
 	}
 	if d >= n {
-		joined := append(append([]float64(nil), e.encInputDelay...), q...)
+		joined := append(append([]int16(nil), e.encInputDelay...), input...)
 		copy(e.encInputDelay, joined[n:])
 		return joined[:n]
 	}
-	if cap(e.frontEndOut) < n {
-		e.frontEndOut = make([]float64, n)
-	}
-	out := e.frontEndOut[:n] // fully written below
+	out := growInt16Slice(e.frontEndOut16, n)
+	e.frontEndOut16 = out
 	if mono && e.firstSideAvgActive && d > 1 {
 		// Equal-rate mid resampler (delay d-1) averaged with an old-rate side
 		// resampler output before applying the inputBuf + 1 (sMid[1]) offset.
@@ -139,13 +127,12 @@ func (e *Encoder) frontEndFrame(input []float64, mono bool) []float64 {
 		out[0] = e.encInputDelay[0]
 		var lastAvg int16
 		for i := 0; i < n; i++ {
-			var midV int32
+			var midV, sideV int32
 			if i < resD {
-				midV = int32(Float2Int16Sample(midDelay[i]))
+				midV = int32(midDelay[i])
 			} else {
-				midV = int32(Float2Int16Sample(q[i-resD]))
+				midV = int32(input[i-resD])
 			}
-			var sideV int32
 			if i < len(e.firstSideOut) {
 				sideV = int32(e.firstSideOut[i])
 			} else if 2+i < len(e.firstSideStaleBuf) {
@@ -153,20 +140,37 @@ func (e *Encoder) frontEndFrame(input []float64, mono bool) []float64 {
 			}
 			avg := int16((midV + sideV) >> 1)
 			if i+1 < n {
-				out[i+1] = float64(avg) / 32768
+				out[i+1] = avg
 			} else {
 				lastAvg = avg
 			}
 		}
-		e.encInputDelay[0] = float64(lastAvg) / 32768
-		copy(e.encInputDelay[1:], q[n-resD:])
+		e.encInputDelay[0] = lastAvg
+		copy(e.encInputDelay[1:], input[n-resD:])
 		e.firstSideOut = nil
 		e.firstSideStaleBuf = nil
 		return out
 	}
 	copy(out, e.encInputDelay)
-	copy(out[d:], q[:n-d])
-	copy(e.encInputDelay, q[n-d:])
+	copy(out[d:], input[:n-d])
+	copy(e.encInputDelay, input[n-d:])
+	return out
+}
+
+// frontEndFrame quantises one input frame to the int16 grid and delays it
+// through the front-end delay line, returning the frame the VAD sees and the
+// coder pushes into x_buf. Values stay in [-1,1] (int16 / 32768).
+func (e *Encoder) frontEndFrame(input []float64, mono bool) []float64 {
+	n := len(input)
+	q16 := growInt16Slice(e.frontEndScratch16, n)
+	e.frontEndScratch16 = q16
+	Float2Int16s(q16, input)
+	delayed := e.frontEndFrameInt16(q16, mono)
+	if cap(e.frontEndOut) < n {
+		e.frontEndOut = make([]float64, n)
+	}
+	out := e.frontEndOut[:n]
+	int16FrameToFloatInto(out, delayed)
 	return out
 }
 
@@ -182,9 +186,7 @@ func (e *Encoder) SideDelayLine() []int16 {
 		return nil
 	}
 	out := make([]int16, d)
-	for i := 0; i < d && i < len(e.side.encInputDelay); i++ {
-		out[i] = Float2Int16Sample(e.side.encInputDelay[i])
-	}
+	copy(out, e.side.encInputDelay)
 	return out
 }
 
@@ -243,6 +245,17 @@ func DownmixToMonoInto(dst, lr []float64) []float64 {
 	return mono
 }
 
+// DownmixToMonoInt16Into is DownmixToMono writing int16 samples directly into dst.
+func DownmixToMonoInt16Into(dst []int16, lr []float64) []int16 {
+	n := len(lr) / 2
+	dst = growInt16Slice(dst, n)
+	for i := 0; i < n; i++ {
+		sum := Float2Int16Sample(float64(float32(lr[2*i]) + float32(lr[2*i+1])))
+		dst[i] = int16(silkRShiftRound(int64(sum), 1))
+	}
+	return dst
+}
+
 // enterMonoStream continues a stereo encoder as a mono stream: silk_Encode
 // runs the mono channel's resampler on the downmix and, for the first mono
 // frame, averages it with the side channel's resampler output
@@ -258,17 +271,17 @@ func (e *Encoder) enterMonoStream() {
 		return
 	}
 	d := e.frontEndDelay(false)
-	line := make([]float64, d+1)
-	line[0] = float64(e.stereoState.sMid[1]) / 32768
+	line := make([]int16, d+1)
+	line[0] = e.stereoState.sMid[1]
 	for i := 0; i < d; i++ {
 		var a, b int32
 		if i < len(e.encInputDelay) {
-			a = int32(silkFloat2Int(e.encInputDelay[i] * 32768))
+			a = int32(e.encInputDelay[i])
 		}
 		if i < len(e.side.encInputDelay) {
-			b = int32(silkFloat2Int(e.side.encInputDelay[i] * 32768))
+			b = int32(e.side.encInputDelay[i])
 		}
-		line[i+1] = float64((a+b)>>1) / 32768
+		line[i+1] = int16((a + b) >> 1)
 	}
 	e.encInputDelay = line
 	e.clearTransitionLBRR()
@@ -296,7 +309,15 @@ func (e *Encoder) trackMonoStreamHistory(frame []float64) {
 		return
 	}
 	e.stereoState.sMid[0] = Float2Int16Sample(frame[len(frame)-1])
-	e.stereoState.sMid[1] = Float2Int16Sample(e.encInputDelay[0])
+	e.stereoState.sMid[1] = e.encInputDelay[0]
+}
+
+func (e *Encoder) trackMonoStreamHistoryInt16(frame []int16) {
+	if len(frame) == 0 || len(e.encInputDelay) == 0 {
+		return
+	}
+	e.stereoState.sMid[0] = frame[len(frame)-1]
+	e.stereoState.sMid[1] = e.encInputDelay[0]
 }
 
 // enterStereoStream continues a stereo encoder after mono frames:
@@ -310,9 +331,9 @@ func (e *Encoder) enterStereoStream() {
 	e.side.Reset()
 	e.side.stereoComponent = true
 	if len(e.encInputDelay) > e.frontEndDelay(false) {
-		e.encInputDelay = append([]float64(nil), e.encInputDelay[1:]...)
+		e.encInputDelay = append([]int16(nil), e.encInputDelay[1:]...)
 	}
-	e.side.encInputDelay = append([]float64(nil), e.encInputDelay...)
+	e.side.encInputDelay = append([]int16(nil), e.encInputDelay...)
 	// Mono -> stereo: the predictor history, side buffer, norms and width
 	// restart (sMid and silent_side_len carry on).
 	e.stereoState.predPrevQ13 = [2]int16{}
@@ -337,12 +358,30 @@ func (e *Encoder) addAntiDenormalOffsets() {
 		v := float32(e.xBuf[idx] * 32768)
 		v += float32(float32(1-(i&2)) * 1e-6)
 		e.xBuf[idx] = float64(v) / 32768
+		if idx < len(e.xBuf32) {
+			e.xBuf32[idx] = v
+		}
+	}
+}
+
+func (e *Encoder) addAntiDenormalOffsets32() {
+	base := e.ltpMemLength() + e.laShapeLength()
+	step := e.frameSize >> 3
+	for i := 0; i < 8; i++ {
+		idx := base + i*step
+		if idx >= len(e.xBuf32) {
+			break
+		}
+		e.xBuf32[idx] += float32(1-(i&2)) * 1e-6
 	}
 }
 
 // InputBufferFLP returns the float32 x_buf (int16 scale) as it stood when the
 // most recent frame was coded, for oracle comparisons.
 func (e *Encoder) InputBufferFLP() []float32 {
+	if len(e.lastXBuf32) > 0 {
+		return append([]float32(nil), e.lastXBuf32...)
+	}
 	x := make([]float32, len(e.lastXBuf))
 	for i, v := range e.lastXBuf {
 		x[i] = float32(v * 32768)
@@ -359,6 +398,11 @@ func (e *Encoder) LastSpeechActivityQ8() int {
 // PitchResidualTrace returns the pitch-analysis residual (res_pitch) of the
 // last coded frame, in the int16 scale, for oracle comparisons.
 func (e *Encoder) PitchResidualTrace() []float64 {
+	if len(e.pitchResidual32) > 0 {
+		out := make([]float64, len(e.pitchResidual32))
+		kernels.Float32sToFloat64s(out, e.pitchResidual32)
+		return out
+	}
 	return append([]float64(nil), e.pitchResidual...)
 }
 
@@ -380,6 +424,14 @@ func (e *Encoder) recordInputBuf(resampled []int16, side []float64) {
 			e.inputBuf[1+i] = Float2Int16Sample(v)
 		}
 	}
+}
+
+func (e *Encoder) recordInputBufInt16(resampled, side []int16) {
+	if len(e.inputBuf) != silkMaxFrameLength+2 {
+		e.inputBuf = make([]int16, silkMaxFrameLength+2)
+	}
+	copy(e.inputBuf[2:], resampled)
+	copy(e.inputBuf[1:], side)
 }
 
 // SideInputBuf returns the side channel's inputBuf mirror (nil before the

@@ -104,9 +104,10 @@ type Encoder struct {
 	delayJoined []float64
 	// hybridFadeBuf holds a hybrid frame's faded CELT input.
 	hybridFadeBuf []float64
-	// silkInOut and silkDownmix back silkInput's result and its L/R
+	// silkInOut backs silkInput's result and its L/R
 	// downmix; the SILK encoder consumes them within the call that asked.
-	silkInOut, silkDownmix []float64
+	silkInOut   []float64
+	silkInOut16 []int16
 	// celtFadeBuf holds the faded CELT input of a SILK-only (redundancy) or
 	// CELT-only packet; it is used within the packet only.
 	celtFadeBuf []float64
@@ -957,18 +958,28 @@ func (e *Encoder) encodeDecidedFrameCore(pcm []float64, frameSize, nFrames, maxD
 	}
 	if decision.mode == framing.ModeSILKOnly && e.silkEncoder != nil {
 		celtToSilk := e.prevMode == framing.ModeCELTOnly
+		libopusSILKPath := e.silkOnlyLibopusPath(nFrames)
+		var prevHBGain float32
+		var prevWidthQ14, targetWidthQ14 int
 		if e.libopusModePolicy {
 			celtToSilk = decision.redundancy && decision.celtToSilk
-			// HB_gain is unity and the stereo width follows the equivalent
-			// rate on a SILK-only packet; the fades still shape the CELT
-			// input a redundant frame is coded from.
-			if e.prevHBGain < 1 || e.channels == 2 {
+			prevHBGain = e.prevHBGain
+			prevWidthQ14 = e.hybridStereoWidthQ14
+			targetWidthQ14 = celtOnlyStereoWidthQ14(decision.equivRate)
+			if libopusSILKPath {
+				// Update the fade state unconditionally (matching opus_encode_native
+				// and DTX rollback), but defer copying and fading celtPCM until a
+				// redundant CELT frame actually needs it.
+				if e.stereoWidthFades(targetWidthQ14) {
+					e.hybridStereoWidthQ14 = targetWidthQ14
+				}
+			} else if e.prevHBGain < 1 || e.stereoWidthFades(targetWidthQ14) {
 				faded := append(e.celtFadeBuf[:0], celtPCM...)
 				e.celtFadeBuf = faded
 				if e.prevHBGain < 1 {
 					applyGainFade(faded, e.prevHBGain, 1, e.channels, e.sampleRate)
 				}
-				e.applyStereoWidthFade(faded, celtOnlyStereoWidthQ14(decision.equivRate))
+				e.applyStereoWidthFade(faded, targetWidthQ14)
 				celtPCM = faded
 			}
 			e.prevHBGain = 1
@@ -977,10 +988,10 @@ func (e *Encoder) encodeDecidedFrameCore(pcm []float64, frameSize, nFrames, maxD
 		}
 		var out []byte
 		var err error
-		if e.silkOnlyLibopusPath(nFrames) {
+		if libopusSILKPath {
 			// opus_encode_native's single-frame SILK-only packet: rate,
 			// redundancy, internal sample rate control and prefills.
-			out, err = e.encodeSILKOnlyPacketLibopus(pcm, celtPCM, nFrames, decision, maxDataBytes, silkPrefill, decision.silkPrefill2)
+			out, err = e.encodeSILKOnlyPacketLibopus(pcm, celtPCM, nFrames, decision, maxDataBytes, silkPrefill, decision.silkPrefill2, prevHBGain, prevWidthQ14, targetWidthQ14)
 		} else {
 			if err := e.selectSILKInternalRate(frameSize, decision.bandwidth); err != nil {
 				return nil, err
@@ -1578,8 +1589,12 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 	for k := 0; k < nFrames; k++ {
 		chunk := pcm[k*inputChunkLen : (k+1)*inputChunkLen]
 		celtChunk := celtPCM[k*inputChunkLen : (k+1)*inputChunkLen]
-		silkPCM := e.silkInput(chunk, silkChunkLen)
-		celtInput := e.celtInputFrame(celtChunk)
+		var silkPCM16, silkLeft16, silkRight16 []int16
+		if streamChannels == 2 {
+			silkLeft16, silkRight16 = e.silkInputStereoPlanarInt16(chunk, silkFrameSize)
+		} else {
+			silkPCM16 = e.silkInputInt16(chunk, silkChunkLen)
+		}
 
 		// CELT->SILK redundancy is carried by the first frame; SILK->CELT
 		// redundancy is carried by the last frame (libopus frame_redundancy).
@@ -1602,7 +1617,12 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		if err := e.silkEncoder.SetFrameMs(e.silkFrameMsOrDefault()); err != nil {
 			return nil, false, err
 		}
-		err := e.silkEncoder.EncodeMultiWithEncoder(enc, silkPCM, 1)
+		var err error
+		if streamChannels == 2 {
+			err = e.silkEncoder.EncodeMultiStereoPlanarInt16WithEncoder(enc, silkLeft16, silkRight16, 1)
+		} else {
+			err = e.silkEncoder.EncodeMultiInt16WithEncoder(enc, silkPCM16, 1)
+		}
 		if cbr {
 			e.silkEncoder.SetRateMode(silk.RateModeCBR)
 		}
@@ -1624,28 +1644,27 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 			// No high-band attenuation under surround masking.
 			hbGain = 1
 		}
-		if e.prevHBGain < 1 || hbGain < 1 {
-			// Fade a copy: celtPCM stays the unfaded input.
-			e.hybridFadeBuf = append(e.hybridFadeBuf[:0], celtChunk...)
-			celtChunk = e.hybridFadeBuf
-			applyGainFade(celtChunk, e.prevHBGain, hbGain, e.channels, e.sampleRate)
-			celtInput = e.celtInputFrame(celtChunk)
-		}
-		e.prevHBGain = hbGain
-		// Stereo width for the CELT input: SILK's smoothed width for a stereo
-		// hybrid stream, the equivalent-rate ramp for a mono stream.
+		doGainFade := e.prevHBGain < 1 || hbGain < 1
+		widthQ14 := 1 << 14
+		doWidthFade := false
 		if e.channels == 2 {
-			widthQ14 := celtOnlyStereoWidthQ14(e.celtEquivRate(e.streamChannelsOrInput()))
+			widthQ14 = celtOnlyStereoWidthQ14(e.celtEquivRate(e.streamChannelsOrInput()))
 			if e.streamChannelsOrInput() == 2 {
 				widthQ14 = e.silkEncoder.StereoWidthQ14()
 			}
-			// celtChunk may already be hybridFadeBuf; copying it onto itself
-			// is a no-op.
-			e.hybridFadeBuf = append(e.hybridFadeBuf[:0], celtChunk...)
-			celtChunk = e.hybridFadeBuf
-			e.applyStereoWidthFade(celtChunk, widthQ14)
-			celtInput = e.celtInputFrame(celtChunk)
+			doWidthFade = e.stereoWidthFades(widthQ14)
 		}
+		if doGainFade || doWidthFade {
+			// Fade directly from celtChunk into hybridFadeBuf in one pass so
+			// celtPCM stays the unfaded input without a separate upfront copy.
+			e.hybridFadeBuf = slices.Grow(e.hybridFadeBuf[:0], len(celtChunk))[:len(celtChunk)]
+			e.applyHybridFadesInto(e.hybridFadeBuf, celtChunk, doGainFade, e.prevHBGain, hbGain, doWidthFade, e.hybridStereoWidthQ14, widthQ14)
+			if doWidthFade {
+				e.hybridStereoWidthQ14 = widthQ14
+			}
+			celtChunk = e.hybridFadeBuf
+		}
+		e.prevHBGain = hbGain
 
 		// Redundancy flag (logp 12) is written between SILK and CELT, then
 		// celt_to_silk (0 for SILK->CELT) and the redundant frame length. The gate
@@ -1746,8 +1765,9 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		chosenBytes := targetBytes
 		var celtErr error
 		if enc.ECTell() <= 8*targetBytes {
+			celtInput := e.celtInputFrame(celtChunk)
 			chosenBytes, celtErr = e.celtEncoder.EncodeHybrid(
-				celtInput, enc, targetBytes, 17, celtEnd, isSilentPCM(celtChunk),
+				celtInput, enc, targetBytes, 17, celtEnd, false,
 			)
 		}
 		e.celtEncoder.SetRateMode(e.rateMode)
@@ -1844,6 +1864,13 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		frames = append(frames, frame)
 	}
 
+	e.lastFinalRange = rangeFinal
+	if nFrames == 1 && e.padBytes <= 0 {
+		packet := make([]byte, 1+len(frames[0]))
+		packet[0] = toc
+		copy(packet[1:], frames[0])
+		return packet, redundancyEmitted, nil
+	}
 	// Each frame is padded to its own targetBytes. In CBR those are equal, so
 	// pass vbr=false (compact code 1 for 2 frames); in VBR they vary, so the
 	// variable-length packing path (length prefixes / code 2/3) is required.
@@ -1851,7 +1878,6 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to pack hybrid stream: %w", err)
 	}
-	e.lastFinalRange = rangeFinal
 	return append([]byte{toc | byte(code)}, payload...), redundancyEmitted, nil
 }
 
@@ -2398,84 +2424,12 @@ func (e *Encoder) encodeOneCELTFrameShared(pcm []float64, maxBytes int) ([]byte,
 // SILK front end applies the resampler's delay itself. The result holds
 // int16/32768 values and has exactly want samples (interleaved).
 func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
-	defer func() {
-		e.silkStaleSideBuf = nil
-		e.silkStaleSideDelay = nil
-		e.silkStaleSideRes = nil
-	}()
 	if e.channels == 2 && e.streamChannels == 1 {
-		// nChannelsAPI == 2, nChannelsInternal == 1: combine L/R before the
-		// mono channel's resampler; on the first mono frame after a stereo
-		// packet both resamplers run and their outputs are averaged.
-		e.silkDownmix = silk.DownmixToMonoInto(e.silkDownmix, pcm)
-		mono := e.silkDownmix
-		if len(e.silkInputResamplers) == 0 {
-			if e.silkPrevChannels == 2 && e.silkStaleSideRes != nil {
-				// New rate equals API rate, old side channel ran at a different
-				// rate: compute the old side resampler output for the first
-				// mono frame and let the front end average it before inputBuf+1.
-				firstIn := min(len(mono), e.sampleRate*e.silkFrameMsOrDefault()/1000)
-				in := slices.Grow(e.silkInScratch[0][:0], firstIn)[:firstIn]
-				silk.Float2Int16s(in, mono[:firstIn])
-				e.silkInScratch[0] = in
-				out1 := e.silkStaleSideRes.ProcessAppend(e.silkResScratch[1][:0], in)
-				e.silkResScratch[1] = out1
-				e.silkEncoder.SetFirstFrameSideAverage(out1, e.silkStaleSideBuf)
-			}
-			return mono
-		}
-		in := slices.Grow(e.silkInScratch[0][:0], len(mono))[:len(mono)]
-		silk.Float2Int16s(in, mono)
-		e.silkInScratch[0] = in
-		out0 := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in)
-		e.silkResScratch[0] = out0
-		if e.silkPrevChannels == 2 {
-			// Only the first SILK frame is averaged (nFramesEncoded == 0),
-			// and only its input runs through the side resampler.
-			firstIn := min(len(in), e.sampleRate*e.silkFrameMsOrDefault()/1000)
-			firstOut := min(len(out0), e.silkSampleRate*e.silkFrameMsOrDefault()/1000)
-			var out1 []int16
-			switch {
-			case e.silkStaleSideDelay != nil:
-				// Old side channel ran at the API rate (pure delay line).
-				d := len(e.silkStaleSideDelay)
-				out1 = slices.Grow(e.silkResScratch[1][:0], firstIn)[:firstIn]
-				copy(out1, e.silkStaleSideDelay[:min(d, firstIn)])
-				if firstIn > d {
-					copy(out1[d:], in[:firstIn-d])
-				}
-				e.silkResScratch[1] = out1
-			case e.silkStaleSideRes != nil:
-				out1 = e.silkStaleSideRes.ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
-				e.silkResScratch[1] = out1
-			case len(e.silkInputResamplers) > 1:
-				out1 = e.silkInputResamplers[1].ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
-				e.silkResScratch[1] = out1
-			}
-			if out1 != nil {
-				for i := range out0[:firstOut] {
-					switch {
-					case i < len(out1):
-						out0[i] = int16((int32(out0[i]) + int32(out1[i])) >> 1)
-					case e.silkStaleSideBuf != nil:
-						// The side channel ran at a lower rate: past its own
-						// output, its inputBuf holds what earlier frames left.
-						var stale int32
-						if 2+i < len(e.silkStaleSideBuf) {
-							stale = int32(e.silkStaleSideBuf[2+i])
-						}
-						out0[i] = int16((int32(out0[i]) + stale) >> 1)
-					}
-				}
-			}
-		}
-		out := growFloat64s(e.silkInOut, want)
+		in := e.silkInputMono(pcm, want)
+		out := growFloat64s(e.silkInOut, len(in))
 		e.silkInOut = out
-		clear(out)
-		for i := range out {
-			if i < len(out0) {
-				out[i] = float64(out0[i]) / 32768
-			}
+		for i, v := range in {
+			out[i] = float64(v) / 32768
 		}
 		return out
 	}
@@ -2508,6 +2462,189 @@ func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 		}
 	}
 	e.silkInOut = out
+	return out
+}
+
+// silkInputStereoPlanarInt16 converts and resamples stereo float64 input
+// directly into planar per-channel int16 slices of length wantPerCh, avoiding
+// an interleave/deinterleave round-trip across the SILK encoder boundary.
+func (e *Encoder) silkInputStereoPlanarInt16(pcm []float64, wantPerCh int) ([]int16, []int16) {
+	n := len(pcm) / 2
+	e.silkInPairs = slices.Grow(e.silkInPairs[:0], 2*n)[:2*n]
+	silk.Float2Int16s(e.silkInPairs, pcm[:2*n])
+	in0 := slices.Grow(e.silkInScratch[0][:0], n)[:n]
+	in1 := slices.Grow(e.silkInScratch[1][:0], n)[:n]
+	pairs := e.silkInPairs[:2*n]
+	d0, d1 := in0, in1
+	for len(d0) >= 4 {
+		d0[0], d1[0] = pairs[0], pairs[1]
+		d0[1], d1[1] = pairs[2], pairs[3]
+		d0[2], d1[2] = pairs[4], pairs[5]
+		d0[3], d1[3] = pairs[6], pairs[7]
+		d0, d1, pairs = d0[4:], d1[4:], pairs[8:]
+	}
+	for i := range d0 {
+		d0[i] = pairs[2*i]
+		d1[i] = pairs[2*i+1]
+	}
+	e.silkInScratch[0], e.silkInScratch[1] = in0, in1
+	if len(e.silkInputResamplers) == 0 {
+		if n == wantPerCh {
+			return in0, in1
+		}
+		out0 := slices.Grow(e.silkResScratch[0][:0], wantPerCh)[:wantPerCh]
+		out1 := slices.Grow(e.silkResScratch[1][:0], wantPerCh)[:wantPerCh]
+		c0 := copy(out0, in0)
+		clear(out0[c0:])
+		c1 := copy(out1, in1)
+		clear(out1[c1:])
+		e.silkResScratch[0], e.silkResScratch[1] = out0, out1
+		return out0, out1
+	}
+	res0 := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in0)
+	res1 := e.silkInputResamplers[1].ProcessAppend(e.silkResScratch[1][:0], in1)
+	if len(res0) < wantPerCh {
+		old := len(res0)
+		res0 = slices.Grow(res0, wantPerCh-old)[:wantPerCh]
+		clear(res0[old:])
+	} else {
+		res0 = res0[:wantPerCh]
+	}
+	if len(res1) < wantPerCh {
+		old := len(res1)
+		res1 = slices.Grow(res1, wantPerCh-old)[:wantPerCh]
+		clear(res1[old:])
+	} else {
+		res1 = res1[:wantPerCh]
+	}
+	e.silkResScratch[0], e.silkResScratch[1] = res0, res1
+	return res0, res1
+}
+
+// silkInputMono is silk_Encode's nChannelsAPI == 2, nChannelsInternal == 1
+// input: it combines L/R before the mono channel's resampler. On the first
+// mono frame after a stereo packet both resamplers run and their outputs are
+// averaged.
+func (e *Encoder) silkInputMono(pcm []float64, want int) []int16 {
+	defer func() {
+		e.silkStaleSideBuf = nil
+		e.silkStaleSideDelay = nil
+		e.silkStaleSideRes = nil
+	}()
+	in := silk.DownmixToMonoInt16Into(e.silkInScratch[0], pcm)
+	e.silkInScratch[0] = in
+	// Only the first SILK frame is averaged (nFramesEncoded == 0), and only
+	// its input runs through the side resampler.
+	firstIn := min(len(in), e.sampleRate*e.silkFrameMsOrDefault()/1000)
+	if len(e.silkInputResamplers) == 0 {
+		if e.silkPrevChannels == 2 && e.silkStaleSideRes != nil {
+			// New rate equals API rate, old side channel ran at a different
+			// rate: compute the old side resampler output for the first
+			// mono frame and let the front end average it before inputBuf+1.
+			out1 := e.silkStaleSideRes.ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
+			e.silkResScratch[1] = out1
+			e.silkEncoder.SetFirstFrameSideAverage(out1, e.silkStaleSideBuf)
+		}
+		return in
+	}
+	out0 := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in)
+	e.silkResScratch[0] = out0
+	if e.silkPrevChannels == 2 {
+		firstOut := min(len(out0), e.silkSampleRate*e.silkFrameMsOrDefault()/1000)
+		var out1 []int16
+		switch {
+		case e.silkStaleSideDelay != nil:
+			// Old side channel ran at the API rate (pure delay line).
+			d := len(e.silkStaleSideDelay)
+			out1 = slices.Grow(e.silkResScratch[1][:0], firstIn)[:firstIn]
+			copy(out1, e.silkStaleSideDelay[:min(d, firstIn)])
+			if firstIn > d {
+				copy(out1[d:], in[:firstIn-d])
+			}
+			e.silkResScratch[1] = out1
+		case e.silkStaleSideRes != nil:
+			out1 = e.silkStaleSideRes.ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
+			e.silkResScratch[1] = out1
+		case len(e.silkInputResamplers) > 1:
+			out1 = e.silkInputResamplers[1].ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
+			e.silkResScratch[1] = out1
+		}
+		if out1 != nil {
+			for i := range out0[:firstOut] {
+				switch {
+				case i < len(out1):
+					out0[i] = int16((int32(out0[i]) + int32(out1[i])) >> 1)
+				case e.silkStaleSideBuf != nil:
+					// The side channel ran at a lower rate: past its own
+					// output, its inputBuf holds what earlier frames left.
+					var stale int32
+					if 2+i < len(e.silkStaleSideBuf) {
+						stale = int32(e.silkStaleSideBuf[2+i])
+					}
+					out0[i] = int16((int32(out0[i]) + stale) >> 1)
+				}
+			}
+		}
+	}
+	if len(out0) == want {
+		return out0
+	}
+	out := slices.Grow(e.silkInOut16[:0], want)[:want]
+	clear(out[copy(out, out0):])
+	e.silkInOut16 = out
+	return out
+}
+
+// silkInputInt16 is silkInput returning int16 samples directly, avoiding the
+// int16 -> float64 -> int16 round-trip across the SILK encoder boundary.
+func (e *Encoder) silkInputInt16(pcm []float64, want int) []int16 {
+	if e.channels == 2 && e.streamChannels == 1 {
+		return e.silkInputMono(pcm, want)
+	}
+	if len(e.silkInputResamplers) == 0 {
+		out := slices.Grow(e.silkInOut16[:0], len(pcm))[:len(pcm)]
+		silk.Float2Int16s(out, pcm)
+		e.silkInOut16 = out
+		return out
+	}
+	ch := e.channels
+	n := len(pcm) / ch
+	if ch == 1 {
+		in := slices.Grow(e.silkInScratch[0][:0], n)[:n]
+		silk.Float2Int16s(in, pcm[:n])
+		res := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in)
+		e.silkInScratch[0], e.silkResScratch[0] = in, res
+		if len(res) == want {
+			return res
+		}
+		out := slices.Grow(e.silkInOut16[:0], want)[:want]
+		nCopy := copy(out, res)
+		clear(out[nCopy:])
+		e.silkInOut16 = out
+		return out
+	}
+	e.silkInPairs = slices.Grow(e.silkInPairs[:0], 2*n)[:2*n]
+	silk.Float2Int16s(e.silkInPairs, pcm[:2*n])
+	out := slices.Grow(e.silkInOut16[:0], want)[:want]
+	wantPerCh := want / ch
+	for c := 0; c < ch; c++ {
+		in := slices.Grow(e.silkInScratch[c][:0], n)[:n]
+		pairs := e.silkInPairs[:2*len(in)]
+		for i := range in {
+			in[i] = pairs[2*i+c]
+		}
+		res := e.silkInputResamplers[c].ProcessAppend(e.silkResScratch[c][:0], in)
+		e.silkInScratch[c], e.silkResScratch[c] = in, res
+		m := min(len(res), wantPerCh)
+		dst := out[c:]
+		for i, v := range res[:m] {
+			dst[i*ch] = v
+		}
+		for i := m; i < wantPerCh; i++ {
+			dst[i*ch] = 0
+		}
+	}
+	e.silkInOut16 = out
 	return out
 }
 
@@ -2546,7 +2683,9 @@ func (e *Encoder) delayedCELTInput(pcm []float64) []float64 {
 	e.delayJoined = growFloat64s(e.delayJoined, d+len(pcm))
 	joined := e.delayJoined
 	copy(joined, e.delayBuffer)
-	copy(joined[d:], pcm) // nothing to do for conditionInput's result
+	if len(pcm) > 0 && &joined[d] != &pcm[0] {
+		copy(joined[d:], pcm)
+	}
 	copy(e.delayBuffer, joined[len(pcm):])
 	return joined[:len(pcm)]
 }

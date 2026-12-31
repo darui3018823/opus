@@ -169,8 +169,8 @@ func (h Head) MarshalBinary() ([]byte, error) {
 
 // ParseHead validates and parses an OpusHead packet. ChannelMapping (and, for
 // mapping family 3, DemixingMatrix) is copied.
-// Version 1 requires the exact defined length; trailing fields accepted for
-// versions 2 through 15 are not preserved.
+// Versions 0 and 1 require the exact defined length; trailing fields accepted
+// for versions 2 through 15 are not preserved.
 func ParseHead(packet []byte) (Head, error) {
 	if len(packet) < 19 || len(packet) > maxSinglePagePacketSize || !bytes.Equal(packet[:8], []byte(OpusHeadSignature)) {
 		return Head{}, ErrInvalidOpusHead

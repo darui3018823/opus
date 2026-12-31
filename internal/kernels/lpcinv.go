@@ -59,7 +59,8 @@ func lpcInvPredGainQ12Generic(aQ12 []int16, order int) int32 {
 
 		sh := uint(mult2Q-1) & 63
 		rc, mult := int64(rcQ31), int64(rcMult2)
-		lo, hi := aQA[:(k+1)>>1], aQA[k>>1:k]
+		half := k >> 1
+		lo, hi := aQA[:half], aQA[k-half:k]
 		hi = hi[:len(lo)]
 		for n, tmp1 := range lo {
 			m := len(lo) - 1 - n
@@ -68,11 +69,20 @@ func lpcInvPredGainQ12Generic(aQ12 []int16, order int) int32 {
 			v1 = (v1>>sh + 1) >> 1
 			v2 := int64(subSat32(tmp2, int32((int64(tmp1)*rc>>30+1)>>1))) * mult
 			v2 = (v2>>sh + 1) >> 1
-			if v1 != int64(int32(v1)) || v2 != int64(int32(v2)) {
+			if ((v1 ^ int64(int32(v1))) | (v2 ^ int64(int32(v2)))) != 0 {
 				return 0
 			}
 			lo[n] = int32(v1)
 			hi[m] = int32(v2)
+		}
+		if k&1 != 0 {
+			tmp1 := aQA[half]
+			v1 := int64(subSat32(tmp1, int32((int64(tmp1)*rc>>30+1)>>1))) * mult
+			v1 = (v1>>sh + 1) >> 1
+			if v1 != int64(int32(v1)) {
+				return 0
+			}
+			aQA[half] = int32(v1)
 		}
 	}
 	if aQA[0] > aLimitQ24 || aQA[0] < -aLimitQ24 {

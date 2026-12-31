@@ -2503,9 +2503,17 @@ func (e *Encoder) silkInputStereoPlanarInt16(pcm []float64, wantPerCh int) ([]in
 	in0 := slices.Grow(e.silkInScratch[0][:0], n)[:n]
 	in1 := slices.Grow(e.silkInScratch[1][:0], n)[:n]
 	pairs := e.silkInPairs[:2*n]
-	for i := 0; i < n; i++ {
-		in0[i] = pairs[2*i]
-		in1[i] = pairs[2*i+1]
+	d0, d1 := in0, in1
+	for len(d0) >= 4 {
+		d0[0], d1[0] = pairs[0], pairs[1]
+		d0[1], d1[1] = pairs[2], pairs[3]
+		d0[2], d1[2] = pairs[4], pairs[5]
+		d0[3], d1[3] = pairs[6], pairs[7]
+		d0, d1, pairs = d0[4:], d1[4:], pairs[8:]
+	}
+	for i := range d0 {
+		d0[i] = pairs[2*i]
+		d1[i] = pairs[2*i+1]
 	}
 	e.silkInScratch[0], e.silkInScratch[1] = in0, in1
 	if len(e.silkInputResamplers) == 0 {

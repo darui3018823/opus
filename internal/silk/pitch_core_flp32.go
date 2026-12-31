@@ -129,26 +129,26 @@ var pitchLagLog2Table = func() (t [peMaxLagMs*8 + 1]float32) {
 
 // silkSchurF32 ports silk_schur_FLP: double recursion with float32 outputs.
 func silkSchurF32(reflCoef []float32, autoCorr []float64, order int) float32 {
-	var c [silkMaxShapeLPCOrder + 1][2]float64
-	for k := 0; k <= order; k++ {
-		c[k][0] = autoCorr[k]
-		c[k][1] = autoCorr[k]
-	}
+	var c0, c1 [silkMaxShapeLPCOrder + 1]float64
+	copy(c0[:order+1], autoCorr[:order+1])
+	copy(c1[:order+1], autoCorr[:order+1])
+	reflCoef = reflCoef[:order]
 	for k := 0; k < order; k++ {
-		denom := c[0][1]
+		denom := c1[0]
 		if denom < float64(float32(1e-9)) {
 			denom = float64(float32(1e-9))
 		}
-		rcTmp := -c[k+1][0] / denom
+		rcTmp := -c0[k+1] / denom
 		reflCoef[k] = float32(rcTmp)
-		for n := 0; n < order-k; n++ {
-			ctmp1 := c[n+k+1][0]
-			ctmp2 := c[n][1]
-			c[n+k+1][0] = ctmp1 + float64(ctmp2*rcTmp)
-			c[n][1] = ctmp2 + float64(ctmp1*rcTmp)
+		a := c0[k+1 : order+1]
+		b := c1[:len(a)]
+		for n, ctmp1 := range a {
+			ctmp2 := b[n]
+			a[n] = ctmp1 + float64(ctmp2*rcTmp)
+			b[n] = ctmp2 + float64(ctmp1*rcTmp)
 		}
 	}
-	return float32(c[0][1])
+	return float32(c1[0])
 }
 
 // silkK2aF32 ports silk_k2a_FLP in native float32.

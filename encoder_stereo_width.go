@@ -112,11 +112,34 @@ func (e *Encoder) applyStereoWidthFadeInto(dst, src []float64, prevWidthQ14, wid
 		dst[2*i] = float64(l - diff)
 		dst[2*i+1] = float64(r + diff)
 	}
-	for ; i < frameSize; i++ {
-		l, r := float32(src[2*i]), float32(src[2*i+1])
-		diff := float32(g2 * float32(float32(0.5)*(l-r)))
-		dst[2*i] = float64(l - diff)
-		dst[2*i+1] = float64(r + diff)
+	if i < frameSize {
+		s := src[2*i : 2*frameSize]
+		d := dst[2*i : 2*frameSize]
+		for len(s) >= 8 {
+			l0, r0 := float32(s[0]), float32(s[1])
+			d0 := float32(g2 * float32(float32(0.5)*(l0-r0)))
+			d[0], d[1] = float64(l0-d0), float64(r0+d0)
+
+			l1, r1 := float32(s[2]), float32(s[3])
+			d1 := float32(g2 * float32(float32(0.5)*(l1-r1)))
+			d[2], d[3] = float64(l1-d1), float64(r1+d1)
+
+			l2, r2 := float32(s[4]), float32(s[5])
+			d2 := float32(g2 * float32(float32(0.5)*(l2-r2)))
+			d[4], d[5] = float64(l2-d2), float64(r2+d2)
+
+			l3, r3 := float32(s[6]), float32(s[7])
+			d3 := float32(g2 * float32(float32(0.5)*(l3-r3)))
+			d[6], d[7] = float64(l3-d3), float64(r3+d3)
+
+			s, d = s[8:], d[8:]
+		}
+		for len(s) >= 2 {
+			l, r := float32(s[0]), float32(s[1])
+			diff := float32(g2 * float32(float32(0.5)*(l-r)))
+			d[0], d[1] = float64(l-diff), float64(r+diff)
+			s, d = s[2:], d[2:]
+		}
 	}
 }
 
@@ -146,8 +169,18 @@ func (e *Encoder) applyHybridFadesInto(dst, src []float64, doGain bool, g1, g2 f
 			}
 		}
 		if overlap < frameSize {
-			copy(dst[overlap*e.channels:], src[overlap*e.channels:])
-			kernels.Gain64(dst[overlap*e.channels:], g2)
+			s := src[overlap*e.channels:]
+			d := dst[overlap*e.channels:]
+			for len(s) >= 4 {
+				d[0] = float64(g2 * float32(s[0]))
+				d[1] = float64(g2 * float32(s[1]))
+				d[2] = float64(g2 * float32(s[2]))
+				d[3] = float64(g2 * float32(s[3]))
+				s, d = s[4:], d[4:]
+			}
+			for i, v := range s {
+				d[i] = float64(g2 * float32(v))
+			}
 		}
 		return
 	}
@@ -168,11 +201,33 @@ func (e *Encoder) applyHybridFadesInto(dst, src []float64, doGain bool, g1, g2 f
 		dst[2*i] = float64(l - diff)
 		dst[2*i+1] = float64(r + diff)
 	}
-	for ; i < frameSize; i++ {
-		l := float32(g2 * float32(src[2*i]))
-		r := float32(g2 * float32(src[2*i+1]))
-		diff := float32(wg2 * float32(float32(0.5)*(l-r)))
-		dst[2*i] = float64(l - diff)
-		dst[2*i+1] = float64(r + diff)
+	if i < frameSize {
+		s := src[2*i : 2*frameSize]
+		d := dst[2*i : 2*frameSize]
+		for len(s) >= 8 {
+			l0, r0 := float32(g2*float32(s[0])), float32(g2*float32(s[1]))
+			d0 := float32(wg2 * float32(float32(0.5)*(l0-r0)))
+			d[0], d[1] = float64(l0-d0), float64(r0+d0)
+
+			l1, r1 := float32(g2*float32(s[2])), float32(g2*float32(s[3]))
+			d1 := float32(wg2 * float32(float32(0.5)*(l1-r1)))
+			d[2], d[3] = float64(l1-d1), float64(r1+d1)
+
+			l2, r2 := float32(g2*float32(s[4])), float32(g2*float32(s[5]))
+			d2 := float32(wg2 * float32(float32(0.5)*(l2-r2)))
+			d[4], d[5] = float64(l2-d2), float64(r2+d2)
+
+			l3, r3 := float32(g2*float32(s[6])), float32(g2*float32(s[7]))
+			d3 := float32(wg2 * float32(float32(0.5)*(l3-r3)))
+			d[6], d[7] = float64(l3-d3), float64(r3+d3)
+
+			s, d = s[8:], d[8:]
+		}
+		for len(s) >= 2 {
+			l, r := float32(g2*float32(s[0])), float32(g2*float32(s[1]))
+			diff := float32(wg2 * float32(float32(0.5)*(l-r)))
+			d[0], d[1] = float64(l-diff), float64(r+diff)
+			s, d = s[2:], d[2:]
+		}
 	}
 }

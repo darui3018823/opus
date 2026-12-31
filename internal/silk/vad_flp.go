@@ -293,22 +293,26 @@ func (st *silkVADState) getNoiseLevels(pX *[silkVADNBands]int32) {
 // high half-bands of N/2 samples each. outL may alias in.
 func silkAnaFiltBank1(in []int16, s *[2]int32, outL, outH []int16) {
 	n2 := len(in) >> 1
+	in = in[:2*n2]
+	outL, outH = outL[:n2], outH[:n2]
+	s0, s1 := s[0], s[1]
 	for k := 0; k < n2; k++ {
 		in32 := int32(in[2*k]) << 10
-		y := in32 - s[0]
-		x := silkSMLAWB(y, y, silkVADAnaFiltBankA21)
-		out1 := s[0] + x
-		s[0] = in32 + x
+		y := in32 - s0
+		x := y + int32((int64(y)*int64(silkVADAnaFiltBankA21))>>16)
+		out1 := s0 + x
+		s0 = in32 + x
 
 		in32 = int32(in[2*k+1]) << 10
-		y = in32 - s[1]
-		x = silkSMULWB(y, silkVADAnaFiltBankA20)
-		out2 := s[1] + x
-		s[1] = in32 + x
+		y = in32 - s1
+		x = int32((int64(y) * int64(silkVADAnaFiltBankA20)) >> 16)
+		out2 := s1 + x
+		s1 = in32 + x
 
-		outL[k] = silkSAT16(silkRShiftRound(int64(out2+out1), 11))
-		outH[k] = silkSAT16(silkRShiftRound(int64(out2-out1), 11))
+		outL[k] = silkSAT16((((out2 + out1) >> 10) + 1) >> 1)
+		outH[k] = silkSAT16((((out2 - out1) >> 10) + 1) >> 1)
 	}
+	s[0], s[1] = s0, s1
 }
 
 var (

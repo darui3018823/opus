@@ -1840,26 +1840,21 @@ func nlsfToLPCLibopusInto(coeffs, nlsfQ15 []int16, order int) []int16 {
 
 	var cLSFBuf [silkMaxLPCOrder]int32
 	cLSF := cLSFBuf[:order]
-	for i := 0; i < order; i++ {
-		n := int32(nlsfQ15[i])
+	nlsf := nlsfQ15[:order]
+	ordering = ordering[:order]
+	for i, v := range nlsf {
+		n := int32(v)
 		if n < 0 {
 			n = 0
-		}
-		if n > 32767 {
+		} else if n > 32767 {
 			n = 32767
 		}
 		fInt := n >> 8 // index into table (0..127)
 		fFrac := n & 0xFF
-		if fInt < 0 {
-			fInt = 0
-		}
-		if fInt >= 128 {
-			fInt = 127
-		}
 		cosVal := silkLSFCosTabFixQ12[fInt]
 		delta := silkLSFCosTabFixQ12[fInt+1] - cosVal
-		interp := int64(cosVal<<8) + int64(delta)*int64(fFrac)
-		cLSF[ordering[i]] = silkRShiftRound(interp, 20-QA)
+		interp := (cosVal << 8) + delta*fFrac
+		cLSF[ordering[i]] = ((interp >> (20 - QA - 1)) + 1) >> 1
 	}
 
 	halfOrder := order / 2
@@ -1883,7 +1878,7 @@ func nlsfToLPCLibopusInto(coeffs, nlsfQ15 []int16, order int) []int16 {
 	for i := 0; i < 16 && silkLPCInversePredGainQ12(coeffs, order) == 0; i++ {
 		silkBWExpander32(a32QA1, order, 65536-(2<<i))
 		for k := 0; k < order; k++ {
-			coeffs[k] = int16(silkRShiftRound(int64(a32QA1[k]), QA+1-12))
+			coeffs[k] = int16(((a32QA1[k] >> (QA + 1 - 12 - 1)) + 1) >> 1)
 		}
 	}
 	return coeffs
@@ -1894,13 +1889,16 @@ func nlsfToLPCLibopusInto(coeffs, nlsfQ15 []int16, order int) []int16 {
 // out[0..dd] in QA format.
 func nlsf2APolyFindPoly(out []int32, cLSF []int32, dd int) {
 	const QA = 16
+	out = out[:dd+1]
+	cLSF = cLSF[:2*dd-1]
 	out[0] = 1 << QA
 	out[1] = -cLSF[0]
 	for k := 1; k < dd; k++ {
 		ftmp := cLSF[2*k]
-		out[k+1] = (out[k-1] << 1) - silkRShiftRound(int64(ftmp)*int64(out[k]), QA)
+		ftmp64 := int64(ftmp)
+		out[k+1] = (out[k-1] << 1) - int32(((ftmp64*int64(out[k])>>(QA-1))+1)>>1)
 		for n := k; n > 1; n-- {
-			out[n] += out[n-2] - silkRShiftRound(int64(ftmp)*int64(out[n-1]), QA)
+			out[n] += out[n-2] - int32(((ftmp64*int64(out[n-1])>>(QA-1))+1)>>1)
 		}
 		out[1] -= ftmp
 	}

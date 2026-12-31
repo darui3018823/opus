@@ -96,9 +96,6 @@ func silkFindLTPFLP(res []float64, frameStart int, lags []int, subfrLen, nbSubfr
 }
 
 func silkFindLTPFLPInto(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float64, res []float64, frameStart int, lags []int, subfrLen, nbSubfr int) ([][ltpOrder * ltpOrder]float64, [][ltpOrder]float64) {
-	XX = XX[:nbSubfr]
-	xX = xX[:nbSubfr]
-	const ltpCorrInvMaxHalf = float64(float32(ltpCorrInvMax) * 0.5)
 	// The residual is read as silk_float many times over; round it once.
 	var resBuf [lpcAnalysisF32Max]float32
 	var res32 []float32
@@ -110,6 +107,13 @@ func silkFindLTPFLPInto(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float6
 	for i, v := range res {
 		res32[i] = float32(v)
 	}
+	return silkFindLTPF32Into(XX, xX, res32, frameStart, lags, subfrLen, nbSubfr)
+}
+
+func silkFindLTPF32Into(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float64, res32 []float32, frameStart int, lags []int, subfrLen, nbSubfr int) ([][ltpOrder * ltpOrder]float64, [][ltpOrder]float64) {
+	XX = XX[:nbSubfr]
+	xX = xX[:nbSubfr]
+	const ltpCorrInvMaxHalf = float64(float32(ltpCorrInvMax) * 0.5)
 	for k := 0; k < nbSubfr; k++ {
 		rPtr := frameStart + k*subfrLen
 		lagBase := rPtr - (lags[k] + ltpOrder/2)
@@ -304,17 +308,17 @@ func (e *Encoder) selectLTPGainsVQWithGain(signal []float64, lpcQ12 []int16, pit
 	// state restores inside the rate-control loop cannot lose it.
 	if e.curLTP == nil {
 		subfrLen := e.frameSize / e.nSubframes
-		var res []float64
-		frameStart := 0
-		if len(e.pitchResidual) >= len(e.pitchHist)+e.frameSize+ltpOrder {
-			res = e.pitchResidual
-			frameStart = len(e.pitchHist)
-		} else {
-			res, frameStart = e.lpcResidualInt16Domain(signal, lpcQ12)
-		}
 		r := &e.curLTPBuf
 		r.sumLogGainIn = e.ltpSumLogGainQ7
-		r.XX, r.xX = silkFindLTPFLPInto(r.xxBuf[:], r.xXBuf[:], res, frameStart, pitchLags, subfrLen, e.nSubframes)
+		ltpMem := e.ltpMemLength()
+		if len(e.pitchResidual32) >= ltpMem+e.frameSize+ltpOrder {
+			r.XX, r.xX = silkFindLTPF32Into(r.xxBuf[:], r.xXBuf[:], e.pitchResidual32, ltpMem, pitchLags, subfrLen, e.nSubframes)
+		} else if len(e.pitchResidual) >= len(e.pitchHist)+e.frameSize+ltpOrder {
+			r.XX, r.xX = silkFindLTPFLPInto(r.xxBuf[:], r.xXBuf[:], e.pitchResidual, len(e.pitchHist), pitchLags, subfrLen, e.nSubframes)
+		} else {
+			res, frameStart := e.lpcResidualInt16Domain(signal, lpcQ12)
+			r.XX, r.xX = silkFindLTPFLPInto(r.xxBuf[:], r.xXBuf[:], res, frameStart, pitchLags, subfrLen, e.nSubframes)
+		}
 		r.perIdx, r.gainIndices, r.sumLogGainQ7, r.predGainDB = silkQuantLTPGainsInto(r.gainIdxBuf[:], r.XX, r.xX, subfrLen, e.nSubframes, e.ltpSumLogGainQ7)
 		r.ltpCoeffsQ14 = ltpCoeffsForPerSubframeInto(r.coeffsBuf[:], r.perIdx, r.gainIndices)
 		e.curLTP = r

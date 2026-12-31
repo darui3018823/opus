@@ -30,6 +30,10 @@ func (e *Encoder) SetFrameMs(ms int) error {
 		copy(xBuf, e.xBuf[:min(keep, len(e.xBuf))])
 		e.xBuf = xBuf
 		e.pitchHist = e.xBuf[:ltpMem]
+		xBuf32 := make([]float32, keep+frameSize)
+		copy(xBuf32, e.xBuf32[:min(keep, len(e.xBuf32))])
+		e.xBuf32 = xBuf32
+		e.xBuf16 = resizeKeepInt16(e.xBuf16, keep+frameSize, keep)
 
 		// NSQ: xq / sLTP_shp keep their first ltp_mem_length samples.
 		e.nsq.xq = resizeKeepInt16(e.nsq.xq, ltpMem+frameSize, ltpMem)

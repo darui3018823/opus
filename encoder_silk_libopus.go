@@ -238,12 +238,12 @@ func (e *Encoder) encodeSILKOnlyPacketLibopus(pcm, celtPCM []float64, nFrames in
 	if err := e.silkEncoder.SetFrameMs(e.silkFrameMsOrDefault()); err != nil {
 		return nil, err
 	}
-	silkPCM := e.silkInput(pcm, silkFrameSize*nFrames*streamChannels)
+	silkPCM16 := e.silkInputInt16(pcm, silkFrameSize*nFrames*streamChannels)
 	e.silkStaleSideBuf = nil
 	e.inDTX = false
 	enc := &e.hybridRangeEnc
 	enc.Reset(maxDataBytes - 1)
-	if err := e.silkEncoder.EncodeMultiWithEncoder(enc, silkPCM, nFrames); err != nil {
+	if err := e.silkEncoder.EncodeMultiInt16WithEncoder(enc, silkPCM16, nFrames); err != nil {
 		return nil, fmt.Errorf("SILK encoding failed: %w", err)
 	}
 	if e.silkEncoder.PacketDTX() {

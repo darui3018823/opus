@@ -90,6 +90,46 @@ func buildLPCInPre32(s *lpcInPreScratch, x []float64, scale float32, subframeLen
 		kernels.Scale(x32, x32, scale)
 	}
 
+	return buildLPCInPreFromF32(s, x32, lead+frameStart, frameLen, subframeLengths, invGains, ltpCoefs, pitchLags, order, voiced)
+}
+
+// buildLPCInPreF32 builds LPC_in_pre directly from float32 samples already in
+// int16 scale (e.g. e.xBuf32[:ltpMem+frameLen]), avoiding float64 copying and
+// 32768 scaling.
+func buildLPCInPreF32(s *lpcInPreScratch, x []float32, subframeLengths []int, invGains []float64, ltpCoefsQ14 [][5]int16, pitchLags []int, order int, voiced bool) []float32 {
+	order = max(order, 0)
+	frameLen, maxLag := 0, 0
+	for _, n := range subframeLengths {
+		frameLen += max(n, 0)
+	}
+	if frameLen == 0 {
+		return nil
+	}
+	minLag := ltpOrder
+	if voiced {
+		for _, lag := range pitchLags {
+			maxLag = max(maxLag, lag)
+			if lag > 0 && lag < minLag {
+				minLag = lag
+			}
+		}
+	}
+	frameStart := max(len(x)-frameLen, 0)
+	lead := max(order+maxLag+ltpOrder/2-frameStart, 0)
+	var x32 []float32
+	if lead == 0 && (!voiced || minLag >= ltpOrder/2) {
+		x32 = x
+	} else {
+		need := lead + max(len(x), frameStart+frameLen) + ltpOrder/2
+		if cap(s.x) < need {
+			s.x = make([]float32, need)
+		}
+		x32 = s.x[:need]
+		clear(x32[:lead])
+		clear(x32[lead+len(x):])
+		copy(x32[lead:], x)
+	}
+
 	outLen := frameLen + order*len(subframeLengths)
 	if cap(s.out) < outLen {
 		s.out = make([]float32, outLen)
@@ -97,6 +137,42 @@ func buildLPCInPre32(s *lpcInPreScratch, x []float64, scale float32, subframeLen
 	s.out = s.out[:outLen]
 	out := s.out
 	pos := lead + frameStart - order
+	for sf, subLen := range subframeLengths {
+		subLen = max(subLen, 0)
+		n := subLen + order
+		invGain := float32(1.0)
+		if sf < len(invGains) && invGains[sf] != 0 {
+			invGain = float32(invGains[sf])
+		}
+		lag := 0
+		if voiced && sf < len(pitchLags) {
+			lag = pitchLags[sf]
+		}
+		if lag > 0 {
+			var b [ltpOrder]float32
+			if sf < len(ltpCoefsQ14) {
+				for j := range ltpOrder {
+					b[j] = float32(ltpCoefsQ14[sf][j]) * (1.0 / 16384.0)
+				}
+			}
+			kernels.LTPResidual32(out[:n], x32[pos:], x32[pos-lag-ltpOrder/2:], &b, invGain)
+		} else {
+			kernels.Scale(out[:n], x32[pos:pos+n], invGain)
+		}
+		out = out[n:]
+		pos += subLen
+	}
+	return s.out
+}
+
+func buildLPCInPreFromF32(s *lpcInPreScratch, x32 []float32, framePos, frameLen int, subframeLengths []int, invGains []float64, ltpCoefs [][]float64, pitchLags []int, order int, voiced bool) []float32 {
+	outLen := frameLen + order*len(subframeLengths)
+	if cap(s.out) < outLen {
+		s.out = make([]float32, outLen)
+	}
+	s.out = s.out[:outLen]
+	out := s.out
+	pos := framePos - order
 	for sf, subLen := range subframeLengths {
 		subLen = max(subLen, 0)
 		n := subLen + order

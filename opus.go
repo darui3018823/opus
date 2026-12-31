@@ -106,6 +106,7 @@ type Encoder struct {
 	// silkInOut and silkDownmix back silkInput's result and its L/R
 	// downmix; the SILK encoder consumes them within the call that asked.
 	silkInOut, silkDownmix []float64
+	silkInOut16            []int16
 	// celtFadeBuf holds the faded CELT input of a SILK-only (redundancy) or
 	// CELT-only packet; it is used within the packet only.
 	celtFadeBuf []float64
@@ -1581,7 +1582,7 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 	for k := 0; k < nFrames; k++ {
 		chunk := pcm[k*inputChunkLen : (k+1)*inputChunkLen]
 		celtChunk := celtPCM[k*inputChunkLen : (k+1)*inputChunkLen]
-		silkPCM := e.silkInput(chunk, silkChunkLen)
+		silkPCM16 := e.silkInputInt16(chunk, silkChunkLen)
 
 		// CELT->SILK redundancy is carried by the first frame; SILK->CELT
 		// redundancy is carried by the last frame (libopus frame_redundancy).
@@ -1604,7 +1605,7 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		if err := e.silkEncoder.SetFrameMs(e.silkFrameMsOrDefault()); err != nil {
 			return nil, false, err
 		}
-		err := e.silkEncoder.EncodeMultiWithEncoder(enc, silkPCM, 1)
+		err := e.silkEncoder.EncodeMultiInt16WithEncoder(enc, silkPCM16, 1)
 		if cbr {
 			e.silkEncoder.SetRateMode(silk.RateModeCBR)
 		}
@@ -2480,6 +2481,92 @@ func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 		}
 	}
 	e.silkInOut = out
+	return out
+}
+
+// silkInputInt16 is silkInput returning int16 samples directly, avoiding the
+// int16 -> float64 -> int16 round-trip across the SILK encoder boundary.
+func (e *Encoder) silkInputInt16(pcm []float64, want int) []int16 {
+	if e.channels == 2 && e.streamChannels == 1 {
+		if len(e.silkInputResamplers) == 0 {
+			e.silkInOut16 = silk.DownmixToMonoInt16Into(e.silkInOut16, pcm)
+			return e.silkInOut16
+		}
+		in := silk.DownmixToMonoInt16Into(e.silkInScratch[0], pcm)
+		e.silkInScratch[0] = in
+		out0 := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in)
+		e.silkResScratch[0] = out0
+		if e.silkPrevChannels == 2 && len(e.silkInputResamplers) > 1 {
+			firstIn := min(len(in), e.sampleRate*e.silkFrameMsOrDefault()/1000)
+			out1 := e.silkInputResamplers[1].ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
+			e.silkResScratch[1] = out1
+			firstOut := min(len(out0), e.silkSampleRate*e.silkFrameMsOrDefault()/1000)
+			for i := range out0[:firstOut] {
+				switch {
+				case i < len(out1):
+					out0[i] = int16((int32(out0[i]) + int32(out1[i])) >> 1)
+				case e.silkStaleSideBuf != nil:
+					var stale int32
+					if 2+i < len(e.silkStaleSideBuf) {
+						stale = int32(e.silkStaleSideBuf[2+i])
+					}
+					out0[i] = int16((int32(out0[i]) + stale) >> 1)
+				}
+			}
+		}
+		if len(out0) == want {
+			return out0
+		}
+		out := slices.Grow(e.silkInOut16[:0], want)[:want]
+		nCopy := copy(out, out0)
+		clear(out[nCopy:])
+		e.silkInOut16 = out
+		return out
+	}
+	if len(e.silkInputResamplers) == 0 {
+		out := slices.Grow(e.silkInOut16[:0], len(pcm))[:len(pcm)]
+		silk.Float2Int16s(out, pcm)
+		e.silkInOut16 = out
+		return out
+	}
+	ch := e.channels
+	n := len(pcm) / ch
+	if ch == 1 {
+		in := slices.Grow(e.silkInScratch[0][:0], n)[:n]
+		silk.Float2Int16s(in, pcm[:n])
+		res := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in)
+		e.silkInScratch[0], e.silkResScratch[0] = in, res
+		if len(res) == want {
+			return res
+		}
+		out := slices.Grow(e.silkInOut16[:0], want)[:want]
+		nCopy := copy(out, res)
+		clear(out[nCopy:])
+		e.silkInOut16 = out
+		return out
+	}
+	e.silkInPairs = slices.Grow(e.silkInPairs[:0], 2*n)[:2*n]
+	silk.Float2Int16s(e.silkInPairs, pcm[:2*n])
+	out := slices.Grow(e.silkInOut16[:0], want)[:want]
+	wantPerCh := want / ch
+	for c := 0; c < ch; c++ {
+		in := slices.Grow(e.silkInScratch[c][:0], n)[:n]
+		pairs := e.silkInPairs[:2*len(in)]
+		for i := range in {
+			in[i] = pairs[2*i+c]
+		}
+		res := e.silkInputResamplers[c].ProcessAppend(e.silkResScratch[c][:0], in)
+		e.silkInScratch[c], e.silkResScratch[c] = in, res
+		m := min(len(res), wantPerCh)
+		dst := out[c:]
+		for i, v := range res[:m] {
+			dst[i*ch] = v
+		}
+		for i := m; i < wantPerCh; i++ {
+			dst[i*ch] = 0
+		}
+	}
+	e.silkInOut16 = out
 	return out
 }
 

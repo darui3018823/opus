@@ -198,7 +198,31 @@ func (out *silkNoiseShapeOutputs) shapeLPC4(autoCorrs *[silkMaxNBSubframes][silk
 // pitchRes is res_pitch for the frame (2 ms segments) when unvoiced. harmSmth
 // and tiltSmth are the sShape smoothers (updated in place).
 func silkNoiseShapeAnalysisFLP32(in silkNoiseShapeInputs, x, pitchRes []float64, harmSmth, tiltSmth *float64) silkNoiseShapeOutputs {
+	var xBuf [silkMaxFrameLength + 2*silkLAShapeMs*16]float32
+	var x32 []float32
+	if len(x) <= len(xBuf) {
+		x32 = xBuf[:len(x)]
+	} else {
+		x32 = make([]float32, len(x))
+	}
+	kernels.Float64sToFloat32s(x32, x)
+	var prBuf [silkMaxFrameLength]float32
+	var pr32 []float32
+	if in.signalType != SignalTypeVoiced && len(pitchRes) > 0 {
+		if len(pitchRes) <= len(prBuf) {
+			pr32 = prBuf[:len(pitchRes)]
+		} else {
+			pr32 = make([]float32, len(pitchRes))
+		}
+		kernels.Float64sToFloat32s(pr32, pitchRes)
+	}
 	var out silkNoiseShapeOutputs
+	silkNoiseShapeAnalysisF32Into(&out, in, x32, pr32, harmSmth, tiltSmth)
+	return out
+}
+
+func silkNoiseShapeAnalysisF32Into(out *silkNoiseShapeOutputs, in silkNoiseShapeInputs, x, pitchRes []float32, harmSmth, tiltSmth *float64) {
+	*out = silkNoiseShapeOutputs{}
 
 	// GAIN CONTROL
 	snrAdjDB := f32(float64(in.snrDBQ7) * (1 / 128.0))
@@ -222,9 +246,7 @@ func silkNoiseShapeAnalysisFLP32(in silkNoiseShapeInputs, x, pitchRes []float64,
 		energyVariation := 0.0
 		logEnergyPrev := 0.0
 		nSegs := silkSubframeLengthMS * in.nbSubfr / 2
-		var resBuf [silkSubframeLengthMS * silkMaxNBSubframes * 16]float32
-		res := resBuf[:nSegs*nSamples]
-		kernels.Float64sToFloat32s(res, pitchRes[:len(res)])
+		res := pitchRes[:nSegs*nSamples]
 		for k := 0; k < nSegs; k++ {
 			nrg := f32(float64(nSamples) + f32(silkEnergyF32(res[k*nSamples:(k+1)*nSamples])))
 			logEnergy := silkLog2FLP32(nrg)
@@ -257,14 +279,35 @@ func silkNoiseShapeAnalysisFLP32(in silkNoiseShapeInputs, x, pitchRes []float64,
 	// x already starts la_shape before the frame.
 	if in.warpingQ16 > 0 {
 		var xw [silkMaxShapeWinLength][4]float64
-		kernels.ShapeWindow4(xw[:], x, in.subfrLength, in.nbSubfr, win)
-		silkWarpedAutocorrelation4FLP32(&autoCorrs, xw[:len(win)], in.nbSubfr, warping, in.shapingLPCOrder)
+		nWin := len(win)
+		if in.nbSubfr == 4 {
+			s0 := x[:nWin]
+			s1 := x[in.subfrLength : in.subfrLength+nWin]
+			s2 := x[2*in.subfrLength : 2*in.subfrLength+nWin]
+			s3 := x[3*in.subfrLength : 3*in.subfrLength+nWin]
+			for i, w := range win {
+				xw[i] = [4]float64{
+					float64(s0[i] * w),
+					float64(s1[i] * w),
+					float64(s2[i] * w),
+					float64(s3[i] * w),
+				}
+			}
+		} else {
+			for k := 0; k < in.nbSubfr; k++ {
+				seg := x[k*in.subfrLength:][:nWin]
+				for i, w := range win {
+					xw[i][k] = float64(seg[i] * w)
+				}
+			}
+		}
+		silkWarpedAutocorrelation4FLP32(&autoCorrs, xw[:nWin], in.nbSubfr, warping, in.shapingLPCOrder)
 	} else {
 		var xw [silkMaxShapeWinLength]float32
 		for k := 0; k < in.nbSubfr; k++ {
 			seg := x[k*in.subfrLength:][:len(win)]
 			for n, w := range win {
-				xw[n] = float32(seg[n]) * w
+				xw[n] = seg[n] * w
 			}
 			corr := autoCorrs[k][:in.shapingLPCOrder+1]
 			silkAutocorrLagsF32(xw[:len(win)], 0, corr)
@@ -343,7 +386,6 @@ func silkNoiseShapeAnalysisFLP32(in silkNoiseShapeInputs, x, pitchRes []float64,
 		*tiltSmth = f32(*tiltSmth + f32(c32(subframeSmoothCoef)*f32(tilt-*tiltSmth)))
 		out.tilt[k] = *tiltSmth
 	}
-	return out
 }
 
 // applyShape32 overwrites the quantizer shaping fields of shape with the
@@ -382,23 +424,45 @@ func (e *Encoder) applyShape32(shape *silkNoiseShapeAnalysis, signalType, quantO
 	shape.Lambda_Q10 = silkFloat2Int(f32(e.lambda32 * 1024))
 }
 
-// noiseShapeFLP32Trace runs the faithful analysis on the frame with the
-// encoder's current state (once per frame, advancing the float32 smoothers).
-func (e *Encoder) noiseShapeFLP32Trace(signal []float64, signalType int, pitchLags []int) silkNoiseShapeOutputs {
+// noiseShapeFLP32TraceInto runs the faithful analysis on the frame directly
+// into out with the encoder's current state (once per frame, advancing the
+// float32 smoothers).
+func (e *Encoder) noiseShapeFLP32TraceInto(out *silkNoiseShapeOutputs, signal []float64, signalType int, pitchLags []int) {
 	cfg := e.silkComplexityConfig()
 	fsKHz := e.sampleRate / 1000
-	buf := e.noiseShapeAnalysisBuffer(signal, cfg.laShape)
-	sc := &e.frameScratch
-	x := scratchSlice(&sc.nsX, len(buf))
-	for i, v := range buf {
-		x[i] = f32(v * 32768)
-	}
 	ltpMem := e.ltpMemLength()
-	pitchRes := scratchSlice(&sc.nsPitchRes, e.frameSize)
-	if len(e.pitchResidual) >= ltpMem+e.frameSize {
-		copy(pitchRes, e.pitchResidual[ltpMem:ltpMem+e.frameSize])
+	sc := &e.frameScratch
+	var x32 []float32
+	if len(e.xBuf32) >= ltpMem+e.frameSize+cfg.laShape {
+		x32 = e.xBuf32[ltpMem-cfg.laShape : ltpMem+e.frameSize+cfg.laShape]
+	} else {
+		buf := e.noiseShapeAnalysisBuffer(signal, cfg.laShape)
+		if cap(sc.nsX32) < len(buf) {
+			sc.nsX32 = make([]float32, len(buf))
+		}
+		x32 = sc.nsX32[:len(buf)]
+		for i, v := range buf {
+			x32[i] = float32(v * 32768)
+		}
 	}
-	pitchL := scratchSlice(&sc.nsPitchL, e.nSubframes)
+	var pitchRes32 []float32
+	if signalType != SignalTypeVoiced {
+		if len(e.pitchResidual32) >= ltpMem+e.frameSize {
+			pitchRes32 = e.pitchResidual32[ltpMem : ltpMem+e.frameSize]
+		} else {
+			pitchRes32 = scratchSlice(&sc.nsPitchRes32, e.frameSize)
+			if len(e.pitchResidual) >= ltpMem+e.frameSize {
+				kernels.Float64sToFloat32s(pitchRes32, e.pitchResidual[ltpMem:ltpMem+e.frameSize])
+			}
+		}
+	}
+	pitchL := sc.nsPitchL[:0]
+	if cap(pitchL) < e.nSubframes {
+		pitchL = make([]int, e.nSubframes)
+	} else {
+		pitchL = pitchL[:e.nSubframes]
+	}
+	sc.nsPitchL = pitchL
 	for k := range pitchL {
 		if k < len(pitchLags) && pitchLags[k] > 0 {
 			pitchL[k] = pitchLags[k]
@@ -424,5 +488,5 @@ func (e *Encoder) noiseShapeFLP32Trace(signal []float64, signalType int, pitchLa
 		predGain:            e.pitchPredGain,
 		pitchL:              pitchL,
 	}
-	return silkNoiseShapeAnalysisFLP32(in, x, pitchRes, &e.shapeHarmSmooth32, &e.shapeTiltSmooth32)
+	silkNoiseShapeAnalysisF32Into(out, in, x32, pitchRes32, &e.shapeHarmSmooth32, &e.shapeTiltSmooth32)
 }

@@ -113,14 +113,25 @@ func (e *Encoder) prefillFrame(frame []float64) {
 	if len(e.xBuf) != want {
 		e.xBuf = make([]float64, want)
 	}
+	if len(e.xBuf32) != want {
+		e.xBuf32 = make([]float32, want)
+	}
+	if len(e.xBuf16) != want {
+		e.xBuf16 = make([]int16, want)
+	}
 	e.pitchHist = e.xBuf[:ltpMem]
 	end := ltpMem + la
 	copy(e.xBuf[end-n:end], frame)
+	for i, v := range frame {
+		s := float32(v * 32768)
+		e.xBuf32[end-n+i] = s
+		e.xBuf16[end-n+i] = silkFloat2Int16Even(float64(s))
+	}
 	step := n >> 3
 	for i := 0; i < 8; i++ {
 		idx := end - n + i*step
-		v := float32(e.xBuf[idx] * 32768)
-		v += float32(float32(1-(i&2)) * 1e-6)
+		v := e.xBuf32[idx] + float32(1-(i&2))*1e-6
+		e.xBuf32[idx] = v
 		e.xBuf[idx] = float64(v) / 32768
 	}
 	e.frameCounter++
@@ -170,7 +181,7 @@ func (e *Encoder) CarryPacketState(src *Encoder) {
 	// and inputBuf[1] is sStereo.sMid[1], which the re-init keeps: the
 	// oldest sample of the old line.
 	mono := e.channels == 1 || e.streamChannels == 1
-	e.encInputDelay = make([]float64, e.frontEndDelay(mono))
+	e.encInputDelay = make([]int16, e.frontEndDelay(mono))
 	if mono && len(e.encInputDelay) > 0 && len(src.encInputDelay) > 0 {
 		e.encInputDelay[0] = src.encInputDelay[0]
 	}

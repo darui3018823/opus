@@ -82,6 +82,27 @@ func (e *Encoder) silkVADGetSAQ8(signal []float64) silkVADResult {
 	return e.silkVADGetSAQ8N(signal, e.frameSize)
 }
 
+// silkVADGetSAQ8Int16 runs the SILK VAD directly on int16 samples.
+func (e *Encoder) silkVADGetSAQ8Int16(x16 []int16, n int) silkVADResult {
+	result := silkVADResult{speechActivityQ8: 255, inputQuality: 1.0}
+	for b := range result.inputQualityBandQ15 {
+		result.inputQualityBandQ15[b] = 32767
+	}
+	if len(x16) == 0 || n < 8 {
+		return result.withFloats()
+	}
+	if len(x16) < n {
+		tmp := scratchSlice(&e.frameScratch.vadX16, n)
+		copy(tmp, x16)
+		x16 = tmp
+	}
+	saQ8, tiltQ15, qualityQ15 := e.silkVAD.getSAQ8(x16, n, e.sampleRate/1000)
+	result.speechActivityQ8 = saQ8
+	result.inputTiltQ15 = tiltQ15
+	result.inputQualityBandQ15 = qualityQ15
+	return result.withFloats()
+}
+
 // silkVADGetSAQ8N runs the VAD on a frame of n samples (frame_length: the
 // coded frame, or the 10 ms of a prefill).
 func (e *Encoder) silkVADGetSAQ8N(signal []float64, n int) silkVADResult {

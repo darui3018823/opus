@@ -662,17 +662,19 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// (celt_encode_with_ec reads them with the coded channel count).
 	pcmSilence := false
 	{
-		sampleMax := e.overlapMax
 		nOverlap := min(ch*(frameSize-ov), len(samples))
-		if v := kernels.MaxAbs64(samples[:nOverlap]); v > sampleMax {
-			sampleMax = v
-		}
 		overlapMax := kernels.MaxAbs64(samples[nOverlap:min(nOverlap+ch*ov, len(samples))])
-		e.overlapMax = overlapMax
-		if overlapMax > sampleMax {
-			sampleMax = overlapMax
+		if !shared || tell0 == 1 {
+			sampleMax := e.overlapMax
+			if v := kernels.MaxAbs64(samples[:nOverlap]); v > sampleMax {
+				sampleMax = v
+			}
+			if overlapMax > sampleMax {
+				sampleMax = overlapMax
+			}
+			pcmSilence = sampleMax <= float32(1)/float32(int32(1)<<uint(e.lsbDepth))
 		}
-		pcmSilence = sampleMax <= float32(1)/float32(int32(1)<<uint(e.lsbDepth))
+		e.overlapMax = overlapMax
 	}
 
 	// Transient detection (short MDCT blocks reduce pre-echo on attacks). The
@@ -882,7 +884,6 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 			} else {
 				coeffs = e.celtMode.CLTMDCTForwardInto(buf, coeffs)
 			}
-			copy(e.overlap[c], buf[frameSize:frameSize+ov])
 			out[c] = coeffs
 		}
 		if CC == 2 && ch == 1 {
@@ -921,8 +922,10 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 				}
 				bandE[c*nbEBands+i] = float64(amp)
 				logE[c*numBands+i] = float64(amp2Log2Band(amp, i))
-				lo, hi := M*int(EBands48000[i]), M*int(EBands48000[i+1])
-				kernels.Scale(X[c*frameLen+lo:], coeffs[lo:hi], normaliseGain32(amp))
+				if start == 0 || (i >= start && i < end) || (ch == 2 && lm != 0 && i < 13) {
+					lo, hi := M*int(EBands48000[i]), M*int(EBands48000[i+1])
+					kernels.Scale(X[c*frameLen+lo:], coeffs[lo:hi], normaliseGain32(amp))
+				}
 			}
 		}
 	}
@@ -952,15 +955,17 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	}
 
 	computeSpectrum(isTransient)
-	// logE2 (bandLogE2) feeds the dynalloc masking follower. On transient frames at
-	// complexity>=8 (secondMdct) it comes from a long-block MDCT (superior frequency
-	// resolution) while the actual per-band energy stays short-block; otherwise the
-	// long block IS the actual MDCT, so logE2==logE (libopus' OPUS_COPY fallback).
-	secondMdct := isTransient && e.complexity >= 8
+	// logE2 (bandLogE2) feeds the dynalloc masking follower, which only runs
+	// when effectiveBytes >= 30+5*lm && !e.lfe. On transient frames at
+	// complexity>=8 (secondMdct) it comes from a long-block MDCT (superior
+	// frequency resolution) while the actual per-band energy stays short-block;
+	// otherwise logE2==logE.
+	needDynalloc := effectiveBytes >= 30+5*lm && !e.lfe
+	secondMdct := isTransient && e.complexity >= 8 && needDynalloc
+	logE2Arg := logE
 	if secondMdct {
 		computeLogE2Long(float64(0.5 * float64(lm)))
-	} else {
-		copy(logE2, logE)
+		logE2Arg = logE2
 	}
 
 	// Surround masking between the channels of a multistream surround
@@ -1026,6 +1031,7 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 			for idx := range logE2 {
 				logE2[idx] = logE[idx] + corr
 			}
+			logE2Arg = logE2
 			computeSpectrum(true)
 		}
 	}
@@ -1039,8 +1045,10 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// Dynamic allocation analysis (libopus dynalloc_analysis) reads the
 	// unbiased band energies; the boost symbols are written later
 	// (dynallocEncode), after spread, to keep the bitstream in decoder order.
-	dyn := dynallocAnalysis32Scratch(logE, logE2, e.prevBandEnergies, numBands, start, end, ch, e.lsbDepth, lm,
-		isTransient, vbrOn, constrainedVBR, effectiveBytes, e.lfe, surroundDynalloc, toneFreq, toneishness, &e.analysis, &e.dynalloc)
+	needSpread := !e.lfe && !hybrid && !isTransient && e.complexity >= 3 && nbAvailableBytes >= 10*ch
+	needMaxDepth := vbrRate > 0 && !shared
+	dyn := dynallocAnalysis32Fast(logE, logE2Arg, e.prevBandEnergies, numBands, start, end, ch, e.lsbDepth, lm,
+		isTransient, vbrOn, constrainedVBR, effectiveBytes, e.lfe, surroundDynalloc, toneFreq, toneishness, &e.analysis, &e.dynalloc, needSpread, needMaxDepth)
 	offsets, importance := dyn.offsets, dyn.importance
 
 	// Time-frequency resolution. tf_analysis runs a Viterbi search over per-band

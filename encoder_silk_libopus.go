@@ -238,13 +238,20 @@ func (e *Encoder) encodeSILKOnlyPacketLibopus(pcm, celtPCM []float64, nFrames in
 	if err := e.silkEncoder.SetFrameMs(e.silkFrameMsOrDefault()); err != nil {
 		return nil, err
 	}
-	silkPCM16 := e.silkInputInt16(pcm, silkFrameSize*nFrames*streamChannels)
 	e.silkStaleSideBuf = nil
 	e.inDTX = false
 	enc := &e.hybridRangeEnc
 	enc.Reset(maxDataBytes - 1)
-	if err := e.silkEncoder.EncodeMultiInt16WithEncoder(enc, silkPCM16, nFrames); err != nil {
-		return nil, fmt.Errorf("SILK encoding failed: %w", err)
+	var encodeErr error
+	if streamChannels == 2 {
+		left16, right16 := e.silkInputStereoPlanarInt16(pcm, silkFrameSize*nFrames)
+		encodeErr = e.silkEncoder.EncodeMultiStereoPlanarInt16WithEncoder(enc, left16, right16, nFrames)
+	} else {
+		silkPCM16 := e.silkInputInt16(pcm, silkFrameSize*nFrames*streamChannels)
+		encodeErr = e.silkEncoder.EncodeMultiInt16WithEncoder(enc, silkPCM16, nFrames)
+	}
+	if encodeErr != nil {
+		return nil, fmt.Errorf("SILK encoding failed: %w", encodeErr)
 	}
 	if e.silkEncoder.PacketDTX() {
 		// SILK DTX: the TOC alone, before any CELT processing.

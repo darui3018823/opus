@@ -175,3 +175,41 @@ func TestPerfSILKHybridComplexityRegression(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyHybridFadesIntoExact(t *testing.T) {
+	enc, err := NewEncoder(48000, 2, ApplicationVOIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := make([]float64, 960*2)
+	for i := range src {
+		src[i] = float64((i%97)-48) / 64.0
+	}
+	for _, tc := range []struct {
+		name            string
+		doGain, doWidth bool
+		g1, g2          float32
+		prevW, currW    int
+	}{
+		{"gain_only", true, false, 0.75, 0.9, 16384, 16384},
+		{"width_only", false, true, 1, 1, 8192, 12288},
+		{"gain_and_width", true, true, 0.6, 0.85, 6000, 14000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := append([]float64(nil), src...)
+			if tc.doGain {
+				applyGainFade(want, tc.g1, tc.g2, 2, 48000)
+			}
+			if tc.doWidth {
+				enc.applyStereoWidthFadeFrom(want, tc.prevW, tc.currW)
+			}
+			got := make([]float64, len(src))
+			enc.applyHybridFadesInto(got, src, tc.doGain, tc.g1, tc.g2, tc.doWidth, tc.prevW, tc.currW)
+			for i := range got {
+				if got[i] != want[i] {
+					t.Fatalf("sample %d: got=%v want=%v", i, got[i], want[i])
+				}
+			}
+		})
+	}
+}

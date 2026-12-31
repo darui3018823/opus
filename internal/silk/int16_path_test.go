@@ -78,3 +78,49 @@ func TestSilkFloat32ToShortArrayExact(t *testing.T) {
 		}
 	}
 }
+
+func TestEncodeMultiStereoPlanarInt16MatchesInterleaved(t *testing.T) {
+	for _, rate := range []int{8000, 16000} {
+		for _, complexity := range []int{0, 5, 10} {
+			eA, err := NewEncoderWithFrameMs(rate, 2, 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			eB, err := NewEncoderWithFrameMs(rate, 2, 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range []*Encoder{eA, eB} {
+				e.SetAPISampleRate(48000)
+				_ = e.SetComplexity(complexity)
+				_ = e.SetBitrate(28000)
+			}
+			n := rate * 20 / 1000
+			for pkt := range 6 {
+				inter := make([]int16, 2*n)
+				left := make([]int16, n)
+				right := make([]int16, n)
+				for i := range n {
+					tt := float64(pkt*n+i) / float64(rate)
+					left[i] = Float2Int16Sample(0.4*math.Sin(2*math.Pi*210*tt) + 0.1*math.Sin(2*math.Pi*630*tt))
+					right[i] = Float2Int16Sample(0.35*math.Sin(2*math.Pi*210*tt+0.4) + 0.15*math.Sin(2*math.Pi*420*tt))
+					inter[2*i] = left[i]
+					inter[2*i+1] = right[i]
+				}
+				encA := entcode.NewEncoder(512)
+				encB := entcode.NewEncoder(512)
+				if err := eA.EncodeMultiInt16WithEncoder(encA, inter, 1); err != nil {
+					t.Fatalf("interleaved: %v", err)
+				}
+				if err := eB.EncodeMultiStereoPlanarInt16WithEncoder(encB, left, right, 1); err != nil {
+					t.Fatalf("planar: %v", err)
+				}
+				encA.Flush()
+				encB.Flush()
+				if !bytes.Equal(encA.Bytes(), encB.Bytes()) || encA.GetRng() != encB.GetRng() {
+					t.Fatalf("rate=%d c=%d pkt=%d mismatch: rng %#x != %#x", rate, complexity, pkt, encB.GetRng(), encA.GetRng())
+				}
+			}
+		}
+	}
+}

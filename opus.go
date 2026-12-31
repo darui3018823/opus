@@ -1582,7 +1582,12 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 	for k := 0; k < nFrames; k++ {
 		chunk := pcm[k*inputChunkLen : (k+1)*inputChunkLen]
 		celtChunk := celtPCM[k*inputChunkLen : (k+1)*inputChunkLen]
-		silkPCM16 := e.silkInputInt16(chunk, silkChunkLen)
+		var silkPCM16, silkLeft16, silkRight16 []int16
+		if streamChannels == 2 {
+			silkLeft16, silkRight16 = e.silkInputStereoPlanarInt16(chunk, silkFrameSize)
+		} else {
+			silkPCM16 = e.silkInputInt16(chunk, silkChunkLen)
+		}
 
 		// CELT->SILK redundancy is carried by the first frame; SILK->CELT
 		// redundancy is carried by the last frame (libopus frame_redundancy).
@@ -1605,7 +1610,12 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		if err := e.silkEncoder.SetFrameMs(e.silkFrameMsOrDefault()); err != nil {
 			return nil, false, err
 		}
-		err := e.silkEncoder.EncodeMultiInt16WithEncoder(enc, silkPCM16, 1)
+		var err error
+		if streamChannels == 2 {
+			err = e.silkEncoder.EncodeMultiStereoPlanarInt16WithEncoder(enc, silkLeft16, silkRight16, 1)
+		} else {
+			err = e.silkEncoder.EncodeMultiInt16WithEncoder(enc, silkPCM16, 1)
+		}
 		if cbr {
 			e.silkEncoder.SetRateMode(silk.RateModeCBR)
 		}
@@ -1638,15 +1648,14 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 			doWidthFade = e.stereoWidthFades(widthQ14)
 		}
 		if doGainFade || doWidthFade {
-			// Fade a single copy: celtPCM stays the unfaded input.
-			e.hybridFadeBuf = append(e.hybridFadeBuf[:0], celtChunk...)
-			celtChunk = e.hybridFadeBuf
-			if doGainFade {
-				applyGainFade(celtChunk, e.prevHBGain, hbGain, e.channels, e.sampleRate)
-			}
+			// Fade directly from celtChunk into hybridFadeBuf in one pass so
+			// celtPCM stays the unfaded input without a separate upfront copy.
+			e.hybridFadeBuf = slices.Grow(e.hybridFadeBuf[:0], len(celtChunk))[:len(celtChunk)]
+			e.applyHybridFadesInto(e.hybridFadeBuf, celtChunk, doGainFade, e.prevHBGain, hbGain, doWidthFade, e.hybridStereoWidthQ14, widthQ14)
 			if doWidthFade {
-				e.applyStereoWidthFade(celtChunk, widthQ14)
+				e.hybridStereoWidthQ14 = widthQ14
 			}
+			celtChunk = e.hybridFadeBuf
 		}
 		e.prevHBGain = hbGain
 
@@ -2482,6 +2491,54 @@ func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 	}
 	e.silkInOut = out
 	return out
+}
+
+// silkInputStereoPlanarInt16 converts and resamples stereo float64 input
+// directly into planar per-channel int16 slices of length wantPerCh, avoiding
+// an interleave/deinterleave round-trip across the SILK encoder boundary.
+func (e *Encoder) silkInputStereoPlanarInt16(pcm []float64, wantPerCh int) ([]int16, []int16) {
+	n := len(pcm) / 2
+	e.silkInPairs = slices.Grow(e.silkInPairs[:0], 2*n)[:2*n]
+	silk.Float2Int16s(e.silkInPairs, pcm[:2*n])
+	in0 := slices.Grow(e.silkInScratch[0][:0], n)[:n]
+	in1 := slices.Grow(e.silkInScratch[1][:0], n)[:n]
+	pairs := e.silkInPairs[:2*n]
+	for i := 0; i < n; i++ {
+		in0[i] = pairs[2*i]
+		in1[i] = pairs[2*i+1]
+	}
+	e.silkInScratch[0], e.silkInScratch[1] = in0, in1
+	if len(e.silkInputResamplers) == 0 {
+		if n == wantPerCh {
+			return in0, in1
+		}
+		out0 := slices.Grow(e.silkResScratch[0][:0], wantPerCh)[:wantPerCh]
+		out1 := slices.Grow(e.silkResScratch[1][:0], wantPerCh)[:wantPerCh]
+		c0 := copy(out0, in0)
+		clear(out0[c0:])
+		c1 := copy(out1, in1)
+		clear(out1[c1:])
+		e.silkResScratch[0], e.silkResScratch[1] = out0, out1
+		return out0, out1
+	}
+	res0 := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in0)
+	res1 := e.silkInputResamplers[1].ProcessAppend(e.silkResScratch[1][:0], in1)
+	if len(res0) < wantPerCh {
+		old := len(res0)
+		res0 = slices.Grow(res0, wantPerCh-old)[:wantPerCh]
+		clear(res0[old:])
+	} else {
+		res0 = res0[:wantPerCh]
+	}
+	if len(res1) < wantPerCh {
+		old := len(res1)
+		res1 = slices.Grow(res1, wantPerCh-old)[:wantPerCh]
+		clear(res1[old:])
+	} else {
+		res1 = res1[:wantPerCh]
+	}
+	e.silkResScratch[0], e.silkResScratch[1] = res0, res1
+	return res0, res1
 }
 
 // silkInputInt16 is silkInput returning int16 samples directly, avoiding the

@@ -114,25 +114,36 @@ func silkResamplerDown2HP(S *[3]float32, out []float32, in []float32, inLen int)
 	in, out = in[:2*len2], out[:len2]
 	var hpEner float32
 	s0, s1, s2 := S[0], S[1], S[2]
-	for k := range out {
-		if 2*k+1 >= len(in) {
-			break
+	if s2 == -s1 {
+		for k := range out {
+			even, odd := in[2*k], in[2*k+1]
+			// All-pass section for even input sample.
+			X := float32(float32(0.6074371) * (even - s0))
+			sum := s0 + X
+			s0 = even + X
+			// All-pass section for odd input sample. Because s2 == -s1, the
+			// negated high-pass section is exact negation of the odd section.
+			X = float32(float32(0.15063) * (odd - s1))
+			out32 := (sum + s1) + X
+			out32HP := (sum - s1) - X
+			s1 = odd + X
+
+			hpEner += float32(out32HP * out32HP)
+			out[k] = float32(float32(0.5) * out32)
 		}
+		S[0], S[1], S[2] = s0, s1, -s1
+		return hpEner
+	}
+	for k := range out {
 		even, odd := in[2*k], in[2*k+1]
-		// All-pass section for even input sample.
 		X := float32(float32(0.6074371) * (even - s0))
 		sum := s0 + X
 		s0 = even + X
-		// All-pass section for odd input sample, and add to output of
-		// previous section.
 		X = float32(float32(0.15063) * (odd - s1))
-		out32 := sum + s1
-		out32 = out32 + X
+		out32 := (sum + s1) + X
 		s1 = odd + X
-		// The high-pass output subtracts the odd section.
 		X = float32(float32(0.15063) * (-odd - s2))
-		out32HP := sum + s2
-		out32HP = out32HP + X
+		out32HP := (sum + s2) + X
 		s2 = -odd + X
 
 		hpEner += float32(out32HP * out32HP)

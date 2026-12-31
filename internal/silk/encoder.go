@@ -866,6 +866,80 @@ func (e *Encoder) encodeMultiStereoInt16WithEncoder(enc *entcode.Encoder, pcm []
 	return e.encodeMultiStereoChannels(enc, left, right, nFrames)
 }
 
+// EncodeMultiStereoPlanarInt16WithEncoder codes a stereo SILK packet from
+// already-planar per-channel int16 buffers, avoiding an interleave/deinterleave
+// round-trip across the SILK encoder boundary.
+func (e *Encoder) EncodeMultiStereoPlanarInt16WithEncoder(enc *entcode.Encoder, leftIn, rightIn []int16, nFrames int) error {
+	e.controlHeld = false
+	if enc == nil {
+		return fmt.Errorf("nil range encoder")
+	}
+	if nFrames < 1 {
+		return fmt.Errorf("invalid frame count: %d", nFrames)
+	}
+	if e.StreamChannels() != 2 {
+		return fmt.Errorf("stereo planar encode requires 2 stream channels")
+	}
+	totalSamples := e.frameSize * nFrames
+	if len(leftIn) != totalSamples || len(rightIn) != totalSamples {
+		return fmt.Errorf("invalid planar PCM length: got (%d, %d), expected %d", len(leftIn), len(rightIn), totalSamples)
+	}
+	if e.reducedDependency {
+		e.firstFrameAfterReset = true
+		if e.side != nil {
+			e.side.firstFrameAfterReset = true
+		}
+		e.pendingLBRR, e.pendingLBRRFrames, e.pendingLBRRStereoPred = nil, 0, nil
+		if e.side != nil {
+			e.side.pendingLBRR, e.side.pendingLBRRFrames = nil, 0
+		}
+	}
+	e.beginDTXPacket()
+	defer func() { e.prevStreamChannels = 2 }()
+	if e.side == nil {
+		return fmt.Errorf("missing SILK side-channel encoder")
+	}
+	prevPacketFrames, prevSidePacketFrames := e.packetFrames, e.side.packetFrames
+	e.packetFrames, e.side.packetFrames = nFrames, nFrames
+	defer func() {
+		e.packetFrames, e.side.packetFrames = prevPacketFrames, prevSidePacketFrames
+	}()
+	if e.prevStreamChannels == 1 {
+		e.enterStereoStream()
+	}
+
+	var leftRowsArr, rightRowsArr [3][]int16
+	var left, right [][]int16
+	if nFrames <= len(leftRowsArr) {
+		left, right = leftRowsArr[:nFrames], rightRowsArr[:nFrames]
+	} else {
+		left = make([][]int16, nFrames)
+		right = make([][]int16, nFrames)
+	}
+	needCopy := nFrames > 1 || e.lp.Mode != 0 || e.side.lp.Mode != 0
+	if needCopy {
+		e.stereoLeft = growInt16Slice(e.stereoLeft, totalSamples)
+		e.stereoRight = growInt16Slice(e.stereoRight, totalSamples)
+	}
+	for frame := 0; frame < nFrames; frame++ {
+		off := frame * e.frameSize
+		l16 := e.frontEndFrameInt16(leftIn[off:off+e.frameSize], false)
+		r16 := e.side.frontEndFrameInt16(rightIn[off:off+e.frameSize], false)
+		if needCopy {
+			ld := e.stereoLeft[off : off+e.frameSize]
+			rd := e.stereoRight[off : off+e.frameSize]
+			copy(ld, l16)
+			copy(rd, r16)
+			left[frame] = ld
+			right[frame] = rd
+		} else {
+			left[frame] = l16
+			right[frame] = r16
+		}
+	}
+	return e.encodeMultiStereoChannels(enc, left, right, nFrames)
+}
+
 func (e *Encoder) encodeMultiStereo(pcm []float64, nFrames int) ([]byte, error) {
 	enc := entcode.NewEncoder(64)
 	if err := e.encodeMultiStereoWithEncoder(enc, pcm, nFrames); err != nil {

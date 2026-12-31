@@ -1,6 +1,9 @@
 package kernels
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 // LPCInversePredGainQ12 computes the inverse prediction gain in Q30 of a
 // Q12 LPC filter, or 0 if the filter is unstable or exceeds SILK's maximum
@@ -45,7 +48,7 @@ func lpcInvPredGainQ12Generic(aQ12 []int16, order int) int32 {
 		}
 
 		// silk_INVERSE32_varQ(rcMult1Q30, mult2Q+30) where lshift is identically 0.
-		clz := clz32(rcMult1Q30)
+		clz := bits.LeadingZeros32(uint32(rcMult1Q30))
 		mult2Q := 32 - clz
 		bHeadrm := clz - 1
 		b32Nrm := rcMult1Q30 << bHeadrm
@@ -82,32 +85,4 @@ func lpcInvPredGainQ12Generic(aQ12 []int16, order int) int32 {
 		return 0
 	}
 	return invGainQ30
-}
-
-func clz32(x int32) int {
-	if x == 0 {
-		return 32
-	}
-	u := uint32(x)
-	n := 0
-	if u <= 0x0000FFFF {
-		n += 16
-		u <<= 16
-	}
-	if u <= 0x00FFFFFF {
-		n += 8
-		u <<= 8
-	}
-	if u <= 0x0FFFFFFF {
-		n += 4
-		u <<= 4
-	}
-	if u <= 0x3FFFFFFF {
-		n += 2
-		u <<= 2
-	}
-	if u <= 0x7FFFFFFF {
-		n++
-	}
-	return n
 }

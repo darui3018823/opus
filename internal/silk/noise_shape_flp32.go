@@ -94,34 +94,40 @@ func silkWarpedAutocorrelation4FLP32(corr *[silkMaxNBSubframes][silkMaxShapeLPCO
 	}
 }
 
-// warpedGainFLP32 ports warped_gain.
-func warpedGainFLP32(coefs []float64, lambda float64, order int) float64 {
+// shapeGainAdd32 is the constant gain offset silk_pow(2, 0.16f * MIN_QGAIN_DB).
+var shapeGainAdd32 = float32(math.Pow(2.0, float64(float32(0.16)*float32(minQGainDB))))
+
+// warpedGainF32 ports warped_gain in native float32.
+func warpedGainF32(coefs []float32, lambda float32, order int) float32 {
 	lambda = -lambda
 	gain := coefs[order-1]
 	for i := order - 2; i >= 0; i-- {
-		gain = f32(f32(lambda*gain) + coefs[i])
+		gain = float32(lambda*gain) + coefs[i]
 	}
-	return f32(1.0 / f32(1.0-f32(lambda*gain)))
+	return float32(1.0) / (float32(1.0) - float32(lambda*gain))
 }
 
-// warpedTrue2MonicCoefsFLP32 ports warped_true2monic_coefs.
-func warpedTrue2MonicCoefsFLP32(coefs []float64, lambda, limit float64, order int) {
-	toMonic := func() float64 {
+// warpedTrue2MonicCoefsF32 ports warped_true2monic_coefs in native float32.
+func warpedTrue2MonicCoefsF32(coefs []float32, lambda, limit float32, order int) {
+	toMonic := func() float32 {
 		for i := order - 1; i > 0; i-- {
-			coefs[i-1] = f32(coefs[i-1] - f32(lambda*coefs[i]))
+			coefs[i-1] = coefs[i-1] - float32(lambda*coefs[i])
 		}
-		gain := f32(f32(1.0-f32(lambda*lambda)) / f32(1.0+f32(lambda*coefs[0])))
+		gain := (float32(1.0) - float32(lambda*lambda)) / (float32(1.0) + float32(lambda*coefs[0]))
 		for i := 0; i < order; i++ {
-			coefs[i] = f32(coefs[i] * gain)
+			coefs[i] = coefs[i] * gain
 		}
 		return gain
 	}
 	gain := toMonic()
 	ind := 0
 	for iter := 0; iter < 10; iter++ {
-		maxabs := -1.0
+		maxabs := float32(-1.0)
 		for i := 0; i < order; i++ {
-			tmp := math.Abs(coefs[i])
+			tmp := coefs[i]
+			if tmp < 0 {
+				tmp = -tmp
+			}
 			if tmp > maxabs {
 				maxabs = tmp
 				ind = i
@@ -132,26 +138,29 @@ func warpedTrue2MonicCoefsFLP32(coefs []float64, lambda, limit float64, order in
 		}
 		// Convert back to true warped coefficients
 		for i := 1; i < order; i++ {
-			coefs[i-1] = f32(coefs[i-1] + f32(lambda*coefs[i]))
+			coefs[i-1] = coefs[i-1] + float32(lambda*coefs[i])
 		}
-		gain = f32(1.0 / gain)
+		gain = float32(1.0) / gain
 		for i := 0; i < order; i++ {
-			coefs[i] = f32(coefs[i] * gain)
+			coefs[i] = coefs[i] * gain
 		}
 		// Apply bandwidth expansion
-		chirp := f32(c32(0.99) - f32(f32(f32(c32(0.8)+f32(c32(0.1)*float64(iter)))*f32(maxabs-limit))/f32(maxabs*float64(ind+1))))
-		silkBwexpanderFLP32(coefs, order, chirp)
+		chirp := float32(0.99) - float32(float32(float32(0.8)+float32(float32(0.1)*float32(iter)))*(maxabs-limit))/float32(maxabs*float32(ind+1))
+		silkBwexpanderF32(coefs, order, chirp)
 		gain = toMonic()
 	}
 }
 
-// limitCoefsFLP32 ports limit_coefs.
-func limitCoefsFLP32(coefs []float64, limit float64, order int) {
+// limitCoefsF32 ports limit_coefs in native float32.
+func limitCoefsF32(coefs []float32, limit float32, order int) {
 	ind := 0
 	for iter := 0; iter < 10; iter++ {
-		maxabs := -1.0
+		maxabs := float32(-1.0)
 		for i := 0; i < order; i++ {
-			tmp := math.Abs(coefs[i])
+			tmp := coefs[i]
+			if tmp < 0 {
+				tmp = -tmp
+			}
 			if tmp > maxabs {
 				maxabs = tmp
 				ind = i
@@ -160,8 +169,8 @@ func limitCoefsFLP32(coefs []float64, limit float64, order int) {
 		if maxabs <= limit {
 			return
 		}
-		chirp := f32(c32(0.99) - f32(f32(f32(c32(0.8)+f32(c32(0.1)*float64(iter)))*f32(maxabs-limit))/f32(maxabs*float64(ind+1))))
-		silkBwexpanderFLP32(coefs, order, chirp)
+		chirp := float32(0.99) - float32(float32(float32(0.8)+float32(float32(0.1)*float32(iter)))*(maxabs-limit))/float32(maxabs*float32(ind+1))
+		silkBwexpanderF32(coefs, order, chirp)
 	}
 }
 
@@ -169,14 +178,15 @@ func limitCoefsFLP32(coefs []float64, limit float64, order int) {
 // autocorrelations, as the loop in silkNoiseShapeAnalysisFLP32 does for one
 // subframe at a time.
 func (out *silkNoiseShapeOutputs) shapeLPC4(autoCorrs *[silkMaxNBSubframes][silkMaxShapeLPCOrder + 1]float64,
-	nbSubfr, order int, warping, bwExp float64) {
+	nbSubfr, order int, warping, bwExp float32) {
 	var c [kernels.MaxShapeOrder + 1][4]float64
 	for i := range order + 1 {
 		c[i] = [4]float64{autoCorrs[0][i], autoCorrs[1][i], autoCorrs[2][i], autoCorrs[3][i]}
 	}
 	var s kernels.ShapeLPC4
-	s.Run(&c, order, float32(warping), float32(bwExp))
+	s.Run(&c, order, warping, bwExp)
 	const limit = float32(3.999)
+	var ar32 [silkMaxShapeLPCOrder]float32
 	for k := range nbSubfr {
 		out.gains[k] = float64(s.Gain[k])
 		from := &s.Monic
@@ -184,11 +194,18 @@ func (out *silkNoiseShapeOutputs) shapeLPC4(autoCorrs *[silkMaxNBSubframes][silk
 			from = &s.AR
 		}
 		ar := out.ar[k][:order]
-		for i := range ar {
-			ar[i] = float64(from[i][k])
-		}
 		if from == &s.AR {
-			warpedTrue2MonicCoefsFLP32(ar, warping, float64(limit), order)
+			for i := range order {
+				ar32[i] = from[i][k]
+			}
+			warpedTrue2MonicCoefsF32(ar32[:order], warping, limit, order)
+			for i := range ar {
+				ar[i] = float64(ar32[i])
+			}
+		} else {
+			for i := range ar {
+				ar[i] = float64(from[i][k])
+			}
 		}
 	}
 }
@@ -225,17 +242,19 @@ func silkNoiseShapeAnalysisF32Into(out *silkNoiseShapeOutputs, in silkNoiseShape
 	*out = silkNoiseShapeOutputs{}
 
 	// GAIN CONTROL
-	snrAdjDB := f32(float64(in.snrDBQ7) * (1 / 128.0))
-	out.inputQuality = f32(f32(0.5*float64(in.inputQualityBandQ15[0]+in.inputQualityBandQ15[1])) * (1.0 / 32768.0))
-	out.codingQuality = silkSigmoidFLP32(f32(0.25 * f32(snrAdjDB-20.0)))
+	snrAdjDB := float32(in.snrDBQ7) * float32(1.0/128.0)
+	inputQuality := float32(0.5*float32(in.inputQualityBandQ15[0]+in.inputQualityBandQ15[1])) * float32(1.0/32768.0)
+	codingQuality := float32(1.0 / (1.0 + math.Exp(-float64(float32(0.25)*(snrAdjDB-20.0)))))
+	out.inputQuality = float64(inputQuality)
+	out.codingQuality = float64(codingQuality)
 	if !in.useCBR {
-		b := f32(1.0 - f32(float64(in.speechActivityQ8)*(1.0/256.0)))
-		snrAdjDB = f32(snrAdjDB - f32(f32(f32(f32(c32(bgSNRDecrDB)*out.codingQuality)*f32(0.5+f32(0.5*out.inputQuality)))*b)*b))
+		b := float32(1.0) - float32(in.speechActivityQ8)*float32(1.0/256.0)
+		snrAdjDB = snrAdjDB - float32(float32(float32(float32(bgSNRDecrDB)*codingQuality)*(float32(0.5)+float32(0.5*inputQuality)))*b)*b
 	}
 	if in.signalType == SignalTypeVoiced {
-		snrAdjDB = f32(snrAdjDB + f32(c32(harmSNRIncrDB)*in.ltpCorr))
+		snrAdjDB = snrAdjDB + float32(float32(harmSNRIncrDB)*float32(in.ltpCorr))
 	} else {
-		snrAdjDB = f32(snrAdjDB + f32(f32(f32(f32(c32(-0.4)*float64(in.snrDBQ7))*(1/128.0))+6.0)*f32(1.0-out.inputQuality)))
+		snrAdjDB = snrAdjDB + float32((float32(float32(-0.4)*float32(in.snrDBQ7))*float32(1.0/128.0)+6.0)*(float32(1.0)-inputQuality))
 	}
 
 	// SPARSENESS PROCESSING
@@ -243,19 +262,22 @@ func silkNoiseShapeAnalysisF32Into(out *silkNoiseShapeOutputs, in silkNoiseShape
 		out.quantOffsetType = 0
 	} else {
 		nSamples := 2 * in.fsKHz
-		energyVariation := 0.0
-		logEnergyPrev := 0.0
+		var energyVariation, logEnergyPrev float32
 		nSegs := silkSubframeLengthMS * in.nbSubfr / 2
 		res := pitchRes[:nSegs*nSamples]
 		for k := 0; k < nSegs; k++ {
-			nrg := f32(float64(nSamples) + f32(silkEnergyF32(res[k*nSamples:(k+1)*nSamples])))
-			logEnergy := silkLog2FLP32(nrg)
+			nrg := float32(nSamples) + float32(silkEnergyF32(res[k*nSamples:(k+1)*nSamples]))
+			logEnergy := float32(3.32192809488736 * math.Log10(float64(nrg)))
 			if k > 0 {
-				energyVariation = f32(energyVariation + math.Abs(f32(logEnergy-logEnergyPrev)))
+				diff := logEnergy - logEnergyPrev
+				if diff < 0 {
+					diff = -diff
+				}
+				energyVariation += diff
 			}
 			logEnergyPrev = logEnergy
 		}
-		if energyVariation > f32(c32(energyVariationQntOffset)*float64(nSegs-1)) {
+		if energyVariation > float32(energyVariationQntOffset)*float32(nSegs-1) {
 			out.quantOffsetType = 0
 		} else {
 			out.quantOffsetType = 1
@@ -263,16 +285,16 @@ func silkNoiseShapeAnalysisF32Into(out *silkNoiseShapeOutputs, in silkNoiseShape
 	}
 
 	// Control bandwidth expansion
-	strength := f32(c32(findPitchWhiteNoiseFrac) * in.predGain)
-	bwExp := f32(c32(shapeBandwidthExpansion) / f32(1.0+f32(strength*strength)))
-	warping := f32(f32(float64(in.warpingQ16)/65536.0) + f32(c32(0.01)*out.codingQuality))
+	strength := float32(findPitchWhiteNoiseFrac) * float32(in.predGain)
+	bwExp := float32(shapeBandwidthExpansion) / (float32(1.0) + float32(strength*strength))
+	warping := float32(in.warpingQ16)*(1.0/65536.0) + float32(float32(0.01)*codingQuality)
 
 	// Compute noise shaping AR coefs and gains
 	// The subframes' windows and autocorrelations do not depend on each
 	// other, so they are computed for all subframes first (the warped
 	// autocorrelations side by side) before the per-subframe LPC steps.
 	var autoCorrs [silkMaxNBSubframes][silkMaxShapeLPCOrder + 1]float64
-	var rc [silkMaxShapeLPCOrder + 1]float64
+	var rc [silkMaxShapeLPCOrder + 1]float32
 	flatPart := in.fsKHz * 3
 	slopePart := (in.shapeWinLength - flatPart) / 2
 	win := in.window.weights(slopePart, in.shapeWinLength)
@@ -301,7 +323,7 @@ func silkNoiseShapeAnalysisF32Into(out *silkNoiseShapeOutputs, in silkNoiseShape
 				}
 			}
 		}
-		silkWarpedAutocorrelation4FLP32(&autoCorrs, xw[:nWin], in.nbSubfr, warping, in.shapingLPCOrder)
+		silkWarpedAutocorrelation4FLP32(&autoCorrs, xw[:nWin], in.nbSubfr, float64(warping), in.shapingLPCOrder)
 	} else {
 		var xw [silkMaxShapeWinLength]float32
 		for k := 0; k < in.nbSubfr; k++ {
@@ -312,80 +334,89 @@ func silkNoiseShapeAnalysisF32Into(out *silkNoiseShapeOutputs, in silkNoiseShape
 			corr := autoCorrs[k][:in.shapingLPCOrder+1]
 			silkAutocorrLagsF32(xw[:len(win)], 0, corr)
 			for i, v := range corr {
-				corr[i] = f32(v)
+				corr[i] = float64(float32(v))
 			}
 		}
 	}
-	for k := range autoCorrs {
-		autoCorr := &autoCorrs[k]
-		autoCorr[0] = f32(autoCorr[0] + f32(f32(autoCorr[0]*c32(shapeWhiteNoiseFraction))+1.0))
+	for k := 0; k < in.nbSubfr; k++ {
+		c0 := float32(autoCorrs[k][0])
+		autoCorrs[k][0] = float64(c0 + (float32(c0*float32(shapeWhiteNoiseFraction)) + 1.0))
 	}
 	sideBySide := in.warpingQ16 > 0 && kernels.HasShapeLPC()
 	if sideBySide {
 		out.shapeLPC4(&autoCorrs, in.nbSubfr, in.shapingLPCOrder, warping, bwExp)
 	}
+	var ar32 [silkMaxShapeLPCOrder]float32
 	for k := 0; k < in.nbSubfr && !sideBySide; k++ {
 		autoCorr := &autoCorrs[k]
-		nrg := silkSchurFLP32(rc[:], autoCorr[:], in.shapingLPCOrder)
-		ar := out.ar[k][:in.shapingLPCOrder]
-		silkK2aFLP32(ar, rc[:], in.shapingLPCOrder)
-		out.gains[k] = f32(math.Sqrt(nrg))
+		nrg := silkSchurF32(rc[:], autoCorr[:], in.shapingLPCOrder)
+		ar := ar32[:in.shapingLPCOrder]
+		silkK2aF32(ar, rc[:], in.shapingLPCOrder)
+		gain := float32(math.Sqrt(float64(nrg)))
 		if in.warpingQ16 > 0 {
-			out.gains[k] = f32(out.gains[k] * warpedGainFLP32(ar, warping, in.shapingLPCOrder))
+			gain = gain * warpedGainF32(ar, warping, in.shapingLPCOrder)
 		}
-		silkBwexpanderFLP32(ar, in.shapingLPCOrder, bwExp)
+		out.gains[k] = float64(gain)
+		silkBwexpanderF32(ar, in.shapingLPCOrder, bwExp)
 		if in.warpingQ16 > 0 {
-			warpedTrue2MonicCoefsFLP32(ar, warping, f32(3.999), in.shapingLPCOrder)
+			warpedTrue2MonicCoefsF32(ar, warping, float32(3.999), in.shapingLPCOrder)
 		} else {
-			limitCoefsFLP32(ar, f32(3.999), in.shapingLPCOrder)
+			limitCoefsF32(ar, float32(3.999), in.shapingLPCOrder)
+		}
+		dstAR := out.ar[k][:in.shapingLPCOrder]
+		for i, v := range ar {
+			dstAR[i] = float64(v)
 		}
 	}
 
 	// Gain tweaking
-	gainMult := f32(math.Pow(2.0, f32(c32(-0.16)*snrAdjDB)))
-	gainAdd := f32(math.Pow(2.0, f32(c32(0.16)*c32(minQGainDB))))
+	gainMult := float32(math.Pow(2.0, float64(float32(-0.16)*snrAdjDB)))
+	gainAdd := shapeGainAdd32
 	for k := 0; k < in.nbSubfr; k++ {
-		out.gains[k] = f32(out.gains[k] * gainMult)
-		out.gains[k] = f32(out.gains[k] + gainAdd)
+		g := float32(out.gains[k]) * gainMult
+		out.gains[k] = float64(g + gainAdd)
 	}
 
 	// Control low-frequency shaping and noise tilt
-	strength = f32(c32(lowFreqShaping) * f32(1.0+f32(c32(lowQualityLFShapingDecr)*f32(f32(float64(in.inputQualityBandQ15[0])*(1.0/32768.0))-1.0))))
-	strength = f32(strength * f32(float64(in.speechActivityQ8)*(1.0/256.0)))
-	var tilt float64
+	strength = float32(lowFreqShaping) * (float32(1.0) + float32(float32(lowQualityLFShapingDecr)*(float32(in.inputQualityBandQ15[0])*float32(1.0/32768.0)-1.0)))
+	strength = strength * (float32(in.speechActivityQ8) * float32(1.0/256.0))
+	var tilt float32
 	if in.signalType == SignalTypeVoiced {
+		c02Fs := float32(0.2) / float32(in.fsKHz)
 		for k := 0; k < in.nbSubfr; k++ {
-			b := f32(f32(c32(0.2)/float64(in.fsKHz)) + f32(3.0/float64(in.pitchL[k])))
-			out.lfMAShp[k] = f32(-1.0 + b)
-			out.lfARShp[k] = f32(f32(1.0-b) - f32(b*strength))
+			b := c02Fs + float32(3.0)/float32(in.pitchL[k])
+			out.lfMAShp[k] = float64(float32(-1.0) + b)
+			out.lfARShp[k] = float64((float32(1.0) - b) - float32(b*strength))
 		}
-		tilt = f32(-c32(hpNoiseCoef) - f32(f32(f32(f32(1-c32(hpNoiseCoef))*c32(harmHPNoiseCoef))*float64(in.speechActivityQ8))*(1.0/256.0)))
+		tilt = -float32(hpNoiseCoef) - float32(float32(float32((float32(1.0)-float32(hpNoiseCoef))*float32(harmHPNoiseCoef))*float32(in.speechActivityQ8))*float32(1.0/256.0))
 	} else {
-		b := f32(c32(1.3) / float64(in.fsKHz))
-		out.lfMAShp[0] = f32(-1.0 + b)
-		out.lfARShp[0] = f32(f32(1.0-b) - f32(f32(b*strength)*c32(0.6)))
-		for k := 1; k < in.nbSubfr; k++ {
-			out.lfMAShp[k] = out.lfMAShp[0]
-			out.lfARShp[k] = out.lfARShp[0]
+		b := float32(1.3) / float32(in.fsKHz)
+		lfMA0 := float64(float32(-1.0) + b)
+		lfAR0 := float64((float32(1.0) - b) - float32(float32(b*strength)*float32(0.6)))
+		for k := 0; k < in.nbSubfr; k++ {
+			out.lfMAShp[k] = lfMA0
+			out.lfARShp[k] = lfAR0
 		}
-		tilt = -c32(hpNoiseCoef)
+		tilt = -float32(hpNoiseCoef)
 	}
 
 	// HARMONIC SHAPING CONTROL
-	harmShapeGain := 0.0
+	var harmShapeGain float32
 	if in.signalType == SignalTypeVoiced {
-		harmShapeGain = c32(harmonicShaping)
-		harmShapeGain = f32(harmShapeGain + f32(c32(highRateHarmonicShaping)*f32(1.0-f32(f32(1.0-out.codingQuality)*out.inputQuality))))
-		harmShapeGain = f32(harmShapeGain * f32(math.Sqrt(in.ltpCorr)))
+		harmShapeGain = float32(harmonicShaping)
+		harmShapeGain = harmShapeGain + float32(float32(highRateHarmonicShaping)*(float32(1.0)-float32((float32(1.0)-codingQuality)*inputQuality)))
+		harmShapeGain = harmShapeGain * float32(math.Sqrt(in.ltpCorr))
 	}
 
 	// Smooth over subframes
+	hSmth, tSmth := float32(*harmSmth), float32(*tiltSmth)
 	for k := 0; k < in.nbSubfr; k++ {
-		*harmSmth = f32(*harmSmth + f32(c32(subframeSmoothCoef)*f32(harmShapeGain-*harmSmth)))
-		out.harmShapeGain[k] = *harmSmth
-		*tiltSmth = f32(*tiltSmth + f32(c32(subframeSmoothCoef)*f32(tilt-*tiltSmth)))
-		out.tilt[k] = *tiltSmth
+		hSmth = hSmth + float32(float32(subframeSmoothCoef)*(harmShapeGain-hSmth))
+		out.harmShapeGain[k] = float64(hSmth)
+		tSmth = tSmth + float32(float32(subframeSmoothCoef)*(tilt-tSmth))
+		out.tilt[k] = float64(tSmth)
 	}
+	*harmSmth, *tiltSmth = float64(hSmth), float64(tSmth)
 }
 
 // applyShape32 overwrites the quantizer shaping fields of shape with the

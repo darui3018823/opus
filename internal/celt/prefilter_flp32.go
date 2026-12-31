@@ -163,28 +163,186 @@ func slideEnergy(Syy float32, y []float32, length, from, to int) float32 {
 	return Syy
 }
 
-// windowEnergies returns find_best_pitch's starting energies for the coarse
-// and the fine search: one plus the squares of y[0], y[2], ... and one plus
-// the squares of y[0], y[1], ..., for the coarse and the fine length. Both
-// sums are serial, so they run side by side.
-func windowEnergies(y []float32, coarseLen, fineLen int) (coarse, fine float32) {
-	coarse, fine = 1, 1
-	pairs := y[:2*coarseLen]
-	for i := 0; i+1 < len(pairs); i += 2 {
-		a := float32(pairs[i] * pairs[i])
-		coarse += a
-		fine += a
-		fine += float32(pairs[i+1] * pairs[i+1])
+// bestCoarsePitches is find_best_pitch on the lags of xcorr, with windows of
+// n samples of y.
+func bestCoarsePitches(xcorr, y []float32, n int) (lag0, lag1 int) {
+	Syy := float32(1)
+	for _, v := range y[:n] {
+		Syy += float32(v * v)
 	}
-	for _, v := range y[len(pairs):fineLen] {
-		fine += float32(v * v)
+	best := newBestPitches()
+	leaving := y[:len(xcorr)]
+	entering := y[n:][:len(xcorr)]
+	for i, v := range xcorr {
+		if v > 0 {
+			best.consider(v, Syy, i)
+		}
+		Syy += float32(entering[i]*entering[i]) - float32(leaving[i]*leaving[i])
+		if Syy < 1 {
+			Syy = 1
+		}
 	}
-	return coarse, fine
+	return best.lag[0], best.lag[1]
+}
+
+// bestFinePitch is find_best_pitch's best lag when only the ascending lags
+// have a correlation, with windows of n samples of y.
+func bestFinePitch(xcorr, y []float32, lags []int, n int) int {
+	Syy := float32(1)
+	for _, v := range y[:n] {
+		Syy += float32(v * v)
+	}
+	best := newBestPitches()
+	at := 0
+	for k, lag := range lags {
+		Syy = slideEnergy(Syy, y, n, at, lag)
+		at = lag
+		if xcorr[k] > 0 {
+			best.consider(xcorr[k], Syy, lag)
+		}
+	}
+	return best.lag[0]
+}
+
+// pitchEnergies estimates the window energies Syy of find_best_pitch.
+//
+// find_best_pitch starts with the n squares of the first window, plus one,
+// and then moves it by one sample at a time, up to k times. An addition is off
+// by at most 2^-24 of its result, and every square is in at most n windows,
+// so all the roundings together stay below 2^-24*((2*n+4)*total+k), where
+// total is one plus the energy of the whole of y. (Syy never goes below one,
+// but the unrounded energy does not either.) The estimates need fewer
+// additions; their error is below 2^-24*((n/4+16)*total+k).
+type pitchEnergies struct {
+	n     int     // the length of the fine search's windows
+	total float32 // one plus the energy of y
+	ok    bool    // no value is so large that a product could overflow
+}
+
+// pitchScoreMargin covers the roundings of find_best_pitch's comparison.
+const pitchScoreMargin = 1 + 1.0/(1<<18)
+
+// minPitchNum keeps the products that find_best_pitch compares away from
+// the denormal numbers.
+const minPitchNum = 1e-30
+
+// maxPitchNum keeps them away from the overflow.
+const maxPitchNum = 1e15
+
+func newPitchEnergies(x4, y []float32, n int) pitchEnergies {
+	half := len(y) / 2
+	a, b := kernels.EnergyEstimates(y[:half], y[half:][:half], false)
+	total := 1 + (a + b)
+	if len(y)%2 != 0 {
+		last := y[len(y)-1]
+		total += float32(last * last)
+	}
+	x, _ := kernels.EnergyEstimates(x4, x4, false)
+	return pitchEnergies{n: n, total: total, ok: total < 1e18 && x < 1e18}
+}
+
+func (e *pitchEnergies) slack(n, k int) float32 {
+	return (float32(float32(n+n/2+16)*e.total) + float32(k)) * (1.0 / (1 << 23))
+}
+
+// bestCoarse is bestCoarsePitches, with the lags in any order. ok is false if
+// the estimates cannot tell.
+func (e *pitchEnergies) bestCoarse(scratch, xcorr, y []float32, n int) (lag0, lag1 int, ok bool) {
+	if !e.ok {
+		return 0, 0, false
+	}
+	slack := e.slack(n, len(xcorr))
+	first, _ := kernels.EnergyEstimates(y[:n], y[:n], false)
+	scores, peaks := scratch[:len(xcorr)], scratch[len(xcorr):][:(len(xcorr)+7)/8]
+	if !kernels.PitchScores(scores, peaks, xcorr, y, n, 1+first, slack) {
+		return 0, 0, false
+	}
+	// The scores are upper bounds. Find the three largest.
+	var top0, top1, top2 float32
+	for b, p := range peaks {
+		if p <= top2 {
+			continue
+		}
+		at := 8 * b
+		for i, v := range scores[at:min(at+8, len(scores))] {
+			switch {
+			case v <= top2:
+			case v > top0:
+				top0, top1, top2 = v, top0, top1
+				lag0, lag1 = at+i, lag0
+			case v > top1:
+				top1, top2 = v, top1
+				lag1 = at + i
+			default:
+				top2 = v
+			}
+		}
+	}
+	// Whatever the exact energies are, find_best_pitch ends with the first
+	// two if both beat all the others.
+	limit := top2 * pitchScoreMargin
+	return lag0, lag1, lowestScore(top0, xcorr[lag0], slack) > limit && lowestScore(top1, xcorr[lag1], slack) > limit
+}
+
+// lowestScore turns the upper bound of a lag's score, with an energy that is
+// slack too low, into the lower bound. It is zero for a tiny correlation.
+func lowestScore(score, xcorr, slack float32) float32 {
+	xcorr *= 1e-12
+	num := float32(xcorr * xcorr)
+	if !(num > minPitchNum) {
+		return 0
+	}
+	return num / (num/score + 2*slack)
+}
+
+// bestFine is bestFinePitch. ok is false if the estimates cannot tell.
+func (e *pitchEnergies) bestFine(xcorr, y []float32, lags []int) (lag int, ok bool) {
+	if !e.ok || len(lags) == 0 {
+		return 0, false
+	}
+	slack := e.slack(e.n, lags[len(lags)-1])
+	// The lags are one or two runs of neighbors.
+	split := len(lags)
+	for k := 1; k < len(lags); k++ {
+		if lags[k] != lags[k-1]+1 {
+			split = k
+			break
+		}
+	}
+	from0, from1 := lags[0], lags[split%len(lags)]
+	energy, energy1 := kernels.EnergyEstimates(y[from0:][:e.n], y[from1:][:e.n], false)
+	var low, high, second float32
+	for k, i := range lags {
+		if k == split {
+			energy = energy1
+		} else if k > 0 {
+			energy += float32(y[i-1+e.n]*y[i-1+e.n]) - float32(y[i-1]*y[i-1])
+		}
+		if !(xcorr[k] > 0) {
+			continue
+		}
+		v := xcorr[k] * 1e-12
+		num := float32(v * v)
+		if num > maxPitchNum {
+			return 0, false
+		}
+		upper := num / max(1+energy-slack, 0.999)
+		if upper > high {
+			high, second = upper, high
+			lag, low = i, 0
+			if num > minPitchNum {
+				low = num / (1 + energy + slack)
+			}
+		} else if upper > second {
+			second = upper
+		}
+	}
+	return lag, low > second*pitchScoreMargin
 }
 
 // pitchSearchScratch holds reusable working buffers for pitchSearch32Scratch.
 type pitchSearchScratch struct {
-	xLP4, yLP4, xcorr []float32
+	xLP4, yLP4, xcorr, scores []float32
 }
 
 // pitchSearch32 is pitch_search: a coarse search at 4x decimation, a fine
@@ -199,66 +357,37 @@ func pitchSearch32Scratch(xLP []float32, y []float32, length, maxPitch int, sc *
 	x4Len := length >> 2
 	y4Len := lag >> 2
 	xcLen := maxPitch >> 2
-	if cap(sc.xLP4) < x4Len {
-		sc.xLP4 = make([]float32, x4Len)
+	// The other halves take the odd samples, which nothing reads.
+	if cap(sc.xLP4) < 2*x4Len {
+		sc.xLP4 = make([]float32, 2*x4Len)
 	}
-	if cap(sc.yLP4) < y4Len {
-		sc.yLP4 = make([]float32, y4Len)
+	if cap(sc.yLP4) < 2*y4Len {
+		sc.yLP4 = make([]float32, 2*y4Len)
 	}
 	if cap(sc.xcorr) < xcLen {
 		sc.xcorr = make([]float32, xcLen)
 	}
 	xLP4, yLP4, xcorr := sc.xLP4[:x4Len], sc.yLP4[:y4Len], sc.xcorr[:xcLen]
 	// Downsample by 2 again.
-	if x4Len > 0 {
-		_ = xLP[2*x4Len-2]
-		_ = xLP4[x4Len-1]
-		j := 0
-		for ; j+3 < x4Len; j += 4 {
-			xLP4[j] = xLP[2*j]
-			xLP4[j+1] = xLP[2*j+2]
-			xLP4[j+2] = xLP[2*j+4]
-			xLP4[j+3] = xLP[2*j+6]
-		}
-		for ; j < x4Len; j++ {
-			xLP4[j] = xLP[2*j]
-		}
-	}
-	if y4Len > 0 {
-		_ = y[2*y4Len-2]
-		_ = yLP4[y4Len-1]
-		j := 0
-		for ; j+3 < y4Len; j += 4 {
-			yLP4[j] = y[2*j]
-			yLP4[j+1] = y[2*j+2]
-			yLP4[j+2] = y[2*j+4]
-			yLP4[j+3] = y[2*j+6]
-		}
-		for ; j < y4Len; j++ {
-			yLP4[j] = y[2*j]
-		}
-	}
-	// length>>1 is at least 2*(length>>2), so the coarse window is a prefix.
-	SyyCoarse, SyyFine := windowEnergies(y, x4Len, length>>1)
+	kernels.Deinterleave(sc.xLP4[:2*x4Len], xLP[:2*x4Len], 2)
+	kernels.Deinterleave(sc.yLP4[:2*y4Len], y[:2*y4Len], 2)
 	// Coarse search with 4x decimation.
 	pitchXcorr32(xLP4, yLP4, xcorr, x4Len, xcLen)
-	coarse := newBestPitches()
-	leaving := yLP4[:xcLen]
-	entering := yLP4[x4Len:][:len(leaving)]
-	for i, v := range xcorr[:len(leaving)] {
-		if v > 0 {
-			coarse.consider(v, SyyCoarse, i)
-		}
-		SyyCoarse += float32(entering[i]*entering[i]) - float32(leaving[i]*leaving[i])
-		if SyyCoarse < 1 {
-			SyyCoarse = 1
-		}
+	// The energies of the windows only decide which lags win. Estimates of
+	// them do unless the race is close.
+	energies := newPitchEnergies(xLP4, y[:lag>>1], length>>1)
+	if cap(sc.scores) < xcLen+(xcLen+7)/8 {
+		sc.scores = make([]float32, xcLen+(xcLen+7)/8)
+	}
+	near0, near1, ok := energies.bestCoarse(sc.scores, xcorr, yLP4, x4Len)
+	if !ok {
+		near0, near1 = bestCoarsePitches(xcorr, yLP4, x4Len)
 	}
 	// Finer search with 2x decimation, only within two lags of the two
 	// coarse candidates. libopus sets every other correlation to zero, which
 	// find_best_pitch skips. The kernel sums each lag in index order, as
 	// celt_inner_prod does, but all of them at once.
-	near0, near1 := 2*coarse.lag[0], 2*coarse.lag[1]
+	near0, near1 = 2*near0, 2*near1
 	if near0 > near1 {
 		near0, near1 = near1, near0
 	}
@@ -272,21 +401,15 @@ func pitchSearch32Scratch(xLP []float32, y []float32, length, maxPitch int, sc *
 		lags = append(lags, i)
 	}
 	kernels.LagProducts(xLP[:length>>1], y, lags, sums[:len(lags)])
-	fine := newBestPitches()
-	at := 0
-	for k, i := range lags {
-		sum := sums[k]
+	for k, sum := range sums[:len(lags)] {
 		if sum < -1 {
-			sum = -1
-		}
-		sums[k] = sum
-		SyyFine = slideEnergy(SyyFine, y, length>>1, at, i)
-		at = i
-		if sum > 0 {
-			fine.consider(sum, SyyFine, i)
+			sums[k] = -1
 		}
 	}
-	bestLag := fine.lag[0]
+	bestLag, ok := energies.bestFine(sums[:len(lags)], y, lags)
+	if !ok {
+		bestLag = bestFinePitch(sums[:len(lags)], y, lags, length>>1)
+	}
 	// Refine by pseudo-interpolation. lags is strictly ascending, so neighbors
 	// bestLag-1 and bestLag+1 (if evaluated) sit immediately adjacent in lags;
 	// unevaluated lags have correlation 0.

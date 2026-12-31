@@ -214,3 +214,5 @@ func cwrsiArch(y []int32, k int, i uint32, rows *[CWRSIRowsLarge][CWRSIRowsSmall
 }
 
 func interleaveArch(dst, src []float32, stride, n int) int { return 0 }
+
+func energyEstimatesArch(x, y []float32, midSide bool, sums *[2]float32) int { return 0 }

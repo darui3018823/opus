@@ -1,8 +1,10 @@
 package celt
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,17 @@ import (
 
 var encDebug = os.Getenv("OPUS_ENC_DEBUG") != ""
 var encTrace = os.Getenv("OPUS_ENC_TRACE") != ""
+
+// biasedLogE subtracts a quarter of the previous error from a band's log
+// energy if that is within 2 of the previous frame's. Whether it is, is hard
+// to predict, so it subtracts either the bias or zero. The bits of |d|
+// compare like its value, with NaN above all others.
+func biasedLogE(logE, prev, prevError float32) float32 {
+	d := math.Float32bits(logE-prev) &^ (1 << 31)
+	stable := uint32((int64(d) - int64(math.Float32bits(2))) >> 63)
+	bias := math.Float32bits(float32(float32(0.25)*prevError)) & stable
+	return logE - math.Float32frombits(bias)
+}
 
 func etr(enc *entcode.Encoder, label string) {
 	if encTrace {
@@ -126,15 +139,16 @@ type FrameTrace struct {
 }
 
 // LastFrameTrace returns the trace of the most recently coded frame. Its
-// slices are reused by the next frame. The per-frame input, spectrum and
-// band-energy rows are recorded only while EnableFrameTraces is in effect.
+// slices are reused by the next frame. Frames are recorded only while
+// EnableFrameTraces is in effect.
 func (e *Encoder) LastFrameTrace() FrameTrace { return e.lastTrace }
 
 // frameTraceUsers counts the EnableFrameTraces holders. Recording the trace
-// rows copies the frame input and spectrum, so it is off unless asked for.
+// copies the frame input, spectrum and decisions, so it is off unless asked
+// for.
 var frameTraceUsers atomic.Int32
 
-// EnableFrameTraces turns on full FrameTrace recording for every encoder
+// EnableFrameTraces turns on FrameTrace recording for every encoder
 // until the returned release function is called. Oracle tests call it
 // before encoding. Recording does not change the encoded output.
 func EnableFrameTraces() (release func()) {
@@ -148,6 +162,7 @@ func frameTracesEnabled() bool { return frameTraceUsers.Load() > 0 }
 // coarseScratch holds the range coder snapshots and the intra-pass energies
 // of quantCoarseEnergy's intra/inter decision, reused across frames.
 type coarseScratch struct {
+	passes                   [2]coarsePass
 	encStart, encIntra       entcode.Encoder
 	oldEBandsIntra, errIntra []float64
 }
@@ -239,7 +254,11 @@ type Encoder struct {
 	mdctShort  []float32
 	mdctLong   [2][]float32
 	// qab is the quant_all_bands scratch reused between frames.
-	qab         quantAllBandsScratch
+	qab quantAllBandsScratch
+	// rangeEnc is the range coder of a CELT-only frame, and packet the frame
+	// it wrote; both reuse their buffers.
+	rangeEnc    entcode.Encoder
+	packet      []byte
 	lastTrace   FrameTrace
 	traceCoeffs [][]float32
 	// traceBandLogE keeps the unbiased band energies for the trace.
@@ -475,13 +494,20 @@ func (e *Encoder) targetBytes() int {
 // Encode encodes one CELT frame (interleaved float64 PCM, FrameSize*Channels).
 func (e *Encoder) Encode(samples []float64) ([]byte, error) {
 	_, out, err := e.encodeRange(samples, nil, e.targetBytes(), 0, -1, false)
-	return out, err
+	return bytes.Clone(out), err
 }
 
 // EncodeMax encodes one CELT frame into at most maxBytes (opus_encode_native's
 // nb_compr_bytes = max_data_bytes - 1: the CBR size, or the cap a VBR frame
 // shrinks from).
 func (e *Encoder) EncodeMax(samples []float64, maxBytes int) ([]byte, error) {
+	out, err := e.EncodeMaxShared(samples, maxBytes)
+	return bytes.Clone(out), err
+}
+
+// EncodeMaxShared is EncodeMax returning the encoder's own buffer, which the
+// next frame overwrites.
+func (e *Encoder) EncodeMaxShared(samples []float64, maxBytes int) ([]byte, error) {
 	if maxBytes > 1275 {
 		maxBytes = 1275
 	}
@@ -521,7 +547,7 @@ func (e *Encoder) EncodeRedundant(samples []float64, nbytes int) ([]byte, error)
 	e.bitrate = 0
 	_, out, err := e.encodeRange(samples, nil, nbytes, 0, -1, false)
 	e.rateMode, e.bitrate = savedMode, savedBitrate
-	return out, err
+	return bytes.Clone(out), err
 }
 
 // EncodePrefill is the 2-byte "dummy" encode opus_encode_native runs on a
@@ -710,7 +736,8 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	}
 	enc := sharedEnc
 	if enc == nil {
-		enc = entcode.NewEncoder(nbCompressedBytes)
+		enc = &e.rangeEnc
+		enc.Reset(nbCompressedBytes)
 	}
 	if vbrRate > 0 && constrainedVBR && !shared {
 		// Computes the max bit-rate allowed in VBR mode to avoid violating
@@ -1039,8 +1066,9 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// Dynamic allocation analysis (libopus dynalloc_analysis) reads the
 	// unbiased band energies; the boost symbols are written later
 	// (dynallocEncode), after spread, to keep the bitstream in decoder order.
+	enableTFAnalysis := effectiveBytes >= 15*ch && !hybrid && e.complexity >= 2 && !e.lfe && toneishness < 0.98
 	dyn := dynallocAnalysis32Scratch(logE, logE2, e.prevBandEnergies, numBands, start, end, ch, e.lsbDepth, lm,
-		isTransient, vbrOn, constrainedVBR, effectiveBytes, e.lfe, surroundDynalloc, toneFreq, toneishness, &e.analysis, &e.dynalloc)
+		isTransient, vbrOn, constrainedVBR, effectiveBytes, e.lfe, surroundDynalloc, toneFreq, toneishness, &e.analysis, enableTFAnalysis, &e.dynalloc)
 	offsets, importance := dyn.offsets, dyn.importance
 
 	// Time-frequency resolution. tf_analysis runs a Viterbi search over per-band
@@ -1048,7 +1076,6 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// very low bitrate, below complexity 2 and on pure tones.
 	tfRes := scratchInt(&e.frame.tfRes, numBands)
 	tfSelect := 0
-	enableTFAnalysis := effectiveBytes >= 15*ch && !hybrid && e.complexity >= 2 && !e.lfe && toneishness < 0.98
 	if enableTFAnalysis {
 		lambda := 20480/effectiveBytes + 2
 		if lambda < 80 {
@@ -1089,9 +1116,7 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	for c := 0; c < ch; c++ {
 		for i := start; i < end; i++ {
 			idx := c*numBands + i
-			if d := float32(logE[idx]) - float32(e.prevBandEnergies[idx]); d < 2 && d > -2 {
-				logE[idx] = float64(float32(logE[idx]) - float32(float32(0.25)*float32(e.energyError[idx])))
-			}
+			logE[idx] = float64(biasedLogE(float32(logE[idx]), float32(e.prevBandEnergies[idx]), float32(e.energyError[idx])))
 		}
 	}
 
@@ -1103,16 +1128,7 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	intra := e.quantCoarseEnergy(enc, start, end, end, logE, quantLogE, totalBits, coarseError,
 		ch, lm, nbAvailableBytes, e.complexity >= 4, numBands)
 	etr(enc, "coarse")
-	if !tracing {
-		prev := e.lastTrace
-		e.lastTrace = FrameTrace{IsTransient: isTransient, TFEstimate: tfEstimate, TFChan: tfChan, Intra: intra, TellCoarse: enc.ECTell(),
-			PFOn: pf.pfOn, PitchIndex: pf.pitchIndex, PFGain: float64(pf.gain), PitchChange: pitchChange, Analysis: e.analysis,
-			PitchSearch: pf.searchIndex, PitchRaw: pf.rawIndex, PitchGain: float64(pf.rawGain)}
-		if isTransient {
-			e.lastTrace.ShortBlocks = M
-		}
-		e.lastTrace.TFRes, e.lastTrace.Offsets, e.lastTrace.Pulses, e.lastTrace.FineQuant, e.lastTrace.FinePriority = prev.TFRes[:0], prev.Offsets[:0], prev.Pulses[:0], prev.FineQuant[:0], prev.FinePriority[:0]
-	} else {
+	if tracing {
 		// The trace reuses the previous frame's buffers: LastFrameTrace is
 		// only valid until the next frame is coded.
 		prev := e.lastTrace
@@ -1138,9 +1154,11 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 
 	tfEncode(enc, start, end, isTransient, tfRes, lm, tfSelect, totalBits)
 	etr(enc, "tf_encode")
-	e.lastTrace.TFRes = append(e.lastTrace.TFRes[:0], tfRes...)
-	e.lastTrace.TFSelect = tfSelect
-	e.lastTrace.TellTF = enc.ECTell()
+	if tracing {
+		e.lastTrace.TFRes = append(e.lastTrace.TFRes[:0], tfRes...)
+		e.lastTrace.TFSelect = tfSelect
+		e.lastTrace.TellTF = enc.ECTell()
+	}
 
 	// Spread decision. Hybrid frames, short blocks, complexity < 3 and tiny
 	// budgets use fixed choices; otherwise spreading_decision measures the
@@ -1224,12 +1242,14 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 		}
 	}
 	etr(enc, "alloc_trim")
-	e.lastTrace.TellFracTrim = enc.TellFrac()
-	e.lastTrace.Spread = spread
-	e.lastTrace.Offsets = append(e.lastTrace.Offsets[:0], offsets...)
-	e.lastTrace.AllocTrim = allocTrim
-	for i := start; i < end; i++ {
-		e.lastTrace.TotalBoost += offsets[i]
+	if tracing {
+		e.lastTrace.TellFracTrim = enc.TellFrac()
+		e.lastTrace.Spread = spread
+		e.lastTrace.Offsets = append(e.lastTrace.Offsets[:0], offsets...)
+		e.lastTrace.AllocTrim = allocTrim
+		for i := start; i < end; i++ {
+			e.lastTrace.TotalBoost += offsets[i]
+		}
 	}
 
 	// Variable bitrate (celt_encode_with_ec): the target for this frame from
@@ -1258,8 +1278,10 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 		target := computeVBR(baseTarget, lm, equivRate, e.lastCodedBands, ch, e.intensity, constrainedVBR,
 			e.stereoSaving, dyn.totBoost, float32(tfEstimate), dyn.maxDepth, temporalVBR, &e.analysis, pitchChange,
 			e.lfe, len(e.energyMask) > 0, surroundMasking)
-		e.lastTrace.VBRTarget, e.lastTrace.VBRBaseTarget, e.lastTrace.LastCodedBandsIn = target, baseTarget, e.lastCodedBands
-		e.lastTrace.StereoSaving, e.lastTrace.TotBoost, e.lastTrace.MaxDepth, e.lastTrace.EquivRate = e.stereoSaving, dyn.totBoost, dyn.maxDepth, equivRate
+		if tracing {
+			e.lastTrace.VBRTarget, e.lastTrace.VBRBaseTarget, e.lastTrace.LastCodedBandsIn = target, baseTarget, e.lastCodedBands
+			e.lastTrace.StereoSaving, e.lastTrace.TotBoost, e.lastTrace.MaxDepth, e.lastTrace.EquivRate = e.stereoSaving, dyn.totBoost, dyn.maxDepth, equivRate
+		}
 		// The current offset is removed from the target and the space used
 		// so far is added.
 		target += tell
@@ -1405,17 +1427,19 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	} else {
 		e.lastCodedBands = codedBands
 	}
-	e.lastTrace.Bits = bitsQ3
-	e.lastTrace.VBRReservoir, e.lastTrace.VBRDrift, e.lastTrace.VBROffset = e.vbrReservoir, e.vbrDrift, e.vbrOffset
-	e.lastTrace.TemporalVBR = temporalVBR
-	e.lastTrace.AntiCollapseRsv = antiCollapseRsv
-	e.lastTrace.CodedBands = codedBands
-	e.lastTrace.Intensity = intensity
-	e.lastTrace.DualStereo = dualStereo
-	e.lastTrace.Balance = balance
-	e.lastTrace.Pulses = append(e.lastTrace.Pulses[:0], pulses...)
-	e.lastTrace.FineQuant = append(e.lastTrace.FineQuant[:0], eBits...)
-	e.lastTrace.FinePriority = append(e.lastTrace.FinePriority[:0], finePriority...)
+	if tracing {
+		e.lastTrace.Bits = bitsQ3
+		e.lastTrace.VBRReservoir, e.lastTrace.VBRDrift, e.lastTrace.VBROffset = e.vbrReservoir, e.vbrDrift, e.vbrOffset
+		e.lastTrace.TemporalVBR = temporalVBR
+		e.lastTrace.AntiCollapseRsv = antiCollapseRsv
+		e.lastTrace.CodedBands = codedBands
+		e.lastTrace.Intensity = intensity
+		e.lastTrace.DualStereo = dualStereo
+		e.lastTrace.Balance = balance
+		e.lastTrace.Pulses = append(e.lastTrace.Pulses[:0], pulses...)
+		e.lastTrace.FineQuant = append(e.lastTrace.FineQuant[:0], eBits...)
+		e.lastTrace.FinePriority = append(e.lastTrace.FinePriority[:0], finePriority...)
+	}
 
 	if encDebug && e.frameCount == 10 {
 		fmt.Fprintf(os.Stderr, "[ENC] bitsQ3=%d codedBands=%d\n", bitsQ3, codedBands)
@@ -1430,7 +1454,9 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// Fine energy (quant_fine_energy) — raw bits, forward band order, on the
 	// coarse residual; oldBandE follows the decoder's reconstruction.
 	quantFineEnergy(enc, start, end, quantLogE, coarseError, eBits, ch, numBands, totalBits)
-	e.lastTrace.TellFine = enc.ECTell()
+	if tracing {
+		e.lastTrace.TellFine = enc.ECTell()
+	}
 
 	// PVQ for all bands.
 	var Y []float32
@@ -1445,12 +1471,14 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 		collapse[i] = 0
 	}
 	totalBitsQ3 := totalBits<<3 - antiCollapseRsv
-	bandTells := e.bandTellScratch[:0]
+	var bandTells *[]int
+	if tracing {
+		e.bandTellScratch = e.bandTellScratch[:0]
+		bandTells = &e.bandTellScratch
+	}
 	e.foldSeed = quantAllBandsEncodeTrace(enc, bandE, start, end, X[:frameLen], Y, collapse,
 		pulses, isTransient, spread, dualStereo, intensity, tfRes,
-		totalBitsQ3, balance, lm, codedBands, e.foldSeed, e.disableInv, e.complexity, &bandTells, &e.qab)
-	e.bandTellScratch = bandTells
-	e.lastTrace.BandTellFrac = bandTells
+		totalBitsQ3, balance, lm, codedBands, e.foldSeed, e.disableInv, e.complexity, bandTells, &e.qab)
 
 	// Anti-collapse bit (raw, reserved only on transients with LM>=2). libopus
 	// enables anti-collapse while the run of consecutive transients is short
@@ -1482,8 +1510,11 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 			e.energyError[idx] = v
 		}
 	}
-	e.lastTrace.TellFinal = enc.ECTell()
-	e.lastTrace.PacketBytes = targetBytes
+	if tracing {
+		e.lastTrace.BandTellFrac = e.bandTellScratch
+		e.lastTrace.TellFinal = enc.ECTell()
+		e.lastTrace.PacketBytes = targetBytes
+	}
 	// st->rng = enc->rng: the next frame folds from the final range value,
 	// not from the LCG state quant_all_bands left behind.
 	e.foldSeed = enc.GetRng()
@@ -1526,17 +1557,17 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	}
 	enc.Flush()
 
-	out := enc.Bytes()
-	// Bytes() already returns max(capacity, range_front+raw_tail), so a genuine
-	// over-budget frame is reflected in len(out); the merge byte is shared between
-	// the range front and the raw tail, so the physical size is NOT (ec_tell+7)/8
-	// (that would double-count the shared byte). Just pad up to the committed
-	// target — for VBR this is the shrunk size, for CBR the full budget.
-	if len(out) < targetBytes {
-		padded := make([]byte, targetBytes)
-		copy(padded, out)
-		out = padded
+	// BytesInto returns max(capacity, range_front+raw_tail) bytes when there
+	// are raw bits, so a genuine over-budget frame is reflected in len(out); the
+	// merge byte is shared between the range front and the raw tail, so the
+	// physical size is NOT (ec_tell+7)/8 (that would double-count the shared
+	// byte). Just pad up to the committed target — for VBR this is the shrunk
+	// size, for CBR the full budget.
+	out := enc.BytesInto(e.packet)
+	for len(out) < targetBytes {
+		out = append(out, 0)
 	}
+	e.packet = out
 	return targetBytes, out, nil
 }
 

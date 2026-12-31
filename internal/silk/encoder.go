@@ -103,6 +103,7 @@ type Encoder struct {
 	nsqDelDec           kernels.NSQDelDec
 	nsqPlain            *kernels.NSQPlain // for complexities 0 and 1
 	nsqReuse            *nsqReuse         // for the rate loop
+	inFrameLoop         bool              // defers syncLegacyNSQState until the loop finishes
 	nsqSeed             int32             // winning del-dec seed (silk_NSQ_del_dec writes this back to the bitstream)
 	lastFinalRange      uint32
 	// useTrellisNSQ enables the FLP noise-shape analysis + delayed-decision
@@ -338,6 +339,7 @@ type encoderFrameScratch struct {
 	vadX16          []int16
 	xq32            []int32
 	nsqPulses       []int16
+	nsqShape        silkNoiseShapeAnalysis
 }
 
 type encoderFrameState struct {
@@ -672,8 +674,8 @@ func (e *Encoder) EncodeMultiWithEncoder(enc *entcode.Encoder, pcm []float64, nF
 		e.targetRateBps = e.frameTargetRate(nFrames, i, tell)
 		e.frameMaxBits, e.frameUseCBR = e.frameBitBudget(nFrames, i)
 		e.encodeRangeFrame(enc, signal, vadFlags[i], i > 0)
-		e.recordRateTrace(nFrames, tell, lbrrBits)
 		if frameTracesEnabled() {
+			e.recordRateTrace(nFrames, tell, lbrrBits)
 			if i == 0 {
 				e.packetTraces = e.packetTraces[:0]
 			}
@@ -874,8 +876,8 @@ func (e *Encoder) encodeMultiStereoWithEncoder(enc *entcode.Encoder, pcm []float
 		}
 		st.Tell[0], st.SpeechActQ8[0], st.FirstAfterRst[0] = enc.ECTell(), e.frameVAD[i].speechActivityQ8, e.firstFrameAfterReset
 		e.encodeRangeFrame(enc, mid, vadFlags[0][i], i > 0)
-		e.recordRateTrace(nFrames, tell, lbrrBits)
 		if frameTracesEnabled() {
+			e.recordRateTrace(nFrames, tell, lbrrBits)
 			if i == 0 {
 				e.packetTraces = e.packetTraces[:0]
 			}
@@ -899,7 +901,9 @@ func (e *Encoder) encodeMultiStereoWithEncoder(enc *entcode.Encoder, pcm []float
 		}
 		e.side.recordInputBuf(right[i], side)
 		e.prevOnlyMiddle = ms.midOnly
-		e.lastStereoTrace = append(e.lastStereoTrace, st)
+		if frameTracesEnabled() {
+			e.lastStereoTrace = append(e.lastStereoTrace, st)
+		}
 	}
 	e.channelRateBps = 0
 	e.side.channelRateBps = 0
@@ -1113,9 +1117,11 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 		quantOffset = exactGains.quantOffset
 		lbrrQuantOffset = quantOffset
 		e.lastSNRVBRFrame = false
-		e.restoreFrameState(initialState)
 		r := e.encodeFrameLoop(enc, initialState, signal, vadActive, signalType, quantOffset, conditionalGain,
 			nlsf, cb, pitchLag, pitchGain, exactGains, e.frameMaxBits, e.frameUseCBR)
+		if e.useTrellisNSQ {
+			e.syncLegacyNSQState()
+		}
 		gainIndices, pitchLags, ltpCoeffsQ14, ltpScaleQ14 = r.gainIndices, r.pitchLags, r.ltpCoeffsQ14, r.ltpScaleQ14
 		frameSeed, quantOffset = r.frameSeed, r.quantOffset
 	}
@@ -1126,8 +1132,8 @@ func (e *Encoder) encodeRangeFrame(enc *entcode.Encoder, signal []float64, vadAc
 		e.pendingTrace.MinInvGain = e.traceMinInvGain
 		e.pendingTrace.LPCInPre = e.traceLPCInPre
 		e.pendingTrace.InvGains = e.traceInvGains
+		e.lastTrace = e.pendingTrace
 	}
-	e.lastTrace = e.pendingTrace
 
 	// Low-Bitrate Redundancy: generate (but do not yet emit) a coarse redundant
 	// copy of this frame. It is buffered and written at the front of the next
@@ -1202,7 +1208,9 @@ func (e *Encoder) pushInputFrame(input []float64) []float64 {
 	e.pitchHist = e.xBuf[:ltpMem]
 	copy(e.xBuf[ltpMem+la:], input[:e.frameSize])
 	e.addAntiDenormalOffsets()
-	e.lastXBuf = append(e.lastXBuf[:0], e.xBuf...)
+	if frameTracesEnabled() {
+		e.lastXBuf = append(e.lastXBuf[:0], e.xBuf...)
+	}
 	return e.xBuf[ltpMem : ltpMem+e.frameSize]
 }
 
@@ -2557,7 +2565,10 @@ func (e *Encoder) closedLoopNSQWithRateScale(
 	// noise-shape envelope gains (Step 4). Both voiced and unvoiced take it with
 	// those gains; inactive frames produce no excitation (the near-silent path)
 	// and stay on the homebrew zero-pulse branch. Dispatch by type.
-	e.pendingTrace = FrameTrace{SignalType: signalType, QuantOffset: quantOffset}
+	tracing := frameTracesEnabled()
+	if tracing {
+		e.pendingTrace = FrameTrace{SignalType: signalType, QuantOffset: quantOffset}
+	}
 	if signalType != SignalTypeVoiced {
 		// wrappers_FLP.c hands the NSQ LTP_scale_Q14 = 0 for non-voiced frames.
 		ltpScaleQ14 = 0
@@ -2617,22 +2628,23 @@ func (e *Encoder) closedLoopNSQWithRateScale(
 		pitchL[sf] = lag
 	}
 
-	pitchGain := estimatePitchGainFromLTP(ltpCoeffsQ14)
-	var shape silkNoiseShapeAnalysis
+	shape := &e.frameScratch.nsqShape
 	if again {
-		shape = e.nsqReuse.shape
+		*shape = e.nsqReuse.shape
 		shape.Lambda_Q10 = silkFloat2Int(f32(e.lambda32 * 1024))
 	} else if e.haveShape32 {
 		// wrappers_FLP.c conversions of the float32 noise_shape_analysis_FLP
 		// outputs: AR_Q13, LF_shp_Q14, Tilt_Q14, HarmShapeGain_Q14, Lambda_Q10
 		// and everything else the quantiser reads, so the float64 analysis
 		// is not needed.
-		e.applyShape32(&shape, signalType, quantOffset)
+		*shape = silkNoiseShapeAnalysis{}
+		e.applyShape32(shape, signalType, quantOffset)
 		if e.nsqReuse != nil && e.nsqReuse.on {
-			e.nsqReuse.haveInput, e.nsqReuse.shape = true, shape
+			e.nsqReuse.haveInput, e.nsqReuse.shape = true, *shape
 		}
 	} else {
-		shape = e.analyzeNoiseShapeFLP(signal, lpcQ12, signalType, quantOffset, pitchLags, pitchGain, e.speechActivity)
+		pitchGain := estimatePitchGainFromLTP(ltpCoeffsQ14)
+		*shape = e.analyzeNoiseShapeFLP(signal, lpcQ12, signalType, quantOffset, pitchLags, pitchGain, e.speechActivity)
 	}
 
 	lambdaQ10 := shape.Lambda_Q10
@@ -2653,8 +2665,8 @@ func (e *Encoder) closedLoopNSQWithRateScale(
 		pulses = e.silkNSQDelDec(x16, lpcQ12, lpcQ12Interp, ltpCoeffsQ14, shape, gainsQ16, pitchL,
 			lambdaQ10, ltpScaleQ14, signalType, quantOffset, seed)
 	}
-	if frameTracesEnabled() {
-		e.recordNSQTrace(lpcQ12, lpcQ12Interp, e.traceNLSFQ15, gainIndices, gainsQ16, pitchL, shape, lambdaQ10,
+	if tracing {
+		e.recordNSQTrace(lpcQ12, lpcQ12Interp, e.traceNLSFQ15, gainIndices, gainsQ16, pitchL, *shape, lambdaQ10,
 			ltpCoeffsQ14, ltpScaleQ14, signalType, quantOffset, seed, pulses)
 	}
 	return pulses

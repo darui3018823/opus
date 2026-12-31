@@ -119,7 +119,7 @@ func (e *Encoder) silkNSQDelDec(
 	lpcQ12 []int16,
 	lpcQ12Interp []int16,
 	ltpCoefQ14 [][5]int16,
-	shape silkNoiseShapeAnalysis,
+	shape *silkNoiseShapeAnalysis,
 	gainsQ16 [silkMaxNBSubframes]int32,
 	pitchL [silkMaxNBSubframes]int,
 	lambdaQ10 int32,
@@ -129,7 +129,8 @@ func (e *Encoder) silkNSQDelDec(
 ) []int16 {
 	// The pulses are copied by every caller that keeps them past the next
 	// NSQ run (the rate loop's "lower" snapshot, LBRR, traces).
-	pulses := scratchSlice(&e.frameScratch.nsqPulses, e.frameSize)
+	pulses := growInt16Slice(e.frameScratch.nsqPulses, e.frameSize)
+	e.frameScratch.nsqPulses = pulses
 	// NLSF interpolation (silk_NSQ_del_dec, LSF_interpolation_flag==1): subframes
 	// 0,1 use the interpolated LPC set, subframes 2,3 the current set. When
 	// inactive (nil interp set) every subframe uses the current LPC.
@@ -199,9 +200,22 @@ func (e *Encoder) silkNSQDelDec(
 	if len(e.nsq.xq) != ltpMemLen+e.frameSize {
 		e.nsq = newSilkNSQState(e.frameSize, ltpMemLen)
 	}
-	sLTPQ15 := zeroedInt32(&e.nsqScratch.sLTPQ15, ltpMemLen+e.frameSize)
-	sLTP := zeroedInt16(&e.nsqScratch.sLTP, ltpMemLen+e.frameSize)
-	xScQ10 := zeroedInt32(&e.nsqScratch.xScQ10, subframeLen)
+	voiced := signalType == SignalTypeVoiced
+	var sLTPQ15 []int32
+	if voiced {
+		sLTPQ15 = zeroedInt32(&e.nsqScratch.sLTPQ15, ltpMemLen+e.frameSize)
+	} else {
+		if cap(e.nsqScratch.sLTPQ15) < ltpMemLen+e.frameSize {
+			e.nsqScratch.sLTPQ15 = make([]int32, ltpMemLen+e.frameSize)
+		}
+		sLTPQ15 = e.nsqScratch.sLTPQ15[:ltpMemLen+e.frameSize]
+	}
+	sLTP := growInt16Slice(e.nsqScratch.sLTP, ltpMemLen+e.frameSize)
+	e.nsqScratch.sLTP = sLTP
+	if cap(e.nsqScratch.xScQ10) < subframeLen {
+		e.nsqScratch.xScQ10 = make([]int32, subframeLen)
+	}
+	xScQ10 := e.nsqScratch.xScQ10[:subframeLen]
 
 	e.nsq.sLTPShpBufIdx = ltpMemLen
 	e.nsq.sLTPBufIdx = ltpMemLen
@@ -275,8 +289,18 @@ func (e *Encoder) silkNSQDelDec(
 				}
 				filterLen := ltpMemLen - startIdx
 				if filterLen > 0 {
-					xqOff := sf * subframeLen
-					silkLPCAnalysisFilter(sLTP[startIdx:startIdx+filterLen], int16SliceToInt32Into(&e.frameScratch.xq32, e.nsq.xq[startIdx+xqOff:startIdx+xqOff+filterLen]), aQ12, filterLen, e.lpcOrder)
+					r := e.nsqReuse
+					if sf == 0 && r != nil && r.on && r.haveSLTP0 && r.sLTP0Start == startIdx && len(r.sLTP0) == filterLen {
+						copy(sLTP[startIdx:startIdx+filterLen], r.sLTP0)
+					} else {
+						xqOff := sf * subframeLen
+						silkLPCAnalysisFilter(sLTP[startIdx:startIdx+filterLen], int16SliceToInt32Into(&e.frameScratch.xq32, e.nsq.xq[startIdx+xqOff:startIdx+xqOff+filterLen]), aQ12, filterLen, e.lpcOrder)
+						if sf == 0 && r != nil && r.on {
+							r.haveSLTP0 = true
+							r.sLTP0Start = startIdx
+							r.sLTP0 = append(r.sLTP0[:0], sLTP[startIdx:startIdx+filterLen]...)
+						}
+					}
 				}
 				e.nsq.sLTPBufIdx = ltpMemLen
 				e.nsq.rewhiteFlag = true
@@ -296,7 +320,7 @@ func (e *Encoder) silkNSQDelDec(
 			subfrCount, shape.ShapingLPCOrder, e.lpcOrder, int(shape.Warping_Q16),
 			nStates, &smplBufIdx, decisionDelay)
 		subfrCount++
-		if to := e.saveNSQ(sf+1, &gainsQ16, lambdaQ10, offsetQ10, pulses, sLTPQ15, signalType == SignalTypeVoiced); to != nil {
+		if to := e.saveNSQ(sf+1, &gainsQ16, lambdaQ10, offsetQ10, pulses, sLTPQ15, voiced); to != nil {
 			d.Save(&to.delDec)
 			to.smplBufIdx, to.subfrCount = smplBufIdx, subfrCount
 		}
@@ -338,7 +362,9 @@ func (e *Encoder) silkNSQDelDec(
 	copy(e.nsq.xq, e.nsq.xq[e.frameSize:])
 	copy(e.nsq.sLTPShpQ14, e.nsq.sLTPShpQ14[e.frameSize:])
 	e.prevGainQ16 = e.nsq.prevGainQ16
-	e.syncLegacyNSQState()
+	if !e.inFrameLoop {
+		e.syncLegacyNSQState()
+	}
 	return pulses
 }
 
@@ -877,10 +903,12 @@ func (e *Encoder) syncTrellisNSQState() {
 // nsqWorkBuffers are the delayed-decision NSQ's per-call buffers, cleared on
 // every use and reused between calls.
 type nsqWorkBuffers struct {
-	sLTPQ15 []int32
-	sLTP    []int16
-	xScQ10  []int32
-	sLPCQ14 [4][120 + silkMaxLPCOrder]int32 // per state, without vector kernels
+	sLTPQ15   []int32
+	sLTP      []int16
+	xScQ10    []int32
+	sLPCQ14   [4][120 + silkMaxLPCOrder]int32 // per state, without vector kernels
+	bQ14      [5]int16
+	plainCall kernels.NSQPlainCall
 }
 
 // zeroedInt16 is zeroedInt32 for int16 buffers.

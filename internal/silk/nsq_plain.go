@@ -16,7 +16,7 @@ func (e *Encoder) silkNSQPlain(
 	lpcQ12 []int16,
 	lpcQ12Interp []int16,
 	ltpCoefQ14 [][5]int16,
-	shape silkNoiseShapeAnalysis,
+	shape *silkNoiseShapeAnalysis,
 	gainsQ16 [silkMaxNBSubframes]int32,
 	pitchL [silkMaxNBSubframes]int,
 	lambdaQ10 int32,
@@ -26,7 +26,8 @@ func (e *Encoder) silkNSQPlain(
 ) []int16 {
 	// The pulses are copied by every caller that keeps them past the next
 	// NSQ run (the rate loop's "lower" snapshot, LBRR, traces).
-	pulses := scratchSlice(&e.frameScratch.nsqPulses, e.frameSize)
+	pulses := growInt16Slice(e.frameScratch.nsqPulses, e.frameSize)
+	e.frameScratch.nsqPulses = pulses
 	interpActive := len(lpcQ12Interp) >= e.lpcOrder
 	lpcForSubframe := func(sf int) []int16 {
 		if interpActive && sf < 2 {
@@ -44,8 +45,18 @@ func (e *Encoder) silkNSQPlain(
 	if len(e.nsq.xq) != ltpMemLen+e.frameSize {
 		e.nsq = newSilkNSQState(e.frameSize, ltpMemLen)
 	}
-	sLTPQ15 := zeroedInt32(&e.nsqScratch.sLTPQ15, ltpMemLen+e.frameSize)
-	sLTP := zeroedInt16(&e.nsqScratch.sLTP, ltpMemLen+e.frameSize)
+	voiced := signalType == SignalTypeVoiced
+	var sLTPQ15 []int32
+	if voiced {
+		sLTPQ15 = zeroedInt32(&e.nsqScratch.sLTPQ15, ltpMemLen+e.frameSize)
+	} else {
+		if cap(e.nsqScratch.sLTPQ15) < ltpMemLen+e.frameSize {
+			e.nsqScratch.sLTPQ15 = make([]int32, ltpMemLen+e.frameSize)
+		}
+		sLTPQ15 = e.nsqScratch.sLTPQ15[:ltpMemLen+e.frameSize]
+	}
+	sLTP := growInt16Slice(e.nsqScratch.sLTP, ltpMemLen+e.frameSize)
+	e.nsqScratch.sLTP = sLTP
 	if e.nsqPlain == nil {
 		e.nsqPlain = new(kernels.NSQPlain)
 	}
@@ -68,6 +79,8 @@ func (e *Encoder) silkNSQPlain(
 	if from != nil {
 		q.Restore(&from.plain)
 	}
+	bQ14 := &e.nsqScratch.bQ14
+	call := &e.nsqScratch.plainCall
 	for sf := first; sf < e.nSubframes; sf++ {
 		aQ12 := lpcForSubframe(sf)
 		if len(aQ12) < e.lpcOrder {
@@ -75,15 +88,16 @@ func (e *Encoder) silkNSQPlain(
 			copy(tmp, aQ12)
 			aQ12 = tmp
 		}
-		var bQ14 [5]int16
 		if sf < len(ltpCoefQ14) {
-			bQ14 = ltpCoefQ14[sf]
+			*bQ14 = ltpCoefQ14[sf]
+		} else {
+			*bQ14 = [5]int16{}
 		}
 		harmShapeFIRPackedQ14 := silkRSHIFT32(shape.HarmShapeGain_Q14[sf], 2)
 		harmShapeFIRPackedQ14 |= silkLSHIFT32(silkRSHIFT32(shape.HarmShapeGain_Q14[sf], 1), 16)
 
 		e.nsq.rewhiteFlag = false
-		if signalType == SignalTypeVoiced {
+		if voiced {
 			lag = pitchL[sf]
 			// Rewhiten with new A coefs: k & (3 - (LSF_interpolation_flag << 1)) == 0.
 			if sf == 0 || (interpActive && sf == 2) {
@@ -93,8 +107,18 @@ func (e *Encoder) silkNSQPlain(
 				}
 				filterLen := ltpMemLen - startIdx
 				if filterLen > 0 {
-					xqOff := sf * subframeLen
-					silkLPCAnalysisFilter(sLTP[startIdx:startIdx+filterLen], int16SliceToInt32Into(&e.frameScratch.xq32, e.nsq.xq[startIdx+xqOff:startIdx+xqOff+filterLen]), aQ12, filterLen, e.lpcOrder)
+					r := e.nsqReuse
+					if sf == 0 && r != nil && r.on && r.haveSLTP0 && r.sLTP0Start == startIdx && len(r.sLTP0) == filterLen {
+						copy(sLTP[startIdx:startIdx+filterLen], r.sLTP0)
+					} else {
+						xqOff := sf * subframeLen
+						silkLPCAnalysisFilter(sLTP[startIdx:startIdx+filterLen], int16SliceToInt32Into(&e.frameScratch.xq32, e.nsq.xq[startIdx+xqOff:startIdx+xqOff+filterLen]), aQ12, filterLen, e.lpcOrder)
+						if sf == 0 && r != nil && r.on {
+							r.haveSLTP0 = true
+							r.sLTP0Start = startIdx
+							r.sLTP0 = append(r.sLTP0[:0], sLTP[startIdx:startIdx+filterLen]...)
+						}
+					}
 				}
 				e.nsq.rewhiteFlag = true
 				e.nsq.sLTPBufIdx = ltpMemLen
@@ -110,27 +134,28 @@ func (e *Encoder) silkNSQPlain(
 			kernels.ScaleQ16(e.nsq.sAR2Q14[:], gainAdjQ16)
 		}
 
-		q.Run(subframeLen, &kernels.NSQPlainCall{
+		*call = kernels.NSQPlainCall{
 			Pulses:  pulses[frameOffset:],
 			XQ:      e.nsq.xq[ltpMemLen+frameOffset:],
 			ShpQ14:  e.nsq.sLTPShpQ14,
 			ShpPos:  e.nsq.sLTPShpBufIdx,
 			PredQ15: sLTPQ15,
 			PredPos: e.nsq.sLTPBufIdx,
-			Voiced:  signalType == SignalTypeVoiced,
+			Voiced:  voiced,
 			Lag:     lag,
-			BQ14:    &bQ14,
+			BQ14:    bQ14,
 			AQ12:    aQ12[:e.lpcOrder],
 			ARQ13:   shape.AR_Q13[sf][:shape.ShapingLPCOrder],
 			HarmQ14: harmShapeFIRPackedQ14,
 			TiltQ14: shape.Tilt_Q14[sf],
 			LFQ14:   shape.LF_shp_Q14[sf],
 			GainQ10: silkRSHIFT32(gainsQ16[sf], 6),
-		})
+		}
+		q.Run(subframeLen, call)
 		q.Next(subframeLen)
 		e.nsq.sLTPShpBufIdx += subframeLen
 		e.nsq.sLTPBufIdx += subframeLen
-		if to := e.saveNSQ(sf+1, &gainsQ16, lambdaQ10, offsetQ10, pulses, sLTPQ15, signalType == SignalTypeVoiced); to != nil {
+		if to := e.saveNSQ(sf+1, &gainsQ16, lambdaQ10, offsetQ10, pulses, sLTPQ15, voiced); to != nil {
 			q.Save(&to.plain)
 		}
 	}
@@ -147,6 +172,8 @@ func (e *Encoder) silkNSQPlain(
 	copy(e.nsq.sLTPShpQ14, e.nsq.sLTPShpQ14[e.frameSize:])
 	e.prevGainQ16 = e.nsq.prevGainQ16
 	e.nsqSeed = seed
-	e.syncLegacyNSQState()
+	if !e.inFrameLoop {
+		e.syncLegacyNSQState()
+	}
 	return pulses
 }

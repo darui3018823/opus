@@ -43,24 +43,36 @@ func silkExcitationGeneric(exc []int32, pulses []int16, offsetQ14, seed int32) i
 // StereoMSToLR is the predictor loop of silk_stereo_MS_to_LR followed by the
 // conversion to left and right. mid and side hold two samples of history and
 // len(left) new ones; output i belongs to sample i+1. The predictors of output
-// i are predQ13[k] + (i+1)*deltaQ13[k].
+// i are predQ13[k] + (i+1)*deltaQ13[k], truncated to int16 by silk_SMLAWB:
 //
-//	sum = side[i+1]<<8 + (((mid[i]+mid[i+2]+2*mid[i+1])<<9) * pred0)>>16
-//	                   + ((mid[i+1]<<11) * pred1)>>16
+//	sum = side[i+1]<<8 + (((mid[i]+mid[i+2]+2*mid[i+1])<<9) * int16(pred0))>>16
+//	                   + ((mid[i+1]<<11) * int16(pred1))>>16
 //	s = SAT16(RSHIFT_ROUND(sum, 8))
 //	left[i], right[i] = SAT16(mid[i+1]+s), SAT16(mid[i+1]-s)
 //
-// The products are 64 bits wide and the sums wrap in int32, which the
-// predictors of SILK, below 1<<15, never reach.
+// When the predictor ramp stays within int16 range, the accelerated 32-bit
+// multiplier matches silk_SMLAWB exactly; otherwise the generic loop truncates
+// each predictor to int16.
 func StereoMSToLR(left, right, mid, side []int16, predQ13, deltaQ13 [2]int32) {
 	n := len(left)
 	right = right[:n]
 	mid, side = mid[:n+2], side[:n+2]
 	done := 0
-	if n >= 8 {
+	if n >= 8 && stereoPredFitsInt16(predQ13, deltaQ13, n) {
 		done = stereoMSToLRArch(left, right, mid, side, &predQ13, &deltaQ13)
 	}
 	stereoMSToLRGeneric(left, right, mid, side, predQ13, deltaQ13, done)
+}
+
+func stereoPredFitsInt16(predQ13, deltaQ13 [2]int32, n int) bool {
+	for k := 0; k < 2; k++ {
+		first := int64(predQ13[k]) + int64(deltaQ13[k])
+		last := int64(predQ13[k]) + int64(n)*int64(deltaQ13[k])
+		if first < -32768 || first > 32767 || last < -32768 || last > 32767 {
+			return false
+		}
+	}
+	return true
 }
 
 func stereoMSToLRGeneric(left, right, mid, side []int16, predQ13, deltaQ13 [2]int32, from int) {
@@ -74,8 +86,8 @@ func stereoMSToLRGeneric(left, right, mid, side []int16, predQ13, deltaQ13 [2]in
 		pred1 += deltaQ13[1]
 		m := int32(mid[i+1])
 		sum := int32(side[i+1])<<8 +
-			smulww((int32(mid[i])+int32(mid[i+2])+m<<1)<<9, pred0) +
-			smulww(m<<11, pred1)
+			smulwb((int32(mid[i])+int32(mid[i+2])+m<<1)<<9, int16(pred0)) +
+			smulwb(m<<11, int16(pred1))
 		s := int32(sat16(((sum >> 7) + 1) >> 1))
 		left[i] = sat16(m + s)
 		right[i] = sat16(m - s)

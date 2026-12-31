@@ -589,11 +589,14 @@ func (d *ProjectionDecoder) DecodePLCFloat32(frameSize int) ([]float32, error) {
 // samples per channel and demixes it (opus_projection_decode with
 // decode_fec set).
 func (d *ProjectionDecoder) DecodeFECWithDuration(data []byte, pcm []int16, frameSize int) (int, error) {
-	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	if err := d.checkLossOutput(len(pcm), frameSize); err != nil {
+	packets, frameSize, err := d.multistream.prepareFEC(data, frameSize)
+	if err != nil {
 		return 0, err
 	}
-	coded, err := d.multistream.DecodeFECFloat32(data, frameSize)
+	if err := d.checkOutput(len(pcm), frameSize); err != nil {
+		return 0, err
+	}
+	coded, err := d.multistream.decodeFECPrepared(packets, frameSize)
 	if err != nil {
 		return 0, err
 	}
@@ -604,11 +607,14 @@ func (d *ProjectionDecoder) DecodeFECWithDuration(data []byte, pcm []int16, fram
 // DecodeFEC24 is DecodeFECWithDuration with signed 24-bit output stored in
 // int32.
 func (d *ProjectionDecoder) DecodeFEC24(data []byte, pcm []int32, frameSize int) (int, error) {
-	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	if err := d.checkLossOutput(len(pcm), frameSize); err != nil {
+	packets, frameSize, err := d.multistream.prepareFEC(data, frameSize)
+	if err != nil {
 		return 0, err
 	}
-	coded, err := d.multistream.DecodeFECFloat32(data, frameSize)
+	if err := d.checkOutput(len(pcm), frameSize); err != nil {
+		return 0, err
+	}
+	coded, err := d.multistream.decodeFECPrepared(packets, frameSize)
 	if err != nil {
 		return 0, err
 	}

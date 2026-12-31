@@ -5834,6 +5834,12 @@ func (d *Decoder) cloneState() (*Decoder, error) {
 			}
 		}
 	}
+	if d.lastCeltDec != nil && clone.lastCeltDec == nil {
+		// The last CELT frame was a redundant one, whose decoder is not in
+		// the table (decodeRedundancy).
+		clone.lastCeltDec = new(celt.Decoder)
+		clone.lastCeltDec.CopyAllStateFrom(d.lastCeltDec)
+	}
 	for ri := range d.silkDecoders {
 		for ci := range d.silkDecoders[ri] {
 			src := d.silkDecoders[ri][ci]

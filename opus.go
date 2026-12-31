@@ -4637,11 +4637,14 @@ func (d *Decoder) crossfadeLeadingRedundancy(out, red []float32) {
 // transitionPLC is opus_decode_frame's concealment on a switch between CELT
 // and SILK/hybrid without a redundant frame: min(F5, frameSamples) samples
 // decoded as a loss in the previous mode, faded in by applyTransition.
+// Because opus_decode_frame recurses into itself for the concealment,
+// decode_gain is applied here as well as at the end of the outer frame.
 func (d *Decoder) transitionPLC(frameSamples int) []float32 {
 	pcm, err := d.decodePLCFloat(min(d.sampleRate/200, frameSamples))
 	if err != nil {
 		return nil
 	}
+	d.applyGain(pcm)
 	return pcm
 }
 

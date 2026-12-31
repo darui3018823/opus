@@ -45,6 +45,7 @@ const (
 	parityHybridFBStereoHex = "7c07fd45340a74ff22fa11c042cb8feddbf35cc88a9fbea927cd93817518c0a37ab4a8d099c6bc9f"
 	parityCELTFBStereoHex   = "fc61c1f2fa05a48daafe1f41d7ec22fd77647a6ccb51f082e614ceda14d4cc299fe122453f2d6e21663eb867e8e3c922e670a4142a7c7b64504c92425749f1cf94180ad2e28c09618898b52fa3ff9b5a2c8e43dbc0c67cfb43103101f43a535b6ab3459c7f53ec4107ad0c2e8aa720bbdecdddfd955ae25e57d4b2c5cdb85d950d648465da42d2fb176364312b386d138241839480defe4fabc667114c85bc2b8134c4a220f2c25888ad84ee878de810049b483650f5fa0c3f55"
 	parityHybridFECHex      = "78f3c42b53f22257bc0bc664d8c52dce56f69c240c23d6e0"
+	paritySILKStereoWrapHex = "3c42dd8eaa64307de785d153c4b35f2c8b3b397cb6e8a242547baa79ce8653343ca8d69880ed4f9f53c5e6422461f3182c053c2cbe9486bec80334b2966d20fb"
 )
 
 func TestDecoderParityTransitionPLCGain(t *testing.T) {
@@ -180,5 +181,30 @@ func TestDecoderParityPerFrameSILKHybridSetup(t *testing.T) {
 	}
 	if got := d.FinalRange(); got != 0x009daa06 {
 		t.Fatalf("finalRange = %08x, want 009daa06", got)
+	}
+}
+
+func TestDecoderParitySILKStereoMSToLRWrap(t *testing.T) {
+	pkt := mustDecodeHex(t, paritySILKStereoWrapHex)
+	d, err := NewDecoder(12000, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcm := make([]int16, 1440)
+	n, err := d.Decode(pkt, pcm)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if n != 720 {
+		t.Fatalf("samples = %d, want 720", n)
+	}
+	if got, want := hashInt16PCM(pcm[:n*2]), "da949219ad50cbe0"; got != want {
+		t.Fatalf("i16 pcm hash = %s, want %s (libopus 1.6.1)", got, want)
+	}
+	if pcm[489*2] != 9063 || pcm[489*2+1] != 19265 {
+		t.Fatalf("sample 489 = (%d, %d), want (9063, 19265)", pcm[489*2], pcm[489*2+1])
+	}
+	if got := d.FinalRange(); got != 0x1db48008 {
+		t.Fatalf("finalRange = %08x, want 1db48008", got)
 	}
 }

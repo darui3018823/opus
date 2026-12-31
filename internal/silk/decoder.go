@@ -1202,8 +1202,8 @@ func (d *Decoder) appendMSToLR(out, x1, x2 []int16, predQ13 [2]int32) []int16 {
 	interpLen := min(8*d.fsKHz, n)
 	denomQ16 := int32((1 << 16) / (8 * d.fsKHz))
 	deltaQ13 := [2]int32{
-		rshiftRound(int64(predQ13[0]-d.stereoPredPrevQ13[0])*int64(denomQ16), 16),
-		rshiftRound(int64(predQ13[1]-d.stereoPredPrevQ13[1])*int64(denomQ16), 16),
+		rshiftRound(int64(silkSMULBB(predQ13[0]-d.stereoPredPrevQ13[0], denomQ16)), 16),
+		rshiftRound(int64(silkSMULBB(predQ13[1]-d.stereoPredPrevQ13[1], denomQ16)), 16),
 	}
 
 	base := len(out)

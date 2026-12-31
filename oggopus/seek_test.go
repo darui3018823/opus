@@ -189,6 +189,9 @@ func TestPacketReaderSeekResyncDropsOrphanContinuation(t *testing.T) {
 	if !bytes.Equal(packet.Data, []byte{0xf8, 0xff, 0xfe}) || !packet.EOS {
 		t.Fatalf("resynchronized packet = %+v", packet)
 	}
+	if packet.FirstPacketOnPage || !packet.LastPacketOnPage {
+		t.Fatalf("resynchronized packet page flags = first %v last %v", packet.FirstPacketOnPage, packet.LastPacketOnPage)
+	}
 }
 
 func TestReaderAcceptsInitialContinuedAudioPage(t *testing.T) {

@@ -221,7 +221,7 @@ func (r *PacketReader) readPage() error {
 		}
 	}
 	for i := range completed {
-		completed[i].FirstPacketOnPage = i == 0
+		completed[i].FirstPacketOnPage = i == 0 && !orphanCompleted
 		completed[i].LastPacketOnPage = i == len(completed)-1
 		if completed[i].LastPacketOnPage {
 			completed[i].GranulePosition = page.GranulePosition

@@ -153,6 +153,29 @@ polydone:
 	VZEROUPPER
 	RET
 
+// Lane masks for updating the leading 0..4 float64 entries of the tail block.
+DATA burgMask<>+0(SB)/8, $0
+DATA burgMask<>+8(SB)/8, $0
+DATA burgMask<>+16(SB)/8, $0
+DATA burgMask<>+24(SB)/8, $0
+DATA burgMask<>+32(SB)/8, $-1
+DATA burgMask<>+40(SB)/8, $0
+DATA burgMask<>+48(SB)/8, $0
+DATA burgMask<>+56(SB)/8, $0
+DATA burgMask<>+64(SB)/8, $-1
+DATA burgMask<>+72(SB)/8, $-1
+DATA burgMask<>+80(SB)/8, $0
+DATA burgMask<>+88(SB)/8, $0
+DATA burgMask<>+96(SB)/8, $-1
+DATA burgMask<>+104(SB)/8, $-1
+DATA burgMask<>+112(SB)/8, $-1
+DATA burgMask<>+120(SB)/8, $0
+DATA burgMask<>+128(SB)/8, $-1
+DATA burgMask<>+136(SB)/8, $-1
+DATA burgMask<>+144(SB)/8, $-1
+DATA burgMask<>+152(SB)/8, $-1
+GLOBL burgMask<>(SB), RODATA|NOPTR, $160
+
 // BURGROW subtracts the products of one subframe from the four entries in
 // Y0 to Y3. off is its offset in head and tail; t1 and t2 are its sums.
 #define BURGROW(off, t1, t2) \
@@ -231,13 +254,19 @@ burgblock:
 	VMOVUPD Burg_CAf(DI), Y2
 	VMOVUPD Burg_CAb(DI), Y3
 	BURGROW(0, Y8, Y12)
+	CMPQ    BX, $1
+	JLE     burgstore
 	BURGROW(128, Y9, Y13)
 	CMPQ    BX, $2
 	JLE     burgstore
 	BURGROW(256, Y10, Y14)
+	CMPQ    BX, $3
+	JLE     burgstore
 	BURGROW(384, Y11, Y15)
 
 burgstore:
+	CMPQ    CX, $1
+	JEQ     burgmasked
 	VMOVUPD Y0, Burg_CFirst(DI)
 	VMOVUPD Y1, Burg_CLast(DI)
 	VMOVUPD Y2, Burg_CAf(DI)
@@ -247,5 +276,25 @@ burgstore:
 	ADDQ    $16, R11
 	DECQ    CX
 	JNE     burgblock
+
+burgmasked:
+	MOVQ      n+8(FP), AX
+	ANDQ      $3, AX
+	SHLQ      $5, AX
+	LEAQ      burgMask<>(SB), DX
+	VMOVUPD   (DX)(AX*1), Y4
+	VMOVUPD   32(DX)(AX*1), Y5
+	VMOVUPD   Burg_CFirst(DI), Y6
+	VBLENDVPD Y4, Y0, Y6, Y0
+	VMOVUPD   Burg_CLast(DI), Y6
+	VBLENDVPD Y4, Y1, Y6, Y1
+	VMOVUPD   Burg_CAf(DI), Y6
+	VBLENDVPD Y5, Y2, Y6, Y2
+	VMOVUPD   Burg_CAb(DI), Y6
+	VBLENDVPD Y5, Y3, Y6, Y3
+	VMOVUPD   Y0, Burg_CFirst(DI)
+	VMOVUPD   Y1, Burg_CLast(DI)
+	VMOVUPD   Y2, Burg_CAf(DI)
+	VMOVUPD   Y3, Burg_CAb(DI)
 	VZEROUPPER
 	RET

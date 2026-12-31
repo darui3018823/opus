@@ -147,7 +147,7 @@ func (b *Burg) Load(x []float32, n, nb, order int) {
 // Step updates the first n entries of CFirst and CLast and the first n+1 of
 // CAf and CAb for the prediction order n.
 func (b *Burg) Step(n int) {
-	if n < 0 || n >= BurgOrder || b.subframes > 4 {
+	if n < 0 || n >= BurgOrder || b.subframes < 0 || b.subframes > 4 {
 		panic("kernels: Burg order out of range")
 	}
 	if burgStepArch(b, n) {

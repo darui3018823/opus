@@ -148,6 +148,52 @@ func checkBurgStep(t *testing.T, r *rand.Rand, trial int) {
 	}
 }
 
+func TestBurgStepEdgeValuesAndSubframes(t *testing.T) {
+	withPaths(t, func(t *testing.T) {
+		specials := []float64{
+			0, math.Copysign(0, -1), 1.5, -2.5,
+			math.Inf(1), math.Inf(-1), math.NaN(),
+			math.SmallestNonzeroFloat64,
+		}
+		for nb := 0; nb <= 4; nb++ {
+			for n := 0; n < BurgOrder; n++ {
+				order := n + 1
+				length := order + 4
+				x := make([]float32, nb*length)
+				for i := range x {
+					x[i] = float32(specials[(i+n+nb)%len(specials)])
+				}
+				var got, want Burg
+				got.Load(x, length, nb, order)
+				for k := range got.CFirst {
+					got.CFirst[k] = specials[(k+1)%len(specials)]
+					got.CLast[k] = specials[(k+2)%len(specials)]
+					got.CAf[k] = specials[(k+3)%len(specials)]
+					got.CAb[k] = specials[(k+4)%len(specials)]
+					got.Af[k] = specials[(k+5)%len(specials)]
+				}
+				want = got
+				burgReference(x, length, nb, n, &want)
+				got.Step(n)
+				for f, pair := range [][2]*[BurgOrder + 8]float64{
+					{&got.CFirst, &want.CFirst},
+					{&got.CLast, &want.CLast},
+					{&got.CAf, &want.CAf},
+					{&got.CAb, &want.CAb},
+				} {
+					for k := range pair[0] {
+						a, b := pair[0][k], pair[1][k]
+						if (a != a) != (b != b) || (a == a && math.Float64bits(a) != math.Float64bits(b)) {
+							t.Fatalf("nb=%d n=%d field=%d k=%d: got %v (%x), want %v (%x)",
+								nb, n, f, k, a, math.Float64bits(a), b, math.Float64bits(b))
+						}
+					}
+				}
+			}
+		}
+	})
+}
+
 func TestResamplerAR2MatchesScalar(t *testing.T) { runTrials(t, 104, 400, checkResamplerAR2) }
 
 func checkResamplerAR2(t *testing.T, r *rand.Rand, trial int) {

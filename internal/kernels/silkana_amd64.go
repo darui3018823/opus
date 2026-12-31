@@ -45,6 +45,9 @@ func burgStepArch(b *Burg, n int) bool {
 	if !useAVX {
 		return false
 	}
+	if b.subframes == 0 {
+		return true
+	}
 	burgStepAVX(b, n)
 	return true
 }

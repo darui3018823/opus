@@ -92,7 +92,7 @@ func fastAtan2f(y, x float32) float32 {
 // wrapPhase returns x less the nearest integer, ties to even (libopus
 // float2int).
 func wrapPhase(x float32) float32 {
-	return x - float32(int(math.RoundToEven(float64(x))))
+	return x - float32(math.RoundToEven(float64(x)))
 }
 
 func fabs32(x float32) float32 {

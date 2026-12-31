@@ -231,16 +231,35 @@ type Tags struct {
 // that RFC 7845 R128 gain tags are well-formed and unique, and that the
 // encoded comment header fits the 120 MB size limit.
 func (t Tags) Validate() error {
+	if err := t.validateEncoding(); err != nil {
+		return err
+	}
+	return t.validateR128Gains()
+}
+
+// validateEncoding checks what a reader needs: UTF-8 text and the size limit.
+func (t Tags) validateEncoding() error {
 	if !utf8.ValidString(t.Vendor) {
 		return fmt.Errorf("%w: vendor is not UTF-8", ErrInvalidOpusTags)
 	}
 	size := int64(8 + 4 + len(t.Vendor) + 4 + len(t.Extra))
-	trackGains := 0
-	albumGains := 0
 	for i, comment := range t.Comments {
 		if !utf8.ValidString(comment) {
 			return fmt.Errorf("%w: comment %d is not UTF-8", ErrInvalidOpusTags, i)
 		}
+		size += int64(4 + len(comment))
+	}
+	if size > maxCommentHeaderSize {
+		return fmt.Errorf("%w: comment header is %d bytes, limit is %d", ErrInvalidOpusTags, size, maxCommentHeaderSize)
+	}
+	return nil
+}
+
+// validateR128Gains checks the RFC 7845 section 5.2.1 rules for the gain tags.
+func (t Tags) validateR128Gains() error {
+	trackGains := 0
+	albumGains := 0
+	for i, comment := range t.Comments {
 		if field, value, ok := strings.Cut(comment, "="); ok {
 			switch {
 			case strings.EqualFold(field, "R128_TRACK_GAIN"):
@@ -261,10 +280,6 @@ func (t Tags) Validate() error {
 				}
 			}
 		}
-		size += int64(4 + len(comment))
-	}
-	if size > maxCommentHeaderSize {
-		return fmt.Errorf("%w: comment header is %d bytes, limit is %d", ErrInvalidOpusTags, size, maxCommentHeaderSize)
 	}
 	return nil
 }
@@ -322,6 +337,9 @@ func (t Tags) MarshalBinary() ([]byte, error) {
 
 // ParseTags validates and parses an OpusTags packet. Extra and the returned
 // strings do not alias packet.
+//
+// Malformed or duplicate R128 gain tags do not make a stream unplayable, so
+// they are returned as they are. Tags.Validate and MarshalBinary reject them.
 func ParseTags(packet []byte) (Tags, error) {
 	if len(packet) < 16 || len(packet) > maxCommentHeaderSize || !bytes.Equal(packet[:8], []byte(OpusTagsSignature)) {
 		return Tags{}, ErrInvalidOpusTags
@@ -356,7 +374,7 @@ func ParseTags(packet []byte) (Tags, error) {
 		offset += int(n)
 	}
 	t.Extra = append([]byte(nil), packet[offset:]...)
-	if err := t.Validate(); err != nil {
+	if err := t.validateEncoding(); err != nil {
 		return Tags{}, err
 	}
 	return t, nil

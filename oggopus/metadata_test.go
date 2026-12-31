@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -304,10 +305,18 @@ func TestOpusTagsR128GainValidation(t *testing.T) {
 			t.Fatalf("%v MarshalBinary error = %v", comments, err)
 		}
 	}
-	// A valid OpusTags packet with an invalid gain is rejected by ParseTags too.
-	packet := buildTagsPacketForTest(t, []string{"R128_TRACK_GAIN=99999"})
-	if _, err := ParseTags(packet); !errors.Is(err, ErrInvalidOpusTags) {
-		t.Fatalf("ParseTags invalid gain error = %v", err)
+	// Reading keeps such tags: they must not make a file unplayable.
+	for _, comments := range invalid {
+		tags, err := ParseTags(buildTagsPacketForTest(t, comments))
+		if err != nil {
+			t.Fatalf("%v ParseTags: %v", comments, err)
+		}
+		if !slices.Equal(tags.Comments, comments) {
+			t.Fatalf("ParseTags comments = %q, want %q", tags.Comments, comments)
+		}
+		if err := tags.Validate(); !errors.Is(err, ErrInvalidOpusTags) {
+			t.Fatalf("%v Validate error = %v", comments, err)
+		}
 	}
 }
 

@@ -343,8 +343,8 @@ func TestPacketReaderRejectsInvalidPageStructure(t *testing.T) {
 
 	badGranule := first
 	badGranule.GranulePosition = 0
-	if _, err := NewPacketReader(bytes.NewReader(encode(badGranule, second))).Next(); !errors.Is(err, ErrInvalidGranule) {
-		t.Fatalf("granule on page without completion: %v, want ErrInvalidGranule", err)
+	if _, err := NewPacketReader(bytes.NewReader(encode(badGranule, second))).Next(); err != nil {
+		t.Fatalf("granule on page without completion: %v", err)
 	}
 	if _, err := NewPacketReader(bytes.NewReader(encode(first, second))).Next(); err != nil {
 		t.Fatalf("valid spanning packet: %v", err)
@@ -363,7 +363,7 @@ func TestPacketReaderRejectsInvalidPageStructure(t *testing.T) {
 	}
 }
 
-func TestReaderRejectsPageWithoutCompletionWithGranule(t *testing.T) {
+func TestReaderAcceptsPageWithoutCompletionWithGranule(t *testing.T) {
 	head, err := (Head{Version: 1, Channels: 1}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
@@ -375,7 +375,7 @@ func TestReaderRejectsPageWithoutCompletionWithGranule(t *testing.T) {
 	pages := []Page{
 		{Version: StreamVersion, HeaderType: HeaderBOS, GranulePosition: 0, Serial: 41, Sequence: 0, Segments: []byte{byte(len(head))}, Data: head},
 		{Version: StreamVersion, GranulePosition: 0, Serial: 41, Sequence: 1, Segments: []byte{byte(len(tags))}, Data: tags},
-		{Version: StreamVersion, GranulePosition: 0, Serial: 41, Sequence: 2, Segments: []byte{255}, Data: bytes.Repeat([]byte{1}, 255)},
+		{Version: StreamVersion, GranulePosition: 0, Serial: 41, Sequence: 2, Segments: []byte{255}, Data: bytes.Repeat([]byte{0xf8}, 255)},
 		{Version: StreamVersion, HeaderType: HeaderContinued | HeaderEOS, GranulePosition: 960, Serial: 41, Sequence: 3, Segments: []byte{3}, Data: []byte{0xf8, 0xff, 0xfe}},
 	}
 	var stream bytes.Buffer
@@ -388,8 +388,8 @@ func TestReaderRejectsPageWithoutCompletionWithGranule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.NextPacket(); !errors.Is(err, ErrInvalidOpusStream) || !errors.Is(err, ErrInvalidGranule) {
-		t.Fatalf("audio page granule error = %v, want ErrInvalidOpusStream and ErrInvalidGranule", err)
+	if _, err := r.NextPacket(); err != nil {
+		t.Fatalf("audio page with an unused granule: %v", err)
 	}
 }
 

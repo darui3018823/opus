@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -225,16 +227,39 @@ type Tags struct {
 	Extra []byte
 }
 
-// Validate checks that Vendor and every Comments entry are valid UTF-8 and
-// that the encoded comment header fits the RFC 7845 120 MB size limit.
+// Validate checks that Vendor and every Comments entry are valid UTF-8,
+// that RFC 7845 R128 gain tags are well-formed and unique, and that the
+// encoded comment header fits the 120 MB size limit.
 func (t Tags) Validate() error {
 	if !utf8.ValidString(t.Vendor) {
 		return fmt.Errorf("%w: vendor is not UTF-8", ErrInvalidOpusTags)
 	}
 	size := int64(8 + 4 + len(t.Vendor) + 4 + len(t.Extra))
+	trackGains := 0
+	albumGains := 0
 	for i, comment := range t.Comments {
 		if !utf8.ValidString(comment) {
 			return fmt.Errorf("%w: comment %d is not UTF-8", ErrInvalidOpusTags, i)
+		}
+		if field, value, ok := strings.Cut(comment, "="); ok {
+			switch {
+			case strings.EqualFold(field, "R128_TRACK_GAIN"):
+				trackGains++
+				if trackGains > 1 {
+					return fmt.Errorf("%w: duplicate R128_TRACK_GAIN", ErrInvalidOpusTags)
+				}
+				if !validR128Gain(value) {
+					return fmt.Errorf("%w: comment %d has invalid R128_TRACK_GAIN", ErrInvalidOpusTags, i)
+				}
+			case strings.EqualFold(field, "R128_ALBUM_GAIN"):
+				albumGains++
+				if albumGains > 1 {
+					return fmt.Errorf("%w: duplicate R128_ALBUM_GAIN", ErrInvalidOpusTags)
+				}
+				if !validR128Gain(value) {
+					return fmt.Errorf("%w: comment %d has invalid R128_ALBUM_GAIN", ErrInvalidOpusTags, i)
+				}
+			}
 		}
 		size += int64(4 + len(comment))
 	}
@@ -242,6 +267,29 @@ func (t Tags) Validate() error {
 		return fmt.Errorf("%w: comment header is %d bytes, limit is %d", ErrInvalidOpusTags, size, maxCommentHeaderSize)
 	}
 	return nil
+}
+
+// validR128Gain reports whether value is an RFC 7845 section 5.2.1 R128 gain:
+// a base-10 integer in [-32768, 32767] with no whitespace and at most six
+// characters, optionally signed.
+func validR128Gain(value string) bool {
+	if len(value) == 0 || len(value) > 6 {
+		return false
+	}
+	start := 0
+	if value[0] == '+' || value[0] == '-' {
+		start = 1
+		if len(value) == 1 {
+			return false
+		}
+	}
+	for i := start; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.ParseInt(value, 10, 32)
+	return err == nil && n >= -32768 && n <= 32767
 }
 
 // MarshalBinary validates t and returns a new encoded OpusTags packet.

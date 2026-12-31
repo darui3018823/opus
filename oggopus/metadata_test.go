@@ -262,3 +262,70 @@ func TestOpusHeadRejectsUnknownMappingFamilies(t *testing.T) {
 		}
 	}
 }
+
+func TestOpusTagsR128GainValidation(t *testing.T) {
+	valid := []string{
+		"R128_TRACK_GAIN=-32768",
+		"R128_ALBUM_GAIN=32767",
+		"R128_TRACK_GAIN=+123",
+		"R128_ALBUM_GAIN=000123",
+		"r128_track_gain=-00000",
+	}
+	for _, comment := range valid {
+		tags := Tags{Vendor: "gain", Comments: []string{comment}}
+		packet, err := tags.MarshalBinary()
+		if err != nil {
+			t.Fatalf("%q MarshalBinary: %v", comment, err)
+		}
+		if _, err := ParseTags(packet); err != nil {
+			t.Fatalf("%q ParseTags: %v", comment, err)
+		}
+	}
+
+	invalid := [][]string{
+		{"R128_TRACK_GAIN=1", "r128_track_gain=2"},
+		{"R128_ALBUM_GAIN=1", "R128_ALBUM_GAIN=2"},
+		{"R128_TRACK_GAIN="},
+		{"R128_TRACK_GAIN=+"},
+		{"R128_TRACK_GAIN=-"},
+		{"R128_TRACK_GAIN= 12"},
+		{"R128_TRACK_GAIN=12 "},
+		{"R128_TRACK_GAIN=12x"},
+		{"R128_TRACK_GAIN=32768"},
+		{"R128_TRACK_GAIN=-32769"},
+		{"R128_ALBUM_GAIN=+32768"},
+		{"R128_ALBUM_GAIN=0000000"},
+		{"R128_ALBUM_GAIN=1 2"},
+		{"R128_ALBUM_GAIN=0x10"},
+	}
+	for _, comments := range invalid {
+		tags := Tags{Vendor: "gain", Comments: comments}
+		if _, err := tags.MarshalBinary(); !errors.Is(err, ErrInvalidOpusTags) {
+			t.Fatalf("%v MarshalBinary error = %v", comments, err)
+		}
+	}
+	// A valid OpusTags packet with an invalid gain is rejected by ParseTags too.
+	packet := buildTagsPacketForTest(t, []string{"R128_TRACK_GAIN=99999"})
+	if _, err := ParseTags(packet); !errors.Is(err, ErrInvalidOpusTags) {
+		t.Fatalf("ParseTags invalid gain error = %v", err)
+	}
+}
+
+func buildTagsPacketForTest(t *testing.T, comments []string) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	out.WriteString("OpusTags")
+	vendor := "gain"
+	var lenBuf [4]byte
+	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(vendor)))
+	out.Write(lenBuf[:])
+	out.WriteString(vendor)
+	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(comments)))
+	out.Write(lenBuf[:])
+	for _, comment := range comments {
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(comment)))
+		out.Write(lenBuf[:])
+		out.WriteString(comment)
+	}
+	return out.Bytes()
+}

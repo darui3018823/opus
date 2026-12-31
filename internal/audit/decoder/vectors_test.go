@@ -12,7 +12,7 @@ import (
 	opus "github.com/darui3018823/opus"
 )
 
-var root = filepath.Join("..", "..", "..", "testdata")
+var root = findRepoAsset("testdata")
 
 type bitPacket struct {
 	data []byte

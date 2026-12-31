@@ -268,8 +268,8 @@ func TestKernelChecksRejectOverflowingArguments(t *testing.T) {
 	// Haar with stride > len(src)/2 has no complete pairs and must not wrap or divide by zero.
 	src := []float32{1, 2, 3, 4}
 	dst := []float32{9, 9, 9, 9}
-	Haar(dst, src, 1<<31)
-	Haar(dst, src, (1<<31)+1)
+	Haar(dst, src, math.MaxInt/2+1)
+	Haar(dst, src, math.MaxInt/2+2)
 	if dst[0] != 9 {
 		t.Fatalf("Haar with huge stride modified dst: %v", dst)
 	}

@@ -868,18 +868,46 @@ func (d *MultistreamDecoder) DecodeFEC(data []byte, pcm []int16) (int, error) {
 	return d.DecodeFECWithDuration(data, pcm, duration)
 }
 
+// prepareFEC validates multistream FEC arguments in the order of
+// opus_multistream_decode_native: positive frameSize (clamped to 120 ms),
+// packet framing and duration <= frameSize for non-empty data, then the
+// 2.5 ms loss-duration quantum.
+func (d *MultistreamDecoder) prepareFEC(data []byte, frameSize int) ([][]byte, int, error) {
+	if frameSize <= 0 {
+		return nil, 0, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
+	}
+	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
+	if len(data) == 0 {
+		if !isValidLossFrameSize(frameSize, d.sampleRate) {
+			return nil, 0, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
+		}
+		return nil, frameSize, nil
+	}
+	packets, duration, err := splitMultistreamPackets(data, d.streams, d.sampleRate)
+	if err != nil {
+		return nil, 0, err
+	}
+	if duration > frameSize {
+		return nil, 0, fmt.Errorf("%w: packet duration %d exceeds frameSize %d", ErrBufferTooSmall, duration, frameSize)
+	}
+	if !isValidLossFrameSize(frameSize, d.sampleRate) {
+		return nil, 0, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
+	}
+	return packets, frameSize, nil
+}
+
 // DecodeFECWithDuration decodes recovery data for exactly frameSize lost
 // samples per channel on every elementary stream.
 func (d *MultistreamDecoder) DecodeFECWithDuration(data []byte, pcm []int16, frameSize int) (int, error) {
-	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	if !isValidLossFrameSize(frameSize, d.sampleRate) {
-		return 0, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
+	packets, frameSize, err := d.prepareFEC(data, frameSize)
+	if err != nil {
+		return 0, err
 	}
 	required := frameSize * d.channels
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodeFECFloat32(data, frameSize)
+	floatPCM, err := d.decodeFECPrepared(packets, frameSize)
 	if err != nil {
 		return 0, err
 	}
@@ -898,18 +926,17 @@ func (d *MultistreamDecoder) DecodeFECFloat(data []byte, frameSize int) ([]float
 
 // DecodeFECFloat32 is DecodeFECFloat with float32 output.
 func (d *MultistreamDecoder) DecodeFECFloat32(data []byte, frameSize int) ([]float32, error) {
-	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	if len(data) == 0 {
-		return d.DecodePLCFloat32(frameSize)
-	}
-	if !isValidLossFrameSize(frameSize, d.sampleRate) {
-		return nil, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
-	}
-	packets, _, err := splitMultistreamPackets(data, d.streams, d.sampleRate)
+	packets, frameSize, err := d.prepareFEC(data, frameSize)
 	if err != nil {
 		return nil, err
 	}
+	return d.decodeFECPrepared(packets, frameSize)
+}
 
+func (d *MultistreamDecoder) decodeFECPrepared(packets [][]byte, frameSize int) ([]float32, error) {
+	if packets == nil {
+		return d.DecodePLCFloat32(frameSize)
+	}
 	// Preflight every child before any decoder state advances.
 	for stream, packet := range packets {
 		if err := d.decoders[stream].validateFECState(packet, frameSize); err != nil {
@@ -919,6 +946,7 @@ func (d *MultistreamDecoder) DecodeFECFloat32(data []byte, frameSize int) ([]flo
 
 	staged := make([]*Decoder, len(d.decoders))
 	out := make([]float32, frameSize*d.channels)
+	var err error
 	for stream, packet := range packets {
 		staged[stream], err = d.decoders[stream].cloneState()
 		if err != nil {
@@ -945,15 +973,15 @@ func (d *MultistreamDecoder) DecodeFECFloat32(data []byte, frameSize int) ([]flo
 
 // DecodeFEC24 decodes recovery data to signed 24-bit PCM stored in int32.
 func (d *MultistreamDecoder) DecodeFEC24(data []byte, pcm []int32, frameSize int) (int, error) {
-	frameSize = clampMultistreamFrameSize(frameSize, d.sampleRate)
-	if !isValidLossFrameSize(frameSize, d.sampleRate) {
-		return 0, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
+	packets, frameSize, err := d.prepareFEC(data, frameSize)
+	if err != nil {
+		return 0, err
 	}
 	required := frameSize * d.channels
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodeFECFloat32(data, frameSize)
+	floatPCM, err := d.decodeFECPrepared(packets, frameSize)
 	if err != nil {
 		return 0, err
 	}

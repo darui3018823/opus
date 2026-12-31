@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"math"
 	"testing"
 )
@@ -206,5 +207,90 @@ func TestDecoderParitySILKStereoMSToLRWrap(t *testing.T) {
 	}
 	if got := d.FinalRange(); got != 0x1db48008 {
 		t.Fatalf("finalRange = %08x, want 1db48008", got)
+	}
+}
+
+func TestDecoderParityMultistreamFECValidation(t *testing.T) {
+	silkWBStereo := mustDecodeHex(t, paritySILKWBStereoHex)
+	silkWBMono := mustDecodeHex(t, paritySILKWBMonoHex)
+	msPkt, err := joinMultistreamPackets([][]byte{silkWBStereo, silkWBMono})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := NewMultistreamDecoder(48000, 3, 2, 1, []byte{0, 1, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcm := make([]int16, 5760*3)
+	n, err := d.Decode(msPkt, pcm)
+	if err != nil || n != 960 {
+		t.Fatalf("initial decode: n=%d err=%v", n, err)
+	}
+	wantRange := d.FinalRange()
+	wantDur := d.GetLastPacketDuration()
+
+	// duration (960) > frameSize (480) -> ErrBufferTooSmall (not success)
+	if _, err := d.DecodeFECFloat32(msPkt, 480); !errors.Is(err, ErrBufferTooSmall) {
+		t.Fatalf("fs=480: err=%v, want ErrBufferTooSmall", err)
+	}
+	// duration (960) > frameSize (100, non-2.5ms) -> ErrBufferTooSmall before ErrBadArg
+	if _, err := d.DecodeFECWithDuration(msPkt, pcm, 100); !errors.Is(err, ErrBufferTooSmall) {
+		t.Fatalf("fs=100 valid pkt: err=%v, want ErrBufferTooSmall", err)
+	}
+	// invalid packet with non-2.5ms frameSize -> ErrInvalidPacket before ErrBadArg
+	if _, err := d.DecodeFECWithDuration([]byte{0xff}, pcm, 100); !errors.Is(err, ErrInvalidPacket) {
+		t.Fatalf("fs=100 bad pkt: err=%v, want ErrInvalidPacket", err)
+	}
+	// duration (960) <= frameSize (1000), non-2.5ms -> ErrBadArg
+	if _, err := d.DecodeFECWithDuration(msPkt, pcm, 1000); !errors.Is(err, ErrBadArg) {
+		t.Fatalf("fs=1000 valid pkt: err=%v, want ErrBadArg", err)
+	}
+	// frameSize <= 0 -> ErrBadArg
+	if _, err := d.DecodeFECWithDuration(msPkt, pcm, 0); !errors.Is(err, ErrBadArg) {
+		t.Fatalf("fs=0: err=%v, want ErrBadArg", err)
+	}
+	// Failed FEC calls must preserve decoder state.
+	if d.FinalRange() != wantRange || d.GetLastPacketDuration() != wantDur {
+		t.Fatalf("state mutated on error: range=%08x/%08x dur=%d/%d", d.FinalRange(), wantRange, d.GetLastPacketDuration(), wantDur)
+	}
+	// Valid FEC succeeds.
+	n, err = d.DecodeFECWithDuration(msPkt, pcm, 960)
+	if err != nil || n != 960 {
+		t.Fatalf("valid FEC: n=%d err=%v", n, err)
+	}
+
+	// ProjectionDecoder shares the same validation order.
+	pe, err := NewProjectionEncoder(48000, 4, 3, ApplicationAudio)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projPkt, err := joinMultistreamPackets([][]byte{silkWBStereo, silkWBStereo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pd, err := NewProjectionDecoder(48000, 4, pe.Streams(), pe.CoupledStreams(), pe.DemixingMatrixBytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ppcm := make([]int16, 5760*4)
+	if n, err := pd.Decode(projPkt, ppcm); err != nil || n != 960 {
+		t.Fatalf("proj initial decode: n=%d err=%v", n, err)
+	}
+	if _, err := pd.DecodeFECWithDuration(projPkt, ppcm, 480); !errors.Is(err, ErrBufferTooSmall) {
+		t.Fatalf("proj fs=480: err=%v, want ErrBufferTooSmall", err)
+	}
+	if _, err := pd.DecodeFECWithDuration(projPkt, ppcm, 100); !errors.Is(err, ErrBufferTooSmall) {
+		t.Fatalf("proj fs=100 valid: err=%v, want ErrBufferTooSmall", err)
+	}
+	if _, err := pd.DecodeFECWithDuration([]byte{0xff}, ppcm, 100); !errors.Is(err, ErrInvalidPacket) {
+		t.Fatalf("proj fs=100 bad: err=%v, want ErrInvalidPacket", err)
+	}
+	p24 := make([]int32, 5760*4)
+	if _, err := pd.DecodeFEC24(projPkt, p24, 480); !errors.Is(err, ErrBufferTooSmall) {
+		t.Fatalf("proj24 fs=480: err=%v, want ErrBufferTooSmall", err)
+	}
+	if _, err := pd.DecodeFEC24([]byte{0xff}, p24, 100); !errors.Is(err, ErrInvalidPacket) {
+		t.Fatalf("proj24 fs=100 bad: err=%v, want ErrInvalidPacket", err)
 	}
 }

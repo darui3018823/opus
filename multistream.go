@@ -1210,9 +1210,18 @@ func parseSelfDelimitedPacket(data []byte) ([]byte, int, error) {
 				}
 				p := int(data[pos])
 				pos++
+				remaining := len(data) - pos
 				if p == 255 {
+					// Check before adding so the accumulation cannot wrap a
+					// 32-bit int on a long run of 0xFF bytes.
+					if remaining < 254 || padding > remaining-254 {
+						return nil, 0, fmt.Errorf("%w: self-delimited padding exceeds input", ErrInvalidPacket)
+					}
 					padding += 254
 					continue
+				}
+				if padding > remaining || p > remaining-padding {
+					return nil, 0, fmt.Errorf("%w: self-delimited padding exceeds input", ErrInvalidPacket)
 				}
 				padding += p
 				break
@@ -1257,10 +1266,10 @@ func parseSelfDelimitedPacket(data []byte) ([]byte, int, error) {
 		}
 		payloadBytes += size
 	}
-	consumed := pos + payloadBytes + padding
-	if consumed > len(data) {
+	if padding > len(data)-pos || payloadBytes > len(data)-pos-padding {
 		return nil, 0, fmt.Errorf("%w: self-delimited packet exceeds input", ErrInvalidPacket)
 	}
+	consumed := pos + padding + payloadBytes
 	frames := make([][]byte, count)
 	framePos := pos
 	for i, size := range sizes {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -12,12 +14,19 @@ const (
 	OpusHeadSignature = "OpusHead"
 	// OpusTagsSignature identifies an Ogg Opus comment header.
 	OpusTagsSignature = "OpusTags"
+
+	// maxCommentHeaderSize is the RFC 7845 section 5.2 threshold above which
+	// an implementation may reject a comment header (120 MB).
+	maxCommentHeaderSize = 125829120
+	// maxSinglePagePacketSize is the largest packet whose terminating lacing
+	// value fits in one 255-segment Ogg page.
+	maxSinglePagePacketSize = (MaxSegments-1)*255 + 254
 )
 
 // Head is the Ogg Opus identification header. PreSkip and granule positions
 // are measured at 48 kHz. OutputGain is signed Q7.8 dB.
 type Head struct {
-	// Version is the OpusHead version. Values 1 through 15 are accepted.
+	// Version is the OpusHead version. Values 0 through 15 are accepted.
 	Version uint8
 	// Channels is the decoded output channel count.
 	Channels uint8
@@ -27,7 +36,8 @@ type Head struct {
 	InputSampleRate uint32
 	// OutputGain is the playback gain in signed Q7.8 dB.
 	OutputGain int16
-	// MappingFamily selects the channel mapping semantics.
+	// MappingFamily selects the channel mapping semantics. Supported values
+	// are 0, 1, 2, 3, and 255.
 	MappingFamily uint8
 	// StreamCount is the number of elementary Opus streams for nonzero families.
 	StreamCount uint8
@@ -60,11 +70,27 @@ func ambisonicsChannelsValid(channels int) bool {
 
 // Validate checks the OpusHead version, channel counts, and mapping fields.
 func (h Head) Validate() error {
-	if h.Version == 0 || h.Version > 15 {
+	if h.Version > 15 {
 		return fmt.Errorf("%w: version %d", ErrInvalidOpusHead, h.Version)
 	}
 	if h.Channels == 0 {
 		return fmt.Errorf("%w: zero channels", ErrInvalidOpusHead)
+	}
+	size := 19
+	if h.MappingFamily != 0 {
+		if h.MappingFamily == 3 {
+			size += 2 + len(h.DemixingMatrix)
+		} else {
+			size += 2 + len(h.ChannelMapping)
+		}
+	}
+	if size > maxSinglePagePacketSize {
+		return fmt.Errorf("%w: ID header is %d bytes, one Ogg page holds at most %d", ErrInvalidOpusHead, size, maxSinglePagePacketSize)
+	}
+	switch h.MappingFamily {
+	case 0, 1, 2, 3, 255:
+	default:
+		return fmt.Errorf("%w: unsupported mapping family %d", ErrInvalidOpusHead, h.MappingFamily)
 	}
 	if h.MappingFamily == 0 {
 		if h.Channels > 2 {
@@ -143,10 +169,10 @@ func (h Head) MarshalBinary() ([]byte, error) {
 
 // ParseHead validates and parses an OpusHead packet. ChannelMapping (and, for
 // mapping family 3, DemixingMatrix) is copied.
-// Version 1 requires the exact defined length; trailing fields accepted for
-// versions 2 through 15 are not preserved.
+// Versions 0 and 1 require the exact defined length; trailing fields accepted
+// for versions 2 through 15 are not preserved.
 func ParseHead(packet []byte) (Head, error) {
-	if len(packet) < 19 || !bytes.Equal(packet[:8], []byte(OpusHeadSignature)) {
+	if len(packet) < 19 || len(packet) > maxSinglePagePacketSize || !bytes.Equal(packet[:8], []byte(OpusHeadSignature)) {
 		return Head{}, ErrInvalidOpusHead
 	}
 	h := Head{
@@ -180,7 +206,7 @@ func ParseHead(packet []byte) (Head, error) {
 		h.CoupledCount = packet[20]
 		h.ChannelMapping = append([]byte(nil), packet[21:expected]...)
 	}
-	if h.Version == 1 && len(packet) != expected {
+	if h.Version <= 1 && len(packet) != expected {
 		return Head{}, fmt.Errorf("%w: unexpected trailing data", ErrInvalidOpusHead)
 	}
 	if err := h.Validate(); err != nil {
@@ -201,17 +227,84 @@ type Tags struct {
 	Extra []byte
 }
 
-// Validate checks that Vendor and every Comments entry are valid UTF-8.
+// Validate checks that Vendor and every Comments entry are valid UTF-8,
+// that RFC 7845 R128 gain tags are well-formed and unique, and that the
+// encoded comment header fits the 120 MB size limit.
 func (t Tags) Validate() error {
+	if err := t.validateEncoding(); err != nil {
+		return err
+	}
+	return t.validateR128Gains()
+}
+
+// validateEncoding checks what a reader needs: UTF-8 text and the size limit.
+func (t Tags) validateEncoding() error {
 	if !utf8.ValidString(t.Vendor) {
 		return fmt.Errorf("%w: vendor is not UTF-8", ErrInvalidOpusTags)
 	}
+	size := int64(8 + 4 + len(t.Vendor) + 4 + len(t.Extra))
 	for i, comment := range t.Comments {
 		if !utf8.ValidString(comment) {
 			return fmt.Errorf("%w: comment %d is not UTF-8", ErrInvalidOpusTags, i)
 		}
+		size += int64(4 + len(comment))
+	}
+	if size > maxCommentHeaderSize {
+		return fmt.Errorf("%w: comment header is %d bytes, limit is %d", ErrInvalidOpusTags, size, maxCommentHeaderSize)
 	}
 	return nil
+}
+
+// validateR128Gains checks the RFC 7845 section 5.2.1 rules for the gain tags.
+func (t Tags) validateR128Gains() error {
+	trackGains := 0
+	albumGains := 0
+	for i, comment := range t.Comments {
+		if field, value, ok := strings.Cut(comment, "="); ok {
+			switch {
+			case strings.EqualFold(field, "R128_TRACK_GAIN"):
+				trackGains++
+				if trackGains > 1 {
+					return fmt.Errorf("%w: duplicate R128_TRACK_GAIN", ErrInvalidOpusTags)
+				}
+				if !validR128Gain(value) {
+					return fmt.Errorf("%w: comment %d has invalid R128_TRACK_GAIN", ErrInvalidOpusTags, i)
+				}
+			case strings.EqualFold(field, "R128_ALBUM_GAIN"):
+				albumGains++
+				if albumGains > 1 {
+					return fmt.Errorf("%w: duplicate R128_ALBUM_GAIN", ErrInvalidOpusTags)
+				}
+				if !validR128Gain(value) {
+					return fmt.Errorf("%w: comment %d has invalid R128_ALBUM_GAIN", ErrInvalidOpusTags, i)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// validR128Gain reports whether value is an RFC 7845 section 5.2.1 R128 gain:
+// a base-10 integer in [-32768, 32767] with no whitespace and at most six
+// characters, optionally signed.
+func validR128Gain(value string) bool {
+	if len(value) == 0 || len(value) > 6 {
+		return false
+	}
+	start := 0
+	if value[0] == '+' || value[0] == '-' {
+		start = 1
+		if len(value) == 1 {
+			return false
+		}
+	}
+	for i := start; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.ParseInt(value, 10, 32)
+	return err == nil && n >= -32768 && n <= 32767
 }
 
 // MarshalBinary validates t and returns a new encoded OpusTags packet.
@@ -244,8 +337,11 @@ func (t Tags) MarshalBinary() ([]byte, error) {
 
 // ParseTags validates and parses an OpusTags packet. Extra and the returned
 // strings do not alias packet.
+//
+// Malformed or duplicate R128 gain tags do not make a stream unplayable, so
+// they are returned as they are. Tags.Validate and MarshalBinary reject them.
 func ParseTags(packet []byte) (Tags, error) {
-	if len(packet) < 16 || !bytes.Equal(packet[:8], []byte(OpusTagsSignature)) {
+	if len(packet) < 16 || len(packet) > maxCommentHeaderSize || !bytes.Equal(packet[:8], []byte(OpusTagsSignature)) {
 		return Tags{}, ErrInvalidOpusTags
 	}
 	offset := 8
@@ -278,7 +374,7 @@ func ParseTags(packet []byte) (Tags, error) {
 		offset += int(n)
 	}
 	t.Extra = append([]byte(nil), packet[offset:]...)
-	if err := t.Validate(); err != nil {
+	if err := t.validateEncoding(); err != nil {
 		return Tags{}, err
 	}
 	return t, nil

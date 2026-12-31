@@ -59,10 +59,10 @@ func DecimateFold(dst []int16, buf []int32, f *FIRFold, incQ16 int32) {
 	if len(dst) == 0 {
 		return
 	}
-	last := int64(len(dst)-1) * int64(incQ16)
-	if f.order == 0 || incQ16 < 0 || last > 1<<31-1 {
+	if f.order == 0 || incQ16 < 0 || (incQ16 > 0 && int64(len(dst)-1) > (1<<31-1)/int64(incQ16)) {
 		panic("kernels: DecimateFold without a filter or position out of range")
 	}
+	last := int64(len(dst)-1) * int64(incQ16)
 	buf = buf[:int(last>>16)+f.order]
 	if decimateFoldArch(dst, buf, f, incQ16) {
 		return
@@ -147,7 +147,7 @@ func (b *Burg) Load(x []float32, n, nb, order int) {
 // Step updates the first n entries of CFirst and CLast and the first n+1 of
 // CAf and CAb for the prediction order n.
 func (b *Burg) Step(n int) {
-	if n < 0 || n >= BurgOrder || b.subframes > 4 {
+	if n < 0 || n >= BurgOrder || b.subframes < 0 || b.subframes > 4 {
 		panic("kernels: Burg order out of range")
 	}
 	if burgStepArch(b, n) {

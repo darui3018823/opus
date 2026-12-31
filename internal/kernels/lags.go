@@ -80,6 +80,9 @@ func LagProducts64(x, y []float32, groups int, sums []float64) {
 	if groups <= 0 || len(sums) == 0 {
 		return
 	}
+	if groups > len(x)/4 || len(y) < len(sums)-1 || 4*groups > len(y)-(len(sums)-1) {
+		panic("kernels: lag products out of range")
+	}
 	x, y = x[:4*groups], y[:4*groups+len(sums)-1]
 	done := lagProducts64Arch(x, y, groups, sums)
 	lagProducts64Generic(x, y, sums, done)

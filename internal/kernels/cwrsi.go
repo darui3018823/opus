@@ -16,7 +16,7 @@ const (
 // index, and accumulated squared energy.
 func CWRSI(y []int32, k int, i uint32, rows *[CWRSIRowsLarge][CWRSIRowsSmall]uint32, wide *[CWRSIRowsSmall][CWRSIRowsLarge]uint32, quadMaxK int) (pos, remK int, remI uint32, yy int32) {
 	n := len(y)
-	if n < 2 || min(n, k+1) >= CWRSIRowsSmall || max(n, k+1) >= CWRSIRowsLarge {
+	if n < 2 || k >= CWRSIRowsLarge-1 || min(n, k+1) >= CWRSIRowsSmall || max(n, k+1) >= CWRSIRowsLarge {
 		panic("kernels: CWRSI dimensions out of table range")
 	}
 	if k <= 1 || n < 4 || (n == 4 && k <= quadMaxK) {

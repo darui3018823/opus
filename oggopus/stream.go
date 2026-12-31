@@ -52,6 +52,7 @@ func NewReader(r io.Reader) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	packets.maxPacketSize = MaxPacketSize
 	var audioOffset int64
 	if seeker != nil {
 		audioOffset, err = seeker.Seek(0, io.SeekCurrent)
@@ -89,6 +90,8 @@ func readLinkHeaders(packets *PacketReader) (Packet, Head, Tags, error) {
 	if err != nil {
 		return Packet{}, Head{}, Tags{}, err
 	}
+	// OpusTags may be much larger than an audio packet (RFC 7845 section 5.2).
+	packets.maxPacketSize = maxCommentHeaderSize
 	tagsPacket, err := packets.Next()
 	if err != nil {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: read OpusTags: %w", ErrInvalidOpusStream, err)
@@ -195,6 +198,7 @@ func (r *Reader) advanceLink() error {
 		r.terminalErr = err
 		return err
 	}
+	packets.maxPacketSize = MaxPacketSize
 	if _, duplicate := r.seenSerials[headPacket.Serial]; duplicate {
 		err := fmt.Errorf("%w: chained stream reuses serial %d", ErrSerial, headPacket.Serial)
 		r.terminalErr = err

@@ -12,6 +12,10 @@ const (
 	OpusHeadSignature = "OpusHead"
 	// OpusTagsSignature identifies an Ogg Opus comment header.
 	OpusTagsSignature = "OpusTags"
+
+	// maxCommentHeaderSize is the RFC 7845 section 5.2 threshold above which
+	// an implementation may reject a comment header (120 MB).
+	maxCommentHeaderSize = 125829120
 )
 
 // Head is the Ogg Opus identification header. PreSkip and granule positions
@@ -201,15 +205,21 @@ type Tags struct {
 	Extra []byte
 }
 
-// Validate checks that Vendor and every Comments entry are valid UTF-8.
+// Validate checks that Vendor and every Comments entry are valid UTF-8 and
+// that the encoded comment header fits the RFC 7845 120 MB size limit.
 func (t Tags) Validate() error {
 	if !utf8.ValidString(t.Vendor) {
 		return fmt.Errorf("%w: vendor is not UTF-8", ErrInvalidOpusTags)
 	}
+	size := int64(8 + 4 + len(t.Vendor) + 4 + len(t.Extra))
 	for i, comment := range t.Comments {
 		if !utf8.ValidString(comment) {
 			return fmt.Errorf("%w: comment %d is not UTF-8", ErrInvalidOpusTags, i)
 		}
+		size += int64(4 + len(comment))
+	}
+	if size > maxCommentHeaderSize {
+		return fmt.Errorf("%w: comment header is %d bytes, limit is %d", ErrInvalidOpusTags, size, maxCommentHeaderSize)
 	}
 	return nil
 }
@@ -245,7 +255,7 @@ func (t Tags) MarshalBinary() ([]byte, error) {
 // ParseTags validates and parses an OpusTags packet. Extra and the returned
 // strings do not alias packet.
 func ParseTags(packet []byte) (Tags, error) {
-	if len(packet) < 16 || !bytes.Equal(packet[:8], []byte(OpusTagsSignature)) {
+	if len(packet) < 16 || len(packet) > maxCommentHeaderSize || !bytes.Equal(packet[:8], []byte(OpusTagsSignature)) {
 		return Tags{}, ErrInvalidOpusTags
 	}
 	offset := 8

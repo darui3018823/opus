@@ -414,3 +414,26 @@ func TestOggOpusProjectionFamily3RoundTrip(t *testing.T) {
 		t.Fatalf("decoded %d packets, want %d", n, packets)
 	}
 }
+
+func TestOggOpusReaderAcceptsCommentHeaderOverPacketLimit(t *testing.T) {
+	comment := "COMMENT=" + string(bytes.Repeat([]byte{'x'}, MaxPacketSize))
+	tags := Tags{Vendor: "large", Comments: []string{comment}}
+	var stream bytes.Buffer
+	writer, err := NewWriter(&stream, 123, Head{Version: 1, Channels: 1}, tags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.WritePacket([]byte{0xf8, 0xff, 0xfe}, PacketWriteOptions{GranulePosition: 960, EOS: true}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := NewReader(bytes.NewReader(stream.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.Tags.Comments) != 1 || reader.Tags.Comments[0] != comment {
+		t.Fatalf("large comment header was not preserved")
+	}
+	if _, err := reader.NextPacket(); err != nil {
+		t.Fatalf("audio after large comment header: %v", err)
+	}
+}

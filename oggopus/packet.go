@@ -57,6 +57,9 @@ type PacketReader struct {
 	haveEOS            bool
 	skippedGranule     int64
 	haveSkippedGranule bool
+	// maxPacketSize overrides MaxPacketSize when positive. Reader raises it
+	// while assembling the possibly huge OpusTags comment header.
+	maxPacketSize int
 }
 
 // NewPacketReader returns a stateful packet reader that borrows r. It accepts
@@ -81,6 +84,13 @@ func (r *PacketReader) Serial() (uint32, bool) { return r.serial, r.haveSerial }
 // EOS reports whether an EOS page has been read. Queued packets from that page
 // may still remain to be returned by Next.
 func (r *PacketReader) EOS() bool { return r.eos }
+
+func (r *PacketReader) packetLimit() int {
+	if r.maxPacketSize > 0 {
+		return r.maxPacketSize
+	}
+	return MaxPacketSize
+}
 
 // Next returns the next complete packet with caller-owned Data. It validates
 // page CRCs, serial numbers, sequences, and continuation. After queued EOS
@@ -170,10 +180,10 @@ func (r *PacketReader) readPage() error {
 			r.partialBOS = true
 		}
 		size := int(lace)
-		if len(r.partial)+size > MaxPacketSize {
+		if limit := r.packetLimit(); len(r.partial)+size > limit {
 			r.partial = nil
 			r.partialBOS = false
-			return fmt.Errorf("%w: more than %d bytes", ErrPacketTooLarge, MaxPacketSize)
+			return fmt.Errorf("%w: more than %d bytes", ErrPacketTooLarge, limit)
 		}
 		r.partial = append(r.partial, pageData[offset:offset+size]...)
 		offset += size

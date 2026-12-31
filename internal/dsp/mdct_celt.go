@@ -2,6 +2,7 @@ package dsp
 
 import (
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/darui3018823/opus/internal/kernels"
@@ -53,8 +54,33 @@ func sharedMDCTTwiddles(n int) []float32 {
 	return actual.([]float32)
 }
 
+var (
+	sharedWindow120Once sync.Once
+	sharedWindow120F32  []float32
+	sharedWindow120F64  []float64
+)
+
+func initSharedWindow120(window []float32) {
+	sharedWindow120Once.Do(func() {
+		w32 := make([]float32, len(window))
+		copy(w32, window)
+		w64 := make([]float64, len(window))
+		for i, v := range window {
+			w64[i] = float64(v)
+		}
+		sharedWindow120F32 = w32
+		sharedWindow120F64 = w64
+	})
+}
+
 // NewCELTMode creates a CELT mode.  window is the overlap-region window (length = overlap).
 func NewCELTMode(N, overlap int, window []float32) *CELTMode {
+	if overlap == 120 && len(window) == 120 {
+		initSharedWindow120(window)
+		if slices.Equal(window, sharedWindow120F32) {
+			return &CELTMode{N: N, Overlap: overlap, Window: sharedWindow120F64, Window32: sharedWindow120F32}
+		}
+	}
 	w := make([]float64, overlap)
 	for i, v := range window {
 		w[i] = float64(v)

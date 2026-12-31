@@ -723,30 +723,39 @@ func (d *Decoder) CopyAllStateFrom(src *Decoder) {
 	if src == nil || src == d {
 		return
 	}
+	own := *d
 	*d = *src
-	// Scratch buffers must not be shared with src.
-	d.outBuf, d.subCoeffs, d.mixed, d.pcmHooked = nil, nil, nil, nil
-	d.bandX, d.collapse = nil, nil
-	d.qab = quantAllBandsScratch{}
-	d.coarseScratch = nil
+	// Buffers must not be shared with src: d keeps its own.
+	d.outBuf, d.subCoeffs, d.mixed, d.pcmHooked = own.outBuf, own.subCoeffs, own.mixed, own.pcmHooked
+	d.bandX, d.collapse = own.bandX, own.collapse
+	d.qab = own.qab
+	d.coarseScratch = own.coarseScratch
 	d.rangeDec = entcode.Decoder{}
-	d.plc = nil
-	d.prevEnergies = append([]float64(nil), src.prevEnergies...)
-	d.prevLogE = append([]float64(nil), src.prevLogE...)
-	d.prevLogE2 = append([]float64(nil), src.prevLogE2...)
-	d.backgroundLogE = append([]float32(nil), src.backgroundLogE...)
-	d.plcTail = make([][]float32, len(src.plcTail))
+	d.plc = own.plc
+	d.prevEnergies = append(own.prevEnergies[:0], src.prevEnergies...)
+	d.prevLogE = append(own.prevLogE[:0], src.prevLogE...)
+	d.prevLogE2 = append(own.prevLogE2[:0], src.prevLogE2...)
+	d.backgroundLogE = append(own.backgroundLogE[:0], src.backgroundLogE...)
+	d.plcTail = own.plcTail
+	if len(d.plcTail) != len(src.plcTail) {
+		d.plcTail = make([][]float32, len(src.plcTail))
+	}
 	for c := range src.plcTail {
-		d.plcTail[c] = append([]float32(nil), src.plcTail[c]...)
+		d.plcTail[c] = append(d.plcTail[c][:0], src.plcTail[c]...)
 	}
-	d.postFilter = make([]*PostFilter, len(src.postFilter))
+	d.postFilter = own.postFilter
+	if len(d.postFilter) != len(src.postFilter) {
+		d.postFilter = make([]*PostFilter, len(src.postFilter))
+	}
 	for ch, filter := range src.postFilter {
-		if filter != nil {
-			d.postFilter[ch] = newPostFilter(d.mode.FrameSize, filter.carryLen)
-			d.postFilter[ch].copyFrom(filter)
+		pf := d.postFilter[ch]
+		if pf == nil || pf.carryLen != filter.carryLen {
+			pf = newPostFilter(d.mode.FrameSize, filter.carryLen)
+			d.postFilter[ch] = pf
 		}
+		pf.copyFrom(filter)
 	}
-	d.preemphMem = append([]float32(nil), src.preemphMem...)
+	d.preemphMem = append(own.preemphMem[:0], src.preemphMem...)
 }
 
 // emitFrame de-emphasises the frameSize newest samples of every channel's

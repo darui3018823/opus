@@ -1226,3 +1226,29 @@ Tried and dropped, because the encoder did not get faster:
 - rotating the two halves of a split band side by side (0.5% slower);
 - skipping the tf estimates in narrow bands, branch-free maxima in the
   dynalloc analysis, and no `math.Floor` in the fine energy (within noise).
+
+## Decoder Construction and Loss Recovery (2026-12-31)
+
+`NewDecoder` creates the SILK decoders on first use, as it already did for the
+CELT ones. `DecodeFEC` works on a copy of the decoder, so that a failure leaves
+the state alone; it now keeps that copy for the next call instead of building
+one each time. The int16 and 24-bit PLC and FEC methods, and the SILK
+concealment below them, reuse their buffers. A decoder that has used FEC
+therefore holds a second set of codec states.
+
+i7-11700, Windows, medians of 7 alternating runs on a shared machine
+(`NewDecoder` from 2,000 calls):
+
+| Benchmark | v1.11.0 | Now | Bytes per call | Allocations |
+|---|---:|---:|---:|---:|
+| `NewDecoder(48000, 2)` | 13 to 16 µs | about 0.5 µs or less | 47,456 → 704 | 43 → 1 |
+| `BenchmarkPerfDecodeFECAPI` (one packet and one FEC call) | 61.0 µs | 16.8 µs | 83,392 → 1,211 | 91 → 0 |
+| `BenchmarkPerfDecodePLC` (one packet and one lost frame) | 67.0 µs | 62.9 µs | 12,336 → 47 | 4 → 0 |
+
+Decoding without loss did not change measurably (official vectors: −0.1% to
+−1.4% in three runs). The time of a SILK decoder's creation moves to the first
+SILK or hybrid packet.
+
+PCM, final ranges, pitch and errors matched v1.11.0 over 800,000 random decoder
+calls (rate, mode and channel switches, damaged packets, PLC, FEC, `Reset`), and
+the libopus decoder audit passed all 3,239 cases.

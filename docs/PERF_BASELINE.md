@@ -1189,3 +1189,34 @@ against v1.10.0):
 Decoding with FEC (`BenchmarkPerfDefaultDecodeFEC`) takes 2 to 9% less time on
 the ARM64 machines and the same on Zen 4. Allocations per frame are those of
 v1.10.0.
+
+## Multistream, Surround and Projection Layers (2026-12-31)
+
+i7-11700, Go 1.27.5, `BenchmarkPerfMultichannel`, v1.11.0 against the change,
+alternating binaries, medians. 20 ms packets, µs per packet; the surround
+decode rows are from a separate 25-round run, the others from 9 rounds.
+
+| Path | Layout | Before | After | Allocations |
+|---|---|---:|---:|---|
+| decode int16 | 5.1 | 47.2 | 43.0 | 8 to 0 |
+| decode int16 | 7.1 | 60.1 | 53.6 | 10 to 0 |
+| decode int16 | ambisonics, 16 channels | 198 | 148 | 32 to 0 |
+| decode int16 | projection, 4 channels | 87.2 | 56.5 | 4 to 0 |
+| decode int16 | projection, 16 channels | 689 | 289 | 16 to 0 |
+| decode int16 | projection, 38 channels | 3013 | 943 | 38 to 0 |
+| encode int16 | projection, 4 channels | 211 | 179 | 26 to 17 |
+| encode int16 | projection, 16 channels | 1127 | 764 | 102 to 63 |
+| encode int16 | projection, 38 channels | 3590 | 1776 | 202 to 119 |
+| FEC call | 5.1 | 647 | 193 | 507 to 20 |
+| FEC call | projection, 38 channels | 6920 | 2551 | 2473 to 95 |
+
+- The projection matrices run on planar 256-sample blocks through the existing
+  vector kernels, in the column order of libopus.
+- Decoders split the packet once, into reused buffers, and write each stream
+  straight to the output format. Float output allocates only the result.
+- FEC copies the state of only the streams that read SILK recovery data. The
+  benchmark's streams are CELT, so its FEC calls only conceal.
+- Surround encoding is not measurably faster (1-4%, within the noise); its
+  allocations fall from 44 to 26 per 5.1 packet.
+- Replacing the division by 32768 with a multiplication changed nothing and
+  was dropped.

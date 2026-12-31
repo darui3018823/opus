@@ -48,7 +48,18 @@ func burgStepArch(b *Burg, n int) bool {
 	if !useNEON {
 		return false
 	}
+	// The kernel works on whole blocks of four entries; put back the ones
+	// after the last entry that Step updates.
+	i := n &^ 3
+	first, last := [4]float64(b.CFirst[i:i+4]), [4]float64(b.CLast[i:i+4])
+	af, ab := [4]float64(b.CAf[i:i+4]), [4]float64(b.CAb[i:i+4])
 	burgStepNEON(b, n)
+	for k := n & 3; k < 4; k++ {
+		b.CFirst[i+k], b.CLast[i+k] = first[k], last[k]
+		if k > n&3 {
+			b.CAf[i+k], b.CAb[i+k] = af[k], ab[k]
+		}
+	}
 	return true
 }
 

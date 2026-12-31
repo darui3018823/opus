@@ -236,7 +236,12 @@ type Decoder struct {
 	nSubframes int // subframes per frame (4)
 	subfrmLen  int // subframe length
 
-	// Decoder state (persists across frames)
+	// Decoder state (persists across frames). The small fixed-size arrays
+	// back prevNLSFQ15, lpcState, and ltpState so NewDecoderWithFrameMs does
+	// not allocate separate heap objects for them.
+	prevNLSFBuf   [silkMaxLPCOrder]int16
+	lpcStateBuf   [silkMaxLPCOrder]int32
+	ltpStateBuf   [maxSILKFrameLength]int32
 	prevNLSFQ15   []int16 // previous NLSF in Q15
 	lagPrev       int     // previous pitch lag
 	prevLagIndex  int     // previous entropy-coded pitch lag index
@@ -361,9 +366,6 @@ func (d *Decoder) init(sampleRate, channels, frameMs int) error {
 	subfrmLen := frameSize / nSubframes
 	ltpMemLen := silkLTPMemLengthMs * fsKHz
 
-	prevNLSF := reuseInt16(d.prevNLSFQ15, lpcOrder)
-	lpcState := reuseInt32(d.lpcState, silkMaxLPCOrder)
-	ltpState := reuseInt32(d.ltpState, ltpMemLen)
 	side, lbrrMid, lbrrSide := d.side, d.lbrrMid, d.lbrrSide
 	*d = Decoder{
 		synthSLTPQ15:  d.synthSLTPQ15,
@@ -385,17 +387,17 @@ func (d *Decoder) init(sampleRate, channels, frameMs int) error {
 		fsKHz:          fsKHz,
 		nSubframes:     nSubframes,
 		subfrmLen:      subfrmLen,
-		prevNLSFQ15:    prevNLSF,
 		lagPrev:        100,
 		prevLagIndex:   0,
 		prevGainQ16:    65536,
 		prevGainIndex:  10,
 		prevSignalType: SignalTypeUnvoiced,
 		firstFrame:     true,
-		lpcState:       lpcState,
-		ltpState:       ltpState,
 		randSeed:       7818,
 	}
+	d.prevNLSFQ15 = d.prevNLSFBuf[:lpcOrder]
+	d.lpcState = d.lpcStateBuf[:]
+	d.ltpState = d.ltpStateBuf[:ltpMemLen]
 	d.plcReset()
 	d.plc.fsKHz = fsKHz
 	d.cngReset()
@@ -416,24 +418,6 @@ func (d *Decoder) init(sampleRate, channels, frameMs int) error {
 		d.side = side
 	}
 	return nil
-}
-
-func reuseInt16(buf []int16, n int) []int16 {
-	if cap(buf) < n {
-		return make([]int16, n)
-	}
-	buf = buf[:n]
-	clear(buf)
-	return buf
-}
-
-func reuseInt32(buf []int32, n int) []int32 {
-	if cap(buf) < n {
-		return make([]int32, n)
-	}
-	buf = buf[:n]
-	clear(buf)
-	return buf
 }
 
 // SetFrameMs reconfigures the decoder's Opus frame duration (10 or 20 ms)
@@ -2669,9 +2653,9 @@ func (d *Decoder) CopyAllStateFrom(src *Decoder) {
 	d.synthSLTPQ15, d.synthOutBufQ0, d.synthSLPCQ14, d.synthSLTP, d.synthOut, d.pulseBuf = nil, nil, nil, nil, nil, nil
 	d.sideI16, d.msX, d.packetOut = nil, nil, nil
 	d.lbrrMid, d.lbrrSide = nil, nil
-	d.prevNLSFQ15 = append([]int16(nil), src.prevNLSFQ15...)
-	d.lpcState = append([]int32(nil), src.lpcState...)
-	d.ltpState = append([]int32(nil), src.ltpState...)
+	d.prevNLSFQ15 = d.prevNLSFBuf[:len(src.prevNLSFQ15)]
+	d.lpcState = d.lpcStateBuf[:len(src.lpcState)]
+	d.ltpState = d.ltpStateBuf[:len(src.ltpState)]
 	if src.side != nil {
 		if dstSide == nil {
 			dstSide = &Decoder{}

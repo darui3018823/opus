@@ -392,3 +392,21 @@ func TestReaderRejectsPageWithoutCompletionWithGranule(t *testing.T) {
 		t.Fatalf("audio page granule error = %v, want ErrInvalidOpusStream and ErrInvalidGranule", err)
 	}
 }
+
+func TestPacketReaderRejectsCompletedPacketWithMissingGranule(t *testing.T) {
+	page := Page{
+		Version:         StreamVersion,
+		GranulePosition: -1,
+		Serial:          33,
+		Sequence:        0,
+		Segments:        []byte{3},
+		Data:            []byte{0xf8, 0xff, 0xfe},
+	}
+	var stream bytes.Buffer
+	if err := WritePage(&stream, page); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPacketReader(bytes.NewReader(stream.Bytes())).Next(); !errors.Is(err, ErrInvalidGranule) {
+		t.Fatalf("completed packet with granule -1 error = %v, want ErrInvalidGranule", err)
+	}
+}

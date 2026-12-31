@@ -152,8 +152,8 @@ func (r *PacketReader) readPage() error {
 			break
 		}
 	}
-	if len(page.Segments) != 0 && !hasCompletion && page.GranulePosition != -1 {
-		return fmt.Errorf("%w: page with no completed packet has granule %d", ErrInvalidGranule, page.GranulePosition)
+	if len(page.Segments) != 0 && (!hasCompletion && page.GranulePosition != -1 || hasCompletion && page.GranulePosition == -1) {
+		return fmt.Errorf("%w: page with completed packets=%v has granule %d", ErrInvalidGranule, hasCompletion, page.GranulePosition)
 	}
 
 	segments := page.Segments

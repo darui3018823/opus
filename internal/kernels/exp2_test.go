@@ -85,3 +85,22 @@ func BenchmarkExp2s(b *testing.B) {
 		}
 	})
 }
+
+// TestExp2BoundaryValues covers arguments across the supported range,
+// including values near the ±120 limits where the uint32 table index is
+// largest.
+func TestExp2BoundaryValues(t *testing.T) {
+	for _, x := range []float32{
+		-119.99999, -119.5, -10.25, -1, -0.5, -1e-7,
+		0, 1e-7, 0.5, 1, 10.25, 119, 119.99999,
+	} {
+		got, ok := Exp2(x)
+		if !ok {
+			t.Fatalf("Exp2(%v) undecided", x)
+		}
+		want := float32(math.Exp2(float64(x)))
+		if math.Float32bits(got) != math.Float32bits(want) {
+			t.Errorf("Exp2(%v) = %v (%08x), want %v (%08x)", x, got, math.Float32bits(got), want, math.Float32bits(want))
+		}
+	}
+}

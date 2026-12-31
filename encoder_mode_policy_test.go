@@ -13,7 +13,7 @@ import (
 // in each channel so that a stereo input exercises the stereo decisions.
 func modePolicyTestFrame(rate, channels, start, n int) []float64 {
 	pcm := make([]float64, n*channels)
-	seed := uint32(start*2654435761 + 12345)
+	seed := uint32(start)*2654435761 + 12345
 	for i := 0; i < n; i++ {
 		t := float64(start+i) / float64(rate)
 		env := 0.5 + 0.5*math.Sin(2*math.Pi*1.7*t)

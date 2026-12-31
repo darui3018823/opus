@@ -4001,14 +4001,19 @@ func splitOpusFramesInto(dst [][]byte, payload []byte, countCode int) ([][]byte,
 				p := int(payload[0])
 				payload = payload[1:]
 				if p == 255 {
+					// Check before adding so the accumulation cannot wrap a
+					// 32-bit int on a long run of 0xFF bytes.
+					if len(payload) < 254 || padLen > len(payload)-254 {
+						return nil, fmt.Errorf("code 3: padding exceeds payload %d", len(payload))
+					}
 					padLen += 254
 					continue
 				}
+				if padLen > len(payload) || p > len(payload)-padLen {
+					return nil, fmt.Errorf("code 3: padding exceeds payload %d", len(payload))
+				}
 				padLen += p
 				break
-			}
-			if padLen > len(payload) {
-				return nil, fmt.Errorf("code 3: padding %d > payload %d", padLen, len(payload))
 			}
 			payload = payload[:len(payload)-padLen]
 		}

@@ -70,8 +70,8 @@ func TestFFTRejectsBadStride(t *testing.T) {
 		groups, mm int
 	}{
 		{"negative stride", 2, -8},
-		{"overflowing stride", 17, 1 << 60},
-		{"too many groups", 1 << 40, 1},
+		{"overflowing stride", 17, math.MaxInt},
+		{"too many groups", math.MaxInt, 1},
 	}
 	for _, c := range cases {
 		mustPanic(t, "radix4 "+c.name, func() { FFTRadix4(f, tw, 4, c.groups, c.mm) })

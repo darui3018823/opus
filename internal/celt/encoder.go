@@ -1054,8 +1054,9 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// Dynamic allocation analysis (libopus dynalloc_analysis) reads the
 	// unbiased band energies; the boost symbols are written later
 	// (dynallocEncode), after spread, to keep the bitstream in decoder order.
+	enableTFAnalysis := effectiveBytes >= 15*ch && !hybrid && e.complexity >= 2 && !e.lfe && toneishness < 0.98
 	dyn := dynallocAnalysis32Scratch(logE, logE2, e.prevBandEnergies, numBands, start, end, ch, e.lsbDepth, lm,
-		isTransient, vbrOn, constrainedVBR, effectiveBytes, e.lfe, surroundDynalloc, toneFreq, toneishness, &e.analysis, &e.dynalloc)
+		isTransient, vbrOn, constrainedVBR, effectiveBytes, e.lfe, surroundDynalloc, toneFreq, toneishness, &e.analysis, enableTFAnalysis, &e.dynalloc)
 	offsets, importance := dyn.offsets, dyn.importance
 
 	// Time-frequency resolution. tf_analysis runs a Viterbi search over per-band
@@ -1063,7 +1064,6 @@ func (e *Encoder) encodeRange(samples []float64, sharedEnc *entcode.Encoder, max
 	// very low bitrate, below complexity 2 and on pure tones.
 	tfRes := scratchInt(&e.frame.tfRes, numBands)
 	tfSelect := 0
-	enableTFAnalysis := effectiveBytes >= 15*ch && !hybrid && e.complexity >= 2 && !e.lfe && toneishness < 0.98
 	if enableTFAnalysis {
 		lambda := 20480/effectiveBytes + 2
 		if lambda < 80 {

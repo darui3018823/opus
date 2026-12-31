@@ -236,6 +236,9 @@ func (r *Reader) readAudioPage() error {
 	for {
 		packet, err := r.packets.Next()
 		if err != nil {
+			if errors.Is(err, ErrInvalidGranule) || errors.Is(err, ErrInvalidHeaderType) {
+				return fmt.Errorf("%w: %w", ErrInvalidOpusStream, err)
+			}
 			return err
 		}
 		if len(packet.Data) == 0 {

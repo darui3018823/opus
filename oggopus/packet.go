@@ -57,6 +57,7 @@ type PacketReader struct {
 	haveEOS            bool
 	skippedGranule     int64
 	haveSkippedGranule bool
+	seenPage           bool
 	// maxPacketSize overrides MaxPacketSize when positive. Reader raises it
 	// while assembling the possibly huge OpusTags comment header.
 	maxPacketSize int
@@ -75,6 +76,7 @@ func newPacketReaderAt(r io.Reader, serial, sequence uint32, allowOrphan bool) *
 		haveSerial:  true,
 		nextSeq:     sequence,
 		allowOrphan: allowOrphan,
+		seenPage:    true,
 	}
 }
 
@@ -136,7 +138,21 @@ func (r *PacketReader) readPage() error {
 	if page.Sequence != r.nextSeq {
 		return fmt.Errorf("%w: got %d, want %d", ErrSequence, page.Sequence, r.nextSeq)
 	}
+	if page.BOS() && (r.seenPage || page.Continued()) {
+		return fmt.Errorf("%w: invalid beginning-of-stream page", ErrInvalidHeaderType)
+	}
+	r.seenPage = true
 	r.nextSeq++
+	hasCompletion := false
+	for _, lace := range page.Segments {
+		if lace < 255 {
+			hasCompletion = true
+			break
+		}
+	}
+	if len(page.Segments) != 0 && !hasCompletion && page.GranulePosition != -1 {
+		return fmt.Errorf("%w: page with no completed packet has granule %d", ErrInvalidGranule, page.GranulePosition)
+	}
 
 	segments := page.Segments
 	pageData := page.Data

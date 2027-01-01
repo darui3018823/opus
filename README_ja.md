@@ -183,7 +183,10 @@ benchmark で v1.9.1 の約 2.5 倍速く、実音源 4 曲の測定では SIMD 
 上回りました。SILK-only から別レートの hybrid へ移るときの SILK 状態の引き継ぎも
 修正しました。v1.11.0 は ARM64 の 2 機種で SILK-only 音声のエンコードが v1.10.0 の
 1.3〜1.5 倍速くなり、plain-C libopus との既知の差分をすべて解消し、Ogg Opus の
-読み書きとシークの不具合も修正しました。これらは回帰用
+読み書きとシークの不具合も修正しました。v1.11.1 はパケットの欠落・破損やモード切り替えの
+後にデコード結果が libopus とずれる不具合、まれなエンコード結果の差分、Ogg Opus の
+シーク後の pre-skip を修正し、ARM64 の 2 機種で実音源のエンコードが v1.11.0 より
+2〜8% 速くなりました。これらは回帰用
 fixture とローカル測定であり、一般的な品質・性能保証ではありません。条件と数値は
 [real-corpus scoreboard](docs/REAL_CORPUS_SCOREBOARD.md) と
 [performance baseline](docs/PERF_BASELINE.md) を参照してください。

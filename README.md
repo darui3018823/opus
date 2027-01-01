@@ -196,7 +196,10 @@ v1.9.1 in the recorded amd64 benchmarks, faster than a SIMD build of libopus
 stream moves from SILK-only to hybrid at another rate. v1.11.0 encodes
 SILK-only speech 1.3x to 1.5x as fast as v1.10.0 on two ARM64 machines, fixes
 the last known differences from plain-C libopus, and fixes several Ogg Opus
-reading, writing and seeking bugs. These are regression fixtures and local measurements,
+reading, writing and seeking bugs. v1.11.1 fixes decoder differences from
+libopus after losses, damaged packets and mode changes, rare encoder
+differences and the Ogg Opus pre-skip after a seek, and encodes real audio 2%
+to 8% faster than v1.11.0 on two ARM64 machines. These are regression fixtures and local measurements,
 not universal quality or performance guarantees; see
 [the real-corpus scoreboard](docs/REAL_CORPUS_SCOREBOARD.md) and
 [the performance baseline](docs/PERF_BASELINE.md) for conditions and values.

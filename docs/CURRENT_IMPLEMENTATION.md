@@ -28,8 +28,8 @@ The `oggopus` subpackage implements Ogg page and Ogg Opus container APIs.
 Constants are in `constants.go` and package-level error values in `errors.go`.
 Public version constants are generated into `version_gen.go` from the
 repository-level `VERSION` file; `go generate ./...` refreshes them and CI
-rejects generated-file drift. `VERSION` holds `1.11.0`, the released version
-tagged `v1.11.0`.
+rejects generated-file drift. `VERSION` holds `1.11.1`, the release candidate
+after `v1.11.0`.
 Release preparation follows [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md),
 and compatibility-breaking cleanup is recorded separately in
 [`docs/V2_API_CANDIDATES.md`](V2_API_CANDIDATES.md).
@@ -676,9 +676,9 @@ Implemented public entry points:
 Accepted sample rates are `8000`, `12000`, `16000`, `24000`, and `48000`.
 Accepted channel counts are mono and stereo.
 
-`NewDecoder` creates one SILK decoder for each of 8/12/16 kHz and mono/stereo;
-the 10/20 ms frame duration is switched in place. CELT decoders (4 bandwidth
-groups, 4 frame durations) are created on first use. CELT output below 48 kHz
+The decoder keeps one SILK decoder for each of 8/12/16 kHz and mono/stereo; the
+10/20 ms frame duration is switched in place. SILK decoders and CELT decoders
+(4 bandwidth groups, 4 frame durations) are created on first use. CELT output below 48 kHz
 is decimated inside the CELT decoder, as libopus's `st->downsample` does.
 
 `DecodeFloat` parses the Opus TOC byte. Configs `< 16` go through the SILK or
@@ -1832,6 +1832,22 @@ Behavior changes from the audit fixes that callers can observe:
   wider bandwidth mid-stream takes this path, and so does a surround bitrate
   change; it was the multistream bitrate jump listed under v1.9.1. Gate:
   `TestAuditHybridRateSwitch`.
+- v1.11.1 is a patch release with no public API change. Decoder: SILK and
+  hybrid setup is applied per constituent frame, the decode gain also applies
+  inside a mode-switch concealment, FEC after a trailing redundant CELT frame
+  no longer fails with `missing CELT decoder history`, the stereo prediction
+  ramp wraps to int16 as in libopus, and multistream and projection FEC check
+  their arguments in libopus's order. Encoder: the state that a stereo to mono
+  switch, a SILK rate or frame duration switch, `Reset` and DTX carry over
+  follows libopus. Kernels: edge values match the Go code on amd64 and ARM64,
+  and the frame pointer is preserved. `oggopus`: a nonzero initial granule no
+  longer shortens the pre-skip, comment headers up to 120 MB and OpusHead
+  version 0 are read, and streams that break the header or page rules of RFC
+  7845, or use a mapping family other than 0, 1, 2, 3 and 255, are rejected;
+  malformed R128 gain tags are rejected only when written. A decoder that has
+  used FEC keeps a second set of codec states.
+  Performance records are the 2026-12-31 and 2027-01-01 sections of
+  `docs/PERF_BASELINE.md`.
 - v1.11.0 is a minor release with no public API change: the ARM64 SILK encoder
   and decoder run many more NEON kernels. SILK-only encoding of real audio is
   1.33x to 1.47x as fast as v1.10.0 on Neoverse V2 and N1, and 1.06x to 1.08x

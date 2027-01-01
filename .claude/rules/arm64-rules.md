@@ -70,6 +70,9 @@ Use real hardware for speed. CI and the emulator already cover correctness.
   several rounds, rotate the order, and compare medians. Report the spread.
 - Compare output as well as speed. The same seeds must give the same packets
   and PCM on ARM64 and amd64.
+- A test that computes its input in Go must unfuse its own products as well, or
+  the two architectures get different input. `Decode24` overflow (beyond the
+  int32 range) differs between them by design, as in libopus.
 - The plain-C libopus used for packet comparison needs `-ffp-contract=off` and
   `--disable-float-approx`.
 - Record results in `docs/PERF_BASELINE.md` with the machine and the commits.

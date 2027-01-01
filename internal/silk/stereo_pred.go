@@ -71,11 +71,14 @@ func (s *stereoEncState) lrToMSInto(sc *stereoLRToMSScratch, left, right []int16
 	side := sc.side
 	// Convert to basic mid/side signals (x1[n-2], x2[n-2] for n >= 2; the
 	// two leading samples are replaced by the buffered state below).
-	for n := 2; n < frameLength+2; n++ {
-		sum := int32(left[n-2]) + int32(right[n-2])
-		diff := int32(left[n-2]) - int32(right[n-2])
-		mid[n] = int16(silkRShiftRound(int64(sum), 1))
-		side[n] = silkSAT16(silkRShiftRound(int64(diff), 1))
+	leftS, rightS := left[:frameLength], right[:frameLength]
+	midDst, sideDst := mid[2:frameLength+2], side[2:frameLength+2]
+	for i, l := range leftS {
+		l32, r32 := int32(l), int32(rightS[i])
+		sum := l32 + r32
+		diff := l32 - r32
+		midDst[i] = int16((sum >> 1) + (sum & 1))
+		sideDst[i] = silkSAT16((diff >> 1) + (diff & 1))
 	}
 	// Buffering
 	mid[0], mid[1] = s.sMid[0], s.sMid[1]
@@ -88,14 +91,17 @@ func (s *stereoEncState) lrToMSInto(sc *stereoLRToMSScratch, left, right []int16
 	sc.hpMid = growInt16Slice(sc.hpMid, frameLength)
 	sc.lpSide = growInt16Slice(sc.lpSide, frameLength)
 	sc.hpSide = growInt16Slice(sc.hpSide, frameLength)
-	lpMid, hpMid, lpSide, hpSide := sc.lpMid, sc.hpMid, sc.lpSide, sc.hpSide
+	lpMid, hpMid, lpSide, hpSide := sc.lpMid[:frameLength], sc.hpMid[:frameLength], sc.lpSide[:frameLength], sc.hpSide[:frameLength]
+	midS, sideS := mid[:frameLength+2], side[:frameLength+2]
 	for n := 0; n < frameLength; n++ {
-		sum := silkRShiftRound(int64(int32(mid[n])+int32(mid[n+2])+int32(mid[n+1])<<1), 2)
+		m1 := int32(midS[n+1])
+		sum := (((int32(midS[n]) + int32(midS[n+2]) + m1<<1) >> 1) + 1) >> 1
 		lpMid[n] = int16(sum)
-		hpMid[n] = int16(int32(mid[n+1]) - sum)
-		sum = silkRShiftRound(int64(int32(side[n])+int32(side[n+2])+int32(side[n+1])<<1), 2)
+		hpMid[n] = int16(m1 - sum)
+		s1 := int32(sideS[n+1])
+		sum = (((int32(sideS[n]) + int32(sideS[n+2]) + s1<<1) >> 1) + 1) >> 1
 		lpSide[n] = int16(sum)
-		hpSide[n] = int16(int32(side[n+1]) - sum)
+		hpSide[n] = int16(s1 - sum)
 	}
 
 	// Find energies and predictors

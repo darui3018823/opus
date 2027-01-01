@@ -15,15 +15,22 @@ const nsqReuseWays = 2
 type nsqReuse struct {
 	// on is set while encodeFrameLoop runs, which restores the state of the
 	// encoder before every iteration and changes only the gains, Lambda and
-	// the quantizer offset.
-	on    bool
-	saved [silkMaxNBSubframes - 1][nsqReuseWays]nsqCheckpoint
-	next  [silkMaxNBSubframes - 1]int
+	// the quantizer offset. saving is cleared on the final iteration when no
+	// further iteration can read new checkpoints.
+	on, saving bool
+	saved      [silkMaxNBSubframes - 1][nsqReuseWays]nsqCheckpoint
+	next       [silkMaxNBSubframes - 1]int
 
 	// haveInput is set once frameScratch.nsqX16 and shape are those of the
 	// frame. Only Lambda_Q10 in shape changes.
 	haveInput bool
 	shape     silkNoiseShapeAnalysis
+
+	// haveSLTP0 caches the subframe-0 rewhitened sLTP slice across rate-loop
+	// iterations (e.nsq.xq[:ltpMemLen] and aQ12 do not change between retries).
+	haveSLTP0  bool
+	sLTP0Start int
+	sLTP0      []int16
 }
 
 // nsqCheckpoint is the state after some subframes, and what they depended on.
@@ -50,7 +57,7 @@ func (e *Encoder) startNSQReuse() {
 		e.nsqReuse = new(nsqReuse)
 	}
 	r := e.nsqReuse
-	r.on, r.haveInput = true, false
+	r.on, r.saving, r.haveInput, r.haveSLTP0 = true, true, false, false
 	for sf := range r.saved {
 		for way := range r.saved[sf] {
 			r.saved[sf][way].valid = false
@@ -61,6 +68,7 @@ func (e *Encoder) startNSQReuse() {
 func (e *Encoder) stopNSQReuse() {
 	if e.nsqReuse != nil {
 		e.nsqReuse.on = false
+		e.nsqReuse.saving = false
 	}
 }
 
@@ -101,7 +109,7 @@ func (e *Encoder) resumeNSQ(gainsQ16 *[silkMaxNBSubframes]int32, lambdaQ10, offs
 // use for it.
 func (e *Encoder) saveNSQ(sf int, gainsQ16 *[silkMaxNBSubframes]int32, lambdaQ10, offsetQ10 int32, pulses []int16, sLTPQ15 []int32, voiced bool) *nsqCheckpoint {
 	r := e.nsqReuse
-	if r == nil || !r.on || sf >= e.nSubframes {
+	if r == nil || !r.on || !r.saving || sf >= e.nSubframes {
 		return nil
 	}
 	c := &r.saved[sf-1][r.next[sf-1]]

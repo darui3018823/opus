@@ -38,10 +38,22 @@ TEXT ·pvqPlaceNEON(SB), NOSPLIT, $704-48
 	VDUP  R6, V29.S4
 	MOVD  $4, R6
 	VDUP  R6, V30.S4
-	MOVD  $0x6f800000, R15
+	MOVD  $0x1f800000, R15
 
 pulse:
 	FADDS F2, F1, F5 // yy + 1
+
+	// The scalar step compares by cross-multiplication, which must neither
+	// overflow nor leave the normal range. That holds for yy + 1 in
+	// [2^-30, 2^30) and a best score in [2^-32, 2^31): the bins' y are pulse
+	// counts of at most 2^25, so every denominator is below 2^31 and every
+	// numerator below 2^62. Other values, and NaN, go to the scalar step.
+	FMOVS F5, R11
+	MOVW  $0x30800000, R12
+	SUBW  R12, R11, R11
+	MOVW  $0x1e000000, R12
+	CMPW  R12, R11
+	BHS   out
 	VDUP  V0.S[0], V3.S4
 	VDUP  V5.S[0], V4.S4
 	VEOR  V7.B16, V7.B16, V7.B16
@@ -77,8 +89,9 @@ score:
 	VUMAXV  V7.S4, V7
 	VMOV    V7.S[0], R11
 
-	// Only an ordinary best score (2^-95 up to infinity, exclusive) counts.
-	SUBW $0x10000000, R11, R12
+	// Only a best score in [2^-32, 2^31) counts; see above.
+	MOVW $0x2f800000, R12
+	SUBW R12, R11, R12
 	CMPW R15, R12
 	BHS  out
 	ANDW $0xffffff00, R11, R12

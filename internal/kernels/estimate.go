@@ -44,3 +44,27 @@ func StereoAbsEstimate(l, r []float32) (lr, ms float32) {
 	}
 	return sums[0] + (a + b), sums[1] + (c + d)
 }
+
+// EnergyEstimates returns about the energies of x and y, or with midSide
+// those of x+y and x-y.
+func EnergyEstimates(x, y []float32, midSide bool) (a, b float32) {
+	y = y[:len(x)]
+	var sums [2]float32
+	done := energyEstimatesArch(x, y, midSide, &sums)
+	x, y = x[done:], y[done:]
+	if midSide {
+		for i, u := range x {
+			v := y[i]
+			m, s := u+v, u-v
+			a += float32(m * m)
+			b += float32(s * s)
+		}
+	} else {
+		for i, u := range x {
+			v := y[i]
+			a += float32(u * u)
+			b += float32(v * v)
+		}
+	}
+	return sums[0] + a, sums[1] + b
+}

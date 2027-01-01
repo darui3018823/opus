@@ -1,6 +1,7 @@
 package kernels
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 )
@@ -58,6 +59,33 @@ func TestTonalBinsMatchGeneric(t *testing.T) {
 			b.Tonal[239] = float32(b.Scaled[239] * pick(0 > b.Tonality[239], 0, b.Tonality[239]))
 			sameTonalBins(t, "energy", trial, &a, &b)
 		}
+	})
+}
+
+func TestTonalPhaseLargeAngleAndSpecials(t *testing.T) {
+	withPaths(t, func(t *testing.T) {
+		vals := []float32{
+			0, float32(math.Copysign(0, -1)),
+			0.5, -0.5, 1.5, -1.5, 2.5, -2.5,
+			1e6, -1e6, 3e9, -3e9, 1e20, -1e20,
+			float32(math.Inf(1)), float32(math.Inf(-1)), float32(math.NaN()),
+			math.Float32frombits(1), math.Float32frombits(0x80000001),
+		}
+		var a, b TonalBins
+		var re, im [480]float32
+		for i := range re {
+			re[i] = float32(i%7-3) * 0.5
+			im[i] = float32(i%5-2) * 0.25
+		}
+		for i := 1; i <= tonalLast; i++ {
+			a.Angle[i] = vals[i%len(vals)]
+			a.DAngle[i] = vals[(i*3)%len(vals)]
+			a.D2Angle[i] = vals[(i*5)%len(vals)]
+		}
+		b = a
+		TonalPhase(&a, &re, &im)
+		tonalPhaseGeneric(&b, &re, &im)
+		sameTonalBins(t, "phase-specials", 0, &a, &b)
 	})
 }
 

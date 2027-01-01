@@ -505,25 +505,27 @@ type thetaLeaf struct {
 	index     uint32
 }
 
+// The coefficients of celt_atan_norm.
+const (
+	atanA03 = float32(-3.3331659436225891113281250000e-01)
+	atanA05 = float32(1.99627041816711425781250000000e-01)
+	atanA07 = float32(-1.3976582884788513183593750000e-01)
+	atanA09 = float32(9.79423448443412780761718750000e-02)
+	atanA11 = float32(-5.7773590087890625000000000000e-02)
+	atanA13 = float32(2.30401363223791122436523437500e-02)
+	atanA15 = float32(-4.3554059229791164398193359375e-03)
+)
+
 // celtAtanNorm is libopus celt_atan_norm (float build): a Remez
 // approximation of 2/pi*atan(x) for x in [0, 1], evaluated in float32.
 func celtAtanNorm(x float32) float32 {
-	const (
-		a03 = float32(-3.3331659436225891113281250000e-01)
-		a05 = float32(1.99627041816711425781250000000e-01)
-		a07 = float32(-1.3976582884788513183593750000e-01)
-		a09 = float32(9.79423448443412780761718750000e-02)
-		a11 = float32(-5.7773590087890625000000000000e-02)
-		a13 = float32(2.30401363223791122436523437500e-02)
-		a15 = float32(-4.3554059229791164398193359375e-03)
-	)
 	xSq := x * x
-	p := a13 + float32(xSq*a15)
-	p = a11 + float32(xSq*p)
-	p = a09 + float32(xSq*p)
-	p = a07 + float32(xSq*p)
-	p = a05 + float32(xSq*p)
-	p = a03 + float32(xSq*p)
+	p := atanA13 + float32(xSq*atanA15)
+	p = atanA11 + float32(xSq*p)
+	p = atanA09 + float32(xSq*p)
+	p = atanA07 + float32(xSq*p)
+	p = atanA05 + float32(xSq*p)
+	p = atanA03 + float32(xSq*p)
 	return float32(float32(0.636619772367581) * (x + float32(x*xSq*p)))
 }
 
@@ -544,9 +546,48 @@ func celtAtan2pNorm(y, x float32) float32 {
 // value shifted down by 16). For a mono split (stereo=false) X and Y are
 // the two halves; for a stereo band they are the L/R channels.
 func stereoIthetaF(X, Y []float32, stereo bool, n int) int {
+	X, Y = X[:n], Y[:n]
+	q30, ok := estimateItheta(X, Y, stereo)
+	if tolerance := ithetaTolerance(n); ok && (q30-tolerance)>>16 == (q30+tolerance)>>16 {
+		return int(q30 >> 16)
+	}
+	return int(exactItheta(X, Y, stereo) >> 16)
+}
+
+// ithetaTolerance is more than estimateItheta and exactItheta differ by.
+//
+// The sums have positive terms, so the orders of addition change one by less
+// than n*2^-23 of itself, and the angle by less than 2^30/(2*pi) of the
+// change in the logarithm of the energies' ratio: 41*n. The roundings of the
+// other operations make a few 2^-24 of the range each, 64 in Q30.
+func ithetaTolerance(n int) int32 { return int32(41*n + 1536) }
+
+// estimateItheta is exactItheta with the additions, and the operations
+// after them, in an order that needs less waiting. ok is false for energies
+// near celtAtan2pNorm's threshold and for those that are not finite.
+func estimateItheta(X, Y []float32, stereo bool) (q30 int32, ok bool) {
+	Emid, Eside := kernels.EnergyEstimates(X, Y, stereo)
+	lo, hi := min(Emid, Eside), max(Emid, Eside)
+	if !(hi > 1e-12 && hi < 1e30) {
+		return 0, false
+	}
+	xSq := lo / hi
+	x := float32(math.Sqrt(float64(xSq)))
+	x4 := xSq * xSq
+	p := (atanA03 + float32(xSq*atanA05)) + float32(x4*(atanA07+float32(xSq*atanA09))) +
+		float32(float32(x4*x4)*((atanA11+float32(xSq*atanA13))+float32(x4*atanA15)))
+	q30 = int32(float32(float32((1<<30)*0.636619772367581)*x) * (1 + float32(xSq*p)))
+	if Eside >= Emid {
+		q30 = 1<<30 - q30
+	}
+	return q30, true
+}
+
+// exactItheta is stereo_itheta's Q30 angle.
+func exactItheta(X, Y []float32, stereo bool) int32 {
 	var Emid, Eside float32
+	Y = Y[:len(X)]
 	if stereo {
-		X, Y = X[:n], Y[:n]
 		for i, x := range X {
 			y := Y[i]
 			m := float32(x + y)
@@ -556,7 +597,6 @@ func stereoIthetaF(X, Y []float32, stereo bool, n int) int {
 		}
 	} else {
 		// Side by side: every addition of a sum waits for the one before.
-		X, Y = X[:n], Y[:n]
 		for i, x := range X {
 			y := Y[i]
 			Emid += float32(x * x)
@@ -565,8 +605,7 @@ func stereoIthetaF(X, Y []float32, stereo bool, n int) int {
 	}
 	mid := float32(math.Sqrt(float64(Emid)))
 	side := float32(math.Sqrt(float64(Eside)))
-	ithetaQ30 := int32(math.Floor(float64(float32(0.5) + float32(float32(65536.0*16384)*celtAtan2pNorm(side, mid)))))
-	return int(ithetaQ30 >> 16)
+	return int32(math.Floor(float64(float32(0.5) + float32(float32(65536.0*16384)*celtAtan2pNorm(side, mid)))))
 }
 
 // intensityStereo collapses Y into X using the band's stereo energy ratio
@@ -1340,8 +1379,13 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 	if qs == nil {
 		qs = new(quantAllBandsScratch)
 	}
-	norm := zeroedFloat32(&qs.norm, C*normLen)
-	scratch := zeroedFloat32(&qs.scratch, M*int(eBands[nbEBands]))
+	// Only a reconstruction is folded from, so without the RDO there is
+	// neither a fold spectrum nor a use for the collapse masks.
+	var norm, scratch []float32
+	if thetaRdo {
+		norm = zeroedFloat32(&qs.norm, C*normLen)
+		scratch = zeroedFloat32(&qs.scratch, M*int(eBands[nbEBands]))
+	}
 
 	ctx := &bandCtx{
 		i:          start,
@@ -1392,7 +1436,7 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 		if (M*int(eBands[i])-N >= normOffset || i == start+1) && (updateLowband || lowbandOffset == 0) {
 			lowbandOffset = i
 		}
-		if i == start+1 {
+		if i == start+1 && thetaRdo {
 			specialHybridFolding(norm, normSecond(norm, normLen), start, M, dualStereo, normOffset)
 		}
 
@@ -1409,7 +1453,7 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 
 		effectiveLowband := -1
 		var xcm, ycm uint
-		if lowbandOffset != 0 && (spread != spreadAggressive || B > 1 || ctx.tfChange < 0) {
+		if ctx.resynth && lowbandOffset != 0 && (spread != spreadAggressive || B > 1 || ctx.tfChange < 0) {
 			effectiveLowband = M*int(eBands[lowbandOffset]) - normOffset - N
 			if effectiveLowband < 0 {
 				effectiveLowband = 0
@@ -1439,10 +1483,6 @@ func quantAllBandsImpl(enc *entcode.Encoder, bandE []float64,
 
 		if dualStereo && i == intensity {
 			dualStereo = false
-			lim := M*int(eBands[i]) - normOffset
-			for j := 0; j < lim; j++ {
-				norm[j] = float32(float32(0.5) * (float32(norm[j]) + float32(norm[normLen+j])))
-			}
 		}
 
 		if dualStereo {

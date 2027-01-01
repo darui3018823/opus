@@ -99,7 +99,9 @@ new drift. Also confirm that:
 
 - `TestOfficialVectors` actually ran with all 12 RFC 8251 vectors rather than
   skipping because local vector data was absent;
-- the four public examples ran;
+- all five public examples ran (`ExampleInspectPacket`, `ExampleEncoder_Encode`,
+  `ExampleDecoder_Decode`, `ExampleMultistreamEncoder_Encode`, and
+  `ExampleWriter` in `oggopus`);
 - repository-relative README and documentation links resolve;
 - every required hosted CI job is green on the exact candidate commit,
   including the six native OS/architecture cells and Ubuntu `opusref` job;

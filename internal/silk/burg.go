@@ -33,6 +33,14 @@ func silkBurgModifiedF32(xs []float32, minInvGain float64, subfrLength, nbSubfr,
 
 // silkBurgModifiedF32Into is silkBurgModifiedF32 writing coefficients into dst.
 func silkBurgModifiedF32Into(A []float64, xs []float32, minInvGain float64, subfrLength, nbSubfr, order int) ([]float64, float64) {
+	return silkBurgModifiedF32Core(A, xs, minInvGain, subfrLength, nbSubfr, order, nil, nil)
+}
+
+// silkBurgModifiedF32Core runs silkBurgModifiedF32Into while optionally saving
+// the second-half (subframes 2..3) autocorrelation lag sums into saveSecondHalf
+// (when nbSubfr == 4) or reusing them from precomputedCorr (when nbSubfr == 2)
+// in bit-identical floating-point addition order.
+func silkBurgModifiedF32Core(A []float64, xs []float32, minInvGain float64, subfrLength, nbSubfr, order int, saveSecondHalf, precomputedCorr []float64) ([]float64, float64) {
 	D := order
 	A = A[:D]
 	var b kernels.Burg
@@ -42,13 +50,22 @@ func silkBurgModifiedF32Into(A []float64, xs []float32, minInvGain float64, subf
 
 	// Compute autocorrelations, added over subframes.
 	C0 := silkEnergyF32(xs[:nbSubfr*subfrLength])
-	var corrArr [kernels.BurgOrder]float64
-	corr := corrArr[:D]
-	for s := 0; s < nbSubfr; s++ {
-		xp := xs[s*subfrLength:]
-		silkAutocorrLagsF32(xp[:subfrLength], 1, corr)
-		for n, v := range corr {
-			CFirstRow[n] += v
+	if precomputedCorr != nil {
+		copy(CFirstRow, precomputedCorr[:D])
+	} else {
+		var corrArr [kernels.BurgOrder]float64
+		corr := corrArr[:D]
+		for s := 0; s < nbSubfr; s++ {
+			xp := xs[s*subfrLength:]
+			silkAutocorrLagsF32(xp[:subfrLength], 1, corr)
+			for n, v := range corr {
+				CFirstRow[n] += v
+			}
+			if saveSecondHalf != nil && s >= 2 {
+				for n, v := range corr {
+					saveSecondHalf[n] += v
+				}
+			}
 		}
 	}
 	copy(CLastRow, CFirstRow)

@@ -66,7 +66,7 @@ We appreciate code contributions! Please follow these steps:
      go test -race ./...
      ```
 6. **Commit Your Changes:** Strictly follow [Conventional Commits](https://www.conventionalcommits.org/) with an explicit prefix (e.g. `<type>(<scope>): <subject>` or `<type>: <subject>`).
-   - **Prefix is mandatory**: Commits without a recognized type prefix are strictly forbidden and will be rejected by the repository's Git hooks.
+   - **Prefix is mandatory**: Commits without a recognized type prefix are strictly forbidden. The maintainer's checkout rejects them with a `commit-msg` hook; the hook is not part of a clone.
    - **Allowed prefixes**: `feat`, `fix`, `test`, `docs`, `refactor`, `perf`, `build`, `ci`, `chore`, `style`, `revert`.
    - **Common scopes**: `celt`, `silk`, `dsp`, `packet`, `api`, `decoder`, `encoder`, `opusref`, etc.
    - See `.claude/rules/commit-rules.md` for full requirements and scope mappings.

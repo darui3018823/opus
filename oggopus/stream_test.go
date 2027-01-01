@@ -414,3 +414,108 @@ func TestOggOpusProjectionFamily3RoundTrip(t *testing.T) {
 		t.Fatalf("decoded %d packets, want %d", n, packets)
 	}
 }
+
+func TestOggOpusReaderAcceptsCommentHeaderOverPacketLimit(t *testing.T) {
+	comment := "COMMENT=" + string(bytes.Repeat([]byte{'x'}, MaxPacketSize))
+	tags := Tags{Vendor: "large", Comments: []string{comment}}
+	var stream bytes.Buffer
+	writer, err := NewWriter(&stream, 123, Head{Version: 1, Channels: 1}, tags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.WritePacket([]byte{0xf8, 0xff, 0xfe}, PacketWriteOptions{GranulePosition: 960, EOS: true}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := NewReader(bytes.NewReader(stream.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.Tags.Comments) != 1 || reader.Tags.Comments[0] != comment {
+		t.Fatalf("large comment header was not preserved")
+	}
+	if _, err := reader.NextPacket(); err != nil {
+		t.Fatalf("audio after large comment header: %v", err)
+	}
+}
+
+func TestOggOpusReaderRejectsHeadersWithTrailingPacketData(t *testing.T) {
+	head, err := (Head{Version: 1, Channels: 1}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, err := (Tags{Vendor: "test"}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePages := func(pages ...Page) []byte {
+		t.Helper()
+		var stream bytes.Buffer
+		for _, page := range pages {
+			if err := WritePage(&stream, page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return stream.Bytes()
+	}
+
+	headWithTail := writePages(Page{
+		Version:         StreamVersion,
+		HeaderType:      HeaderBOS,
+		GranulePosition: 0,
+		Serial:          17,
+		Sequence:        0,
+		Segments:        []byte{byte(len(head)), 255},
+		Data:            append(append([]byte(nil), head...), make([]byte, 255)...),
+	})
+	if _, err := NewReader(bytes.NewReader(headWithTail)); !errors.Is(err, ErrInvalidOpusStream) {
+		t.Fatalf("OpusHead with trailing packet prefix: %v, want ErrInvalidOpusStream", err)
+	}
+
+	tagsWithTail := writePages(
+		Page{
+			Version:         StreamVersion,
+			HeaderType:      HeaderBOS,
+			GranulePosition: 0,
+			Serial:          18,
+			Sequence:        0,
+			Segments:        []byte{byte(len(head))},
+			Data:            head,
+		},
+		Page{
+			Version:         StreamVersion,
+			GranulePosition: 0,
+			Serial:          18,
+			Sequence:        1,
+			Segments:        []byte{byte(len(tags)), 255},
+			Data:            append(append([]byte(nil), tags...), make([]byte, 255)...),
+		},
+	)
+	if _, err := NewReader(bytes.NewReader(tagsWithTail)); !errors.Is(err, ErrInvalidOpusStream) {
+		t.Fatalf("OpusTags with trailing packet prefix: %v, want ErrInvalidOpusStream", err)
+	}
+}
+
+func TestOggOpusReaderRejectsCommentNotOnSecondPage(t *testing.T) {
+	head, err := (Head{Version: 1, Channels: 1}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, err := (Tags{Vendor: "test"}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := []Page{
+		{Version: StreamVersion, HeaderType: HeaderBOS, GranulePosition: 0, Serial: 19, Sequence: 0, Segments: []byte{byte(len(head))}, Data: head},
+		{Version: StreamVersion, GranulePosition: -1, Serial: 19, Sequence: 1},
+		{Version: StreamVersion, GranulePosition: 0, Serial: 19, Sequence: 2, Segments: []byte{byte(len(tags))}, Data: tags},
+	}
+	var stream bytes.Buffer
+	for _, page := range pages {
+		if err := WritePage(&stream, page); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := NewReader(bytes.NewReader(stream.Bytes())); !errors.Is(err, ErrInvalidOpusStream) {
+		t.Fatalf("comment on page 2 error = %v, want ErrInvalidOpusStream", err)
+	}
+}

@@ -44,25 +44,25 @@ func f32(x float64) float64 { return float64(float32(x)) }
 // the lagged float32 residual starting at base (silk_corrMatrix_FLP,
 // Order=ltpOrder). The running updates multiply and subtract in float before
 // joining the double accumulator, exactly as the C expression evaluates.
-func corrMatrixLTP32(res []float32, base, length int) [ltpOrder * ltpOrder]float64 {
-	var XX [ltpOrder * ltpOrder]float64
-	sq := func(a, b float32) float64 { return float64(a * b) }
+func corrMatrixLTP32(res []float32, base, length int) [ltpOrder * ltpOrder]float32 {
+	var XX [ltpOrder * ltpOrder]float32
 	p1 := base + ltpOrder - 1
 	energy := silkEnergyF32(res[p1 : p1+length])
-	XX[0] = f32(energy)
+	XX[0] = float32(energy)
 	for j := 1; j < ltpOrder; j++ {
-		energy += f32(sq(res[p1-j], res[p1-j]) - sq(res[p1+length-j], res[p1+length-j]))
-		XX[j*ltpOrder+j] = f32(energy)
+		a, b := res[p1-j], res[p1+length-j]
+		energy += float64(float32(a*a) - float32(b*b))
+		XX[j*ltpOrder+j] = float32(energy)
 	}
 	p2 := base + ltpOrder - 2
 	for lag := 1; lag < ltpOrder; lag++ {
 		energy = silkInnerProductF32(res[p1:], res[p2:], length)
-		XX[lag*ltpOrder+0] = f32(energy)
-		XX[0*ltpOrder+lag] = f32(energy)
+		XX[lag*ltpOrder+0] = float32(energy)
+		XX[0*ltpOrder+lag] = float32(energy)
 		for j := 1; j < ltpOrder-lag; j++ {
-			energy += f32(sq(res[p1-j], res[p2-j]) - sq(res[p1+length-j], res[p2+length-j]))
-			XX[(lag+j)*ltpOrder+j] = f32(energy)
-			XX[j*ltpOrder+(lag+j)] = f32(energy)
+			energy += float64(float32(res[p1-j]*res[p2-j]) - float32(res[p1+length-j]*res[p2+length-j]))
+			XX[(lag+j)*ltpOrder+j] = float32(energy)
+			XX[j*ltpOrder+(lag+j)] = float32(energy)
 		}
 		p2--
 	}
@@ -71,11 +71,11 @@ func corrMatrixLTP32(res []float32, base, length int) [ltpOrder * ltpOrder]float
 
 // corrVectorLTP32 builds the X'*target correlation vector
 // (silk_corrVector_FLP) on the float32 residual.
-func corrVectorLTP32(res []float32, base, target, length int) [ltpOrder]float64 {
-	var xX [ltpOrder]float64
+func corrVectorLTP32(res []float32, base, target, length int) [ltpOrder]float32 {
+	var xX [ltpOrder]float32
 	p1 := base + ltpOrder - 1
 	for lag := 0; lag < ltpOrder; lag++ {
-		xX[lag] = f32(silkInnerProductF32(res[p1:], res[target:], length))
+		xX[lag] = float32(silkInnerProductF32(res[p1:], res[target:], length))
 		p1--
 	}
 	return xX
@@ -96,9 +96,6 @@ func silkFindLTPFLP(res []float64, frameStart int, lags []int, subfrLen, nbSubfr
 }
 
 func silkFindLTPFLPInto(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float64, res []float64, frameStart int, lags []int, subfrLen, nbSubfr int) ([][ltpOrder * ltpOrder]float64, [][ltpOrder]float64) {
-	XX = XX[:nbSubfr]
-	xX = xX[:nbSubfr]
-	const ltpCorrInvMaxHalf = float64(float32(ltpCorrInvMax) * 0.5)
 	// The residual is read as silk_float many times over; round it once.
 	var resBuf [lpcAnalysisF32Max]float32
 	var res32 []float32
@@ -110,26 +107,31 @@ func silkFindLTPFLPInto(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float6
 	for i, v := range res {
 		res32[i] = float32(v)
 	}
+	return silkFindLTPF32Into(XX, xX, res32, frameStart, lags, subfrLen, nbSubfr)
+}
+
+func silkFindLTPF32Into(XX [][ltpOrder * ltpOrder]float64, xX [][ltpOrder]float64, res32 []float32, frameStart int, lags []int, subfrLen, nbSubfr int) ([][ltpOrder * ltpOrder]float64, [][ltpOrder]float64) {
+	XX = XX[:nbSubfr]
+	xX = xX[:nbSubfr]
+	const ltpCorrInvMaxHalf = float32(ltpCorrInvMax) * 0.5
 	for k := 0; k < nbSubfr; k++ {
 		rPtr := frameStart + k*subfrLen
 		lagBase := rPtr - (lags[k] + ltpOrder/2)
 		m := corrMatrixLTP32(res32, lagBase, subfrLen)
 		v := corrVectorLTP32(res32, lagBase, rPtr, subfrLen)
-		xx := f32(silkEnergyF32(res32[rPtr : rPtr+subfrLen+ltpOrder]))
-		floor := f32(f32(ltpCorrInvMaxHalf*f32(m[0]+m[ltpOrder*ltpOrder-1])) + 1.0)
+		xx := float32(silkEnergyF32(res32[rPtr : rPtr+subfrLen+ltpOrder]))
+		floor := float32(ltpCorrInvMaxHalf*(m[0]+m[ltpOrder*ltpOrder-1])) + 1.0
 		denom := xx
 		if floor > denom {
 			denom = floor
 		}
-		temp := f32(1.0 / denom)
-		for i := range m {
-			m[i] = f32(m[i] * temp)
+		temp := float32(1.0) / denom
+		for i, val := range m {
+			XX[k][i] = float64(val * temp)
 		}
-		for i := range v {
-			v[i] = f32(v[i] * temp)
+		for i, val := range v {
+			xX[k][i] = float64(val * temp)
 		}
-		XX[k] = m
-		xX[k] = v
 	}
 	return XX, xX
 }
@@ -304,17 +306,17 @@ func (e *Encoder) selectLTPGainsVQWithGain(signal []float64, lpcQ12 []int16, pit
 	// state restores inside the rate-control loop cannot lose it.
 	if e.curLTP == nil {
 		subfrLen := e.frameSize / e.nSubframes
-		var res []float64
-		frameStart := 0
-		if len(e.pitchResidual) >= len(e.pitchHist)+e.frameSize+ltpOrder {
-			res = e.pitchResidual
-			frameStart = len(e.pitchHist)
-		} else {
-			res, frameStart = e.lpcResidualInt16Domain(signal, lpcQ12)
-		}
 		r := &e.curLTPBuf
 		r.sumLogGainIn = e.ltpSumLogGainQ7
-		r.XX, r.xX = silkFindLTPFLPInto(r.xxBuf[:], r.xXBuf[:], res, frameStart, pitchLags, subfrLen, e.nSubframes)
+		ltpMem := e.ltpMemLength()
+		if len(e.pitchResidual32) >= ltpMem+e.frameSize+ltpOrder {
+			r.XX, r.xX = silkFindLTPF32Into(r.xxBuf[:], r.xXBuf[:], e.pitchResidual32, ltpMem, pitchLags, subfrLen, e.nSubframes)
+		} else if len(e.pitchResidual) >= len(e.pitchHist)+e.frameSize+ltpOrder {
+			r.XX, r.xX = silkFindLTPFLPInto(r.xxBuf[:], r.xXBuf[:], e.pitchResidual, len(e.pitchHist), pitchLags, subfrLen, e.nSubframes)
+		} else {
+			res, frameStart := e.lpcResidualInt16Domain(signal, lpcQ12)
+			r.XX, r.xX = silkFindLTPFLPInto(r.xxBuf[:], r.xXBuf[:], res, frameStart, pitchLags, subfrLen, e.nSubframes)
+		}
 		r.perIdx, r.gainIndices, r.sumLogGainQ7, r.predGainDB = silkQuantLTPGainsInto(r.gainIdxBuf[:], r.XX, r.xX, subfrLen, e.nSubframes, e.ltpSumLogGainQ7)
 		r.ltpCoeffsQ14 = ltpCoeffsForPerSubframeInto(r.coeffsBuf[:], r.perIdx, r.gainIndices)
 		e.curLTP = r

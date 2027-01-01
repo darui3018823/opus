@@ -14,8 +14,20 @@ import (
 	opus "github.com/darui3018823/opus"
 )
 
+func findRepoAsset(rel ...string) string {
+	base := filepath.Join("..", "..", "..")
+	for range 5 {
+		p := filepath.Join(append([]string{base}, rel...)...)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+		base = filepath.Join(base, "..")
+	}
+	return filepath.Join(append([]string{"..", "..", ".."}, rel...)...)
+}
+
 func oraclePath() string {
-	return filepath.Join("..", "..", "..", ".oracle", "opusdecaudit", "dec_oracle.exe")
+	return findRepoAsset(".oracle", "opusdecaudit", "dec_oracle.exe")
 }
 
 const (

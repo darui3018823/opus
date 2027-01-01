@@ -21,6 +21,8 @@ rule applicable to the work before starting:
 - `.claude/rules/documentation-rules.md` — status authority, classification,
   naming, tracking, and lifecycle of documents under `.claude/`.
 - `.claude/rules/commit-rules.md` — strict Conventional Commits prefix enforcement.
+- `.claude/rules/arm64-rules.md` — ARM64 checks before a push, and renting
+  machines for speed measurement.
 - `.claude/rules/webhook-rules.md` — local notification integration. This file
   and its local configuration are intentionally ignored; consult them only when
   sending a notification.

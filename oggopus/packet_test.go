@@ -311,3 +311,102 @@ func TestPacketWriterCloseAfterContinuedFlushDoesNotSetContinued(t *testing.T) {
 		t.Fatalf("read %d packets, want %d", count, MaxSegments)
 	}
 }
+
+func TestPacketReaderRejectsInvalidPageStructure(t *testing.T) {
+	first := Page{
+		Version:         StreamVersion,
+		GranulePosition: -1,
+		Serial:          31,
+		Sequence:        0,
+		Segments:        []byte{255},
+		Data:            bytes.Repeat([]byte{1}, 255),
+	}
+	second := Page{
+		Version:         StreamVersion,
+		HeaderType:      HeaderContinued,
+		GranulePosition: 960,
+		Serial:          31,
+		Sequence:        1,
+		Segments:        []byte{3},
+		Data:            []byte{0xf8, 0xff, 0xfe},
+	}
+	encode := func(pages ...Page) []byte {
+		t.Helper()
+		var out bytes.Buffer
+		for _, page := range pages {
+			if err := WritePage(&out, page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return out.Bytes()
+	}
+
+	badGranule := first
+	badGranule.GranulePosition = 0
+	if _, err := NewPacketReader(bytes.NewReader(encode(badGranule, second))).Next(); err != nil {
+		t.Fatalf("granule on page without completion: %v", err)
+	}
+	if _, err := NewPacketReader(bytes.NewReader(encode(first, second))).Next(); err != nil {
+		t.Fatalf("valid spanning packet: %v", err)
+	}
+
+	badBOS := second
+	badBOS.HeaderType = HeaderContinued | HeaderBOS
+	if _, err := NewPacketReader(bytes.NewReader(encode(first, badBOS))).Next(); !errors.Is(err, ErrInvalidHeaderType) {
+		t.Fatalf("BOS on later page: %v, want ErrInvalidHeaderType", err)
+	}
+
+	continuedBOS := first
+	continuedBOS.HeaderType = HeaderBOS | HeaderContinued
+	if _, err := NewPacketReader(bytes.NewReader(encode(continuedBOS, second))).Next(); !errors.Is(err, ErrInvalidHeaderType) {
+		t.Fatalf("continued BOS page: %v, want ErrInvalidHeaderType", err)
+	}
+}
+
+func TestReaderAcceptsPageWithoutCompletionWithGranule(t *testing.T) {
+	head, err := (Head{Version: 1, Channels: 1}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, err := (Tags{Vendor: "test"}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := []Page{
+		{Version: StreamVersion, HeaderType: HeaderBOS, GranulePosition: 0, Serial: 41, Sequence: 0, Segments: []byte{byte(len(head))}, Data: head},
+		{Version: StreamVersion, GranulePosition: 0, Serial: 41, Sequence: 1, Segments: []byte{byte(len(tags))}, Data: tags},
+		{Version: StreamVersion, GranulePosition: 0, Serial: 41, Sequence: 2, Segments: []byte{255}, Data: bytes.Repeat([]byte{0xf8}, 255)},
+		{Version: StreamVersion, HeaderType: HeaderContinued | HeaderEOS, GranulePosition: 960, Serial: 41, Sequence: 3, Segments: []byte{3}, Data: []byte{0xf8, 0xff, 0xfe}},
+	}
+	var stream bytes.Buffer
+	for _, page := range pages {
+		if err := WritePage(&stream, page); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := NewReader(bytes.NewReader(stream.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.NextPacket(); err != nil {
+		t.Fatalf("audio page with an unused granule: %v", err)
+	}
+}
+
+func TestPacketReaderRejectsCompletedPacketWithMissingGranule(t *testing.T) {
+	page := Page{
+		Version:         StreamVersion,
+		GranulePosition: -1,
+		Serial:          33,
+		Sequence:        0,
+		Segments:        []byte{3},
+		Data:            []byte{0xf8, 0xff, 0xfe},
+	}
+	var stream bytes.Buffer
+	if err := WritePage(&stream, page); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPacketReader(bytes.NewReader(stream.Bytes())).Next(); !errors.Is(err, ErrInvalidGranule) {
+		t.Fatalf("completed packet with granule -1 error = %v, want ErrInvalidGranule", err)
+	}
+}

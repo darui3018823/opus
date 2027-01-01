@@ -21,9 +21,9 @@ encoder (`ModePolicyLibopus`, the default), and its packets (2.5 to 120 ms)
 are byte-identical to libopus's plain-C float build in the tested
 configurations (automatic mode, mode transitions, 8–48 kHz input, CBR and
 VBR, in-band FEC, and DTX). `SetModePolicy(ModePolicyLegacy)` restores the
-decisions of earlier releases. The residual differences found by the libopus
-parity audit (for example long noise concealment and rare encoder
-float-rounding cases) are listed in the implementation snapshot.
+decisions of earlier releases. The differences that the libopus parity audit
+found are fixed as of v1.11.0; the API behaviour that differs on purpose is
+listed in the implementation snapshot.
 The authoritative implementation snapshot is
 [docs/CURRENT_IMPLEMENTATION.md](docs/CURRENT_IMPLEMENTATION.md).
 
@@ -98,11 +98,11 @@ and [Ogg Opus package documentation](https://pkg.go.dev/github.com/darui3018823/
 | Sample rates | 8, 12, 16, 24, and 48 kHz |
 | Single-stream channels | Mono and stereo |
 | PCM APIs | Interleaved int16, signed 24-bit-in-int32, float32, and float64 |
-| Encoder packet durations | CELT 2.5/5/10 ms; exact 20 ms multiples through 120 ms |
+| Encoder packet durations | 2.5 and 5 ms (CELT); 10 ms (all modes; CELT only under `ModePolicyLegacy`); exact 20 ms multiples through 120 ms |
 | Decoder packet durations | Valid Opus packets up to 120 ms |
-| Coding modes | CELT encode/decode; voice-oriented SILK-only and hybrid encode; SILK/hybrid decode |
+| Coding modes | CELT, SILK-only, and hybrid encode and decode; automatic selection as in libopus |
 | Loss handling | Explicit-duration CELT/SILK/hybrid PLC and SILK LBRR in-band FEC in int16, signed 24-bit-in-int32, float32, and float64 |
-| Multistream/surround | RFC self-delimited framing; families 0, 1 (through 7.1), and 255; matching PLC/FEC PCM variants |
+| Multistream/surround | RFC self-delimited framing; families 0, 1 (through 7.1), 2, and 255; matching PLC/FEC PCM variants |
 | Projection/Ambisonics | RFC 8486 families 2 and 3; predefined first- through fifth-order family-3 matrices |
 | Packet tools | Validated inspection, repacketizing, padding, soft clipping, LBRR detection, extensions |
 | Ogg Opus | CRC/lacing, headers/tags (mapping families 0-3 and 255), timing trims, chained reading, per-link seek, validated single-link writing |
@@ -196,7 +196,10 @@ v1.9.1 in the recorded amd64 benchmarks, faster than a SIMD build of libopus
 stream moves from SILK-only to hybrid at another rate. v1.11.0 encodes
 SILK-only speech 1.3x to 1.5x as fast as v1.10.0 on two ARM64 machines, fixes
 the last known differences from plain-C libopus, and fixes several Ogg Opus
-reading, writing and seeking bugs. These are regression fixtures and local measurements,
+reading, writing and seeking bugs. v1.11.1 fixes decoder differences from
+libopus after losses, damaged packets and mode changes, rare encoder
+differences and the Ogg Opus pre-skip after a seek, and encodes real audio 2%
+to 8% faster than v1.11.0 on two ARM64 machines. These are regression fixtures and local measurements,
 not universal quality or performance guarantees; see
 [the real-corpus scoreboard](docs/REAL_CORPUS_SCOREBOARD.md) and
 [the performance baseline](docs/PERF_BASELINE.md) for conditions and values.
@@ -225,12 +228,15 @@ go test -run='^$' -fuzz='^FuzzOggOpusReaderWriter$' -fuzztime=60s ./oggopus
 
 ## Current limitations
 
-- `ModePolicyLibopus` (the default) reproduces libopus for single-stream
-  packets of every duration and for the multistream, surround (mapping
-  families 0, 1 and 255), and projection / Ambisonics (families 2 and 3)
-  encoders. `ModePolicyLegacy`, the Go encoder's earlier decisions, differs
-  from libopus: below about 40 kbit/s it codes speech at 8 kHz and tonal
-  music down to 4 kHz audio bandwidth.
+- `ModePolicyLibopus` (the default) follows libopus's automatic decisions for
+  single-stream packets of every duration and for the multistream, surround
+  (mapping families 0, 1 and 255), and projection / Ambisonics (families 2 and
+  3) encoders. Tested configurations are byte-identical to libopus 1.6.1; the
+  API behaviour that differs on purpose is listed in
+  [the implementation snapshot](docs/CURRENT_IMPLEMENTATION.md).
+  `ModePolicyLegacy`, the Go encoder's earlier decisions, differs from
+  libopus: below about 40 kbit/s it codes speech at 8 kHz and tonal music down
+  to 4 kHz audio bandwidth.
 - Byte identity is measured against libopus built without SIMD kernels; a
   libopus linked with SIMD kernels sums floats in a different order, so its
   CELT output differs.
@@ -256,8 +262,9 @@ go test -run='^$' -bench '^BenchmarkPerf/' -benchmem .
 
 Normal CI runs native tests on Linux, macOS, and Windows for both amd64 and
 arm64. The Windows arm64 runner is currently a GitHub public-preview image.
-Generated-file drift, vet, and official vectors are separate Ubuntu jobs, and
-the `opusref` workflow stays on Ubuntu with libopus. See the workflow files for
+Generated-file drift and vet are a separate Ubuntu job, the official vectors run
+on Linux amd64, Linux arm64, and macOS arm64, and the `opusref` workflow runs on
+Ubuntu (amd64 and arm64) with libopus. See the workflow files for
 the exact current matrix.
 
 ## Documentation

@@ -80,13 +80,13 @@ func addSat32(a, b int32) int32 {
 
 func subSat32(a, b int32) int32 {
 	s := int64(a) - int64(b)
-	switch {
-	case s > 1<<31-1:
-		return 1<<31 - 1
-	case s < -1<<31:
-		return -1 << 31
+	if int64(int32(s)) == s {
+		return int32(s)
 	}
-	return int32(s)
+	if s > 0 {
+		return 1<<31 - 1
+	}
+	return -1 << 31
 }
 
 func smulbb(a, b int32) int32 { return int32(int16(a)) * int32(int16(b)) }

@@ -70,8 +70,8 @@ func TestFFTRejectsBadStride(t *testing.T) {
 		groups, mm int
 	}{
 		{"negative stride", 2, -8},
-		{"overflowing stride", 17, 1 << 60},
-		{"too many groups", 1 << 40, 1},
+		{"overflowing stride", 17, math.MaxInt},
+		{"too many groups", math.MaxInt, 1},
 	}
 	for _, c := range cases {
 		mustPanic(t, "radix4 "+c.name, func() { FFTRadix4(f, tw, 4, c.groups, c.mm) })
@@ -143,6 +143,8 @@ func TestAnalysisKernelsCheckArguments(t *testing.T) {
 	short("Mul32 b", func() { Mul32(f(8), f(8), f(7)) })
 	short("DotEstimate32", func() { DotEstimate32(f(8), f(7)) })
 	short("StereoAbsEstimate", func() { StereoAbsEstimate(f(8), f(7)) })
+	short("EnergyEstimates", func() { EnergyEstimates(f(8), f(7), true) })
+	short("PitchScores", func() { PitchScores(f(8), f(1), f(8), f(12), 5, 1, 0) })
 	short("Sum32 a", func() { Sum32(f(8), f(7), f(8)) })
 	short("Sum32 b", func() { Sum32(f(8), f(8), f(7)) })
 	transient := func(a, b, tmpA, tmpB, x, lagEnd int) func() {
@@ -251,4 +253,49 @@ func TestCWRSIChecksDimensions(t *testing.T) {
 	mustPanic(t, "CWRSI short y", func() { CWRSI(y[:1], 2, 0, testPVQRows, testPVQWide, 8) })
 	mustPanic(t, "CWRSI wide k", func() { CWRSI(y[:16], 15, 0, testPVQRows, testPVQWide, 8) })
 	mustPanic(t, "CWRSI huge k", func() { CWRSI(y[:4], 255, 0, testPVQRows, testPVQWide, 8) })
+	mustPanic(t, "CWRSI overflowing k", func() { CWRSI(y[:16], math.MaxInt, 0, testPVQRows, testPVQWide, 8) })
+}
+
+func TestKernelChecksRejectOverflowingArguments(t *testing.T) {
+	f := make([]float32, 16)
+	mustPanic(t, "FFTFirst4 overflowing groups", func() { FFTFirst4(f, math.MaxInt/8+2) })
+	mustPanic(t, "FFTRadix2 overflowing groups", func() { FFTRadix2(f, math.MaxInt/16+2) })
+	mustPanic(t, "LagProducts64 overflowing groups", func() { LagProducts64(f, f, math.MaxInt/4+2, make([]float64, 4)) })
+	mustPanic(t, "GemmAccum overflowing stride", func() {
+		GemmAccum(make([]float32, 8), make([]int8, 16), 8, math.MaxInt/4+2, make([]float32, 5))
+	})
+
+	// Haar with stride > len(src)/2 has no complete pairs and must not wrap or divide by zero.
+	src := []float32{1, 2, 3, 4}
+	dst := []float32{9, 9, 9, 9}
+	Haar(dst, src, math.MaxInt/2+1)
+	Haar(dst, src, math.MaxInt/2+2)
+	if dst[0] != 9 {
+		t.Fatalf("Haar with huge stride modified dst: %v", dst)
+	}
+
+	// NSQDelDec.Run must reject overflowing base indices and out-of-range LambdaQ10.
+	base := math.MaxInt - 5
+	if inRange(base, base+10, 100) {
+		t.Fatal("inRange accepted wrapped hi < lo")
+	}
+	var nd NSQDelDec
+	nd.Reset()
+	sub := NSQSubframe{
+		X: make([]int32, 8), States: 4, Index: 0, Delay: 4,
+		Pulses: make([]int16, 16), PulsesBase: math.MaxInt - 2,
+		XQ: make([]int16, 16), ShpQ14: make([]int32, 48), PredQ15: make([]int32, 48),
+		OutFrom: 0, AQ12: make([]int16, 10), ARQ13: make([]int16, 16),
+		WarpQ16: 1000, OffsetQ10: 100, LambdaQ10: 3000,
+	}
+	if done := nd.Run(&sub); done != 0 {
+		t.Fatalf("NSQDelDec.Run accepted overflowing PulsesBase: done=%d", done)
+	}
+	sub.PulsesBase = 0
+	for _, lam := range []int32{-32768, -1, 32768, 40000, math.MaxInt32} {
+		sub.LambdaQ10 = lam
+		if done := nd.Run(&sub); done != 0 {
+			t.Fatalf("NSQDelDec.Run accepted out-of-range LambdaQ10=%d: done=%d", lam, done)
+		}
+	}
 }

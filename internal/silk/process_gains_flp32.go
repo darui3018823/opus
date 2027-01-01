@@ -1,6 +1,10 @@
 package silk
 
-import "math"
+import (
+	"math"
+
+	"github.com/darui3018823/opus/internal/kernels"
+)
 
 // process_gains_flp32.go ports silk_process_gains_FLP, silk_gains_quant and
 // silk_residual_energy_FLP (libopus 1.6.1) with silk_float operation order.
@@ -71,23 +75,41 @@ func silkGainsQuantInto(ind, absInd []int, gainQ16 []int32, prevInd *int, condit
 // scale float32), a holds the two float32 LPC sets (Q12 / 4096), gains the
 // float32 noise-shape gains.
 func silkResidualEnergyFLP32(x []float32, a [2][]float64, gains []float64, subfrLength, nbSubfr, order int) [silkMaxNBSubframes]float64 {
-	var nrgs [silkMaxNBSubframes]float64
-	shift := order + subfrLength
-	var resArr [256]float32
-	res := resArr[:]
-	if 2*shift > len(resArr) {
-		res = make([]float32, 2*shift)
-	}
-	res = res[:2*shift]
+	var a32 [2][silkMaxLPCOrder]float32
+	var aSlices [2][]float32
 	for half := 0; half < 2; half++ {
 		if half == 1 && nbSubfr != silkMaxNBSubframes {
 			break
 		}
-		start := half * 2 * shift
-		silkLPCAnalysisFilterF32(res, a[half], x[start:start+2*shift], order)
+		if order <= len(a32[half]) {
+			aSlices[half] = a32[half][:order]
+		} else {
+			aSlices[half] = make([]float32, order)
+		}
+		kernels.Float64sToFloat32s(aSlices[half], a[half][:order])
+	}
+	return silkResidualEnergyF32(x, aSlices, gains, subfrLength, nbSubfr, order)
+}
+
+func silkResidualEnergyF32(x []float32, a [2][]float32, gains []float64, subfrLength, nbSubfr, order int) [silkMaxNBSubframes]float64 {
+	var nrgs [silkMaxNBSubframes]float64
+	shift := order + subfrLength
+	var resArr [128]float32
+	res := resArr[:]
+	if subfrLength > len(resArr) {
+		res = make([]float32, subfrLength)
+	}
+	res = res[:subfrLength]
+	for half := 0; half < 2; half++ {
+		if half == 1 && nbSubfr != silkMaxNBSubframes {
+			break
+		}
+		coef := a[half][:order]
 		for j := 0; j < 2; j++ {
 			k := half*2 + j
-			energy := silkEnergyF32(res[j*shift+order : j*shift+order+subfrLength])
+			start := k * shift
+			kernels.LPCResidual32(res, x[start:start+shift], coef)
+			energy := silkEnergyF32(res)
 			nrgs[k] = f32(f32(gains[k]*gains[k]) * energy)
 		}
 	}
@@ -181,20 +203,21 @@ func (e *Encoder) exactProcessGains(signal []float64, signalType, quantOffset in
 			e.traceInvGains[i] = float32(v)
 		}
 	}
-	var a [2][]float64
-	a[1] = sc.pgA[1][:e.lpcOrder]
+	var aBuf [2][silkMaxLPCOrder]float32
+	var a [2][]float32
+	a[1] = aBuf[1][:e.lpcOrder]
 	for i := 0; i < e.lpcOrder; i++ {
-		a[1][i] = float64(nlsf.lpcQ12[i]) / 4096
+		a[1][i] = float32(nlsf.lpcQ12[i]) * (1.0 / 4096.0)
 	}
 	a[0] = a[1]
 	if nlsf.lpcQ12Interp != nil {
-		a[0] = sc.pgA[0][:e.lpcOrder]
+		a[0] = aBuf[0][:e.lpcOrder]
 		for i := 0; i < e.lpcOrder; i++ {
-			a[0][i] = float64(nlsf.lpcQ12Interp[i]) / 4096
+			a[0][i] = float32(nlsf.lpcQ12Interp[i]) * (1.0 / 4096.0)
 		}
 	}
 	shapeGains := e.pendingShape32.gains[:e.nSubframes]
-	resNrg := silkResidualEnergyFLP32(cfg.lpcInPre, a, shapeGains, subfrLength, e.nSubframes, e.lpcOrder)
+	resNrg := silkResidualEnergyF32(cfg.lpcInPre, a, shapeGains, subfrLength, e.nSubframes, e.lpcOrder)
 	snrDBQ7 := e.frameSNRdBQ7()
 	prev := e.prevGainIdx
 	silkProcessGainsFLP32Into(&sc.pgRes, sc.pgSymbols[:], sc.pgAbsIndices[:], sc.pgGainsQ16[:], sc.pgGainsUnqQ16[:], sc.pgGains[:],

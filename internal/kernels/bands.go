@@ -11,7 +11,10 @@ func Haar(dst, src []float32, stride int) {
 	if stride <= 0 {
 		panic("kernels: bad Haar stride")
 	}
-	n := int(uint32(len(src))/uint32(2*stride)) * (2 * stride)
+	if stride > len(src)/2 {
+		return
+	}
+	n := (len(src) / (2 * stride)) * (2 * stride)
 	src = src[:n]
 	dst = dst[:n]
 	for i := haarArch(dst, src, stride); i < n; i += 2 * stride {

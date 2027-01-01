@@ -24,14 +24,40 @@ DATA pvqMask<>+0(SB)/4, $0xffffff00
 GLOBL pvqMask<>(SB), RODATA|NOPTR, $4
 DATA pvqOne<>+0(SB)/4, $0x3f800000
 GLOBL pvqOne<>(SB), RODATA|NOPTR, $4
+DATA pvqMaxVal<>+0(SB)/8, $0x5e8000005e800000 // 2^62: keeps s*t below 2^128
+DATA pvqMaxVal<>+8(SB)/8, $0x5e8000005e800000
+DATA pvqMaxVal<>+16(SB)/8, $0x5e8000005e800000
+DATA pvqMaxVal<>+24(SB)/8, $0x5e8000005e800000
+GLOBL pvqMaxVal<>(SB), RODATA|NOPTR, $32
+DATA pvqMinT<>+0(SB)/8, $0x3080000030800000 // 2^-30: keeps best_s*t normal
+DATA pvqMinT<>+8(SB)/8, $0x3080000030800000
+DATA pvqMinT<>+16(SB)/8, $0x3080000030800000
+DATA pvqMinT<>+24(SB)/8, $0x3080000030800000
+GLOBL pvqMinT<>(SB), RODATA|NOPTR, $32
+DATA pvqInf8<>+0(SB)/8, $0x7f8000007f800000 // +Inf (padding lanes in Y)
+DATA pvqInf8<>+8(SB)/8, $0x7f8000007f800000
+DATA pvqInf8<>+16(SB)/8, $0x7f8000007f800000
+DATA pvqInf8<>+24(SB)/8, $0x7f8000007f800000
+GLOBL pvqInf8<>(SB), RODATA|NOPTR, $32
 
-// SCORE computes (xy+x)^2 / (yy+y) for eight bins into s. Y3 and Y4 hold xy
-// and yy (already incremented) in every lane.
+// SCORE computes (xy+x)^2 / (yy+y) for eight bins into s, and records in Y6
+// any lane whose numerator s or finite denominator t leaves the range where
+// float32 cross-multiplication (bestDen*s vs t*bestNum) cannot overflow or
+// underflow into subnormals (s < 2^62 and 2^-30 <= finite t < 2^62).
+// Y3 and Y4 hold xy and yy (already incremented) in every lane.
 #define SCORE(x, y, s, t) \
-	VADDPS x, Y3, s \
-	VADDPS y, Y4, t \
-	VMULPS s, s, s \
-	VDIVPS t, s, s
+	VADDPS   x, Y3, s \
+	VADDPS   y, Y4, t \
+	VMULPS   s, s, s \
+	VCMPPS   $5, pvqMaxVal<>(SB), s, Y8 \
+	VDIVPS   t, s, s \
+	VPOR     Y8, Y6, Y6 \
+	VCMPPS   $9, pvqMinT<>(SB), t, Y8 \
+	VPOR     Y8, Y6, Y6 \
+	VCMPPS   $5, pvqMaxVal<>(SB), t, Y8 \
+	VPCMPEQD pvqInf8<>(SB), t, Y9 \
+	VPANDN   Y8, Y9, Y8 \
+	VPOR     Y8, Y6, Y6
 
 // PACK replaces the low byte of each score by its bin number, so that an
 // unsigned integer maximum carries the bin along.
@@ -49,14 +75,16 @@ GLOBL pvqOne<>(SB), RODATA|NOPTR, $4
 	VPMAXUD      X8, X7, X7 \
 	VMOVD        X7, AX
 
-// CHECK leaves for the scalar step unless the best score AX is an ordinary
-// number (2^-95 up to infinity, exclusive; NaN compares above infinity), and
-// sets Y9 to that score less 256 ulp, the bound the other bins must respect.
-// 256 ulp is at least 2^-16 of the score; the scalar comparison and the
-// scores together round by less than 2^-21 of it.
+// CHECK leaves for the scalar step if any lane's numerator/denominator left
+// the safe cross-multiplication range (Y6 != 0) or if the best score AX is
+// outside [2^-32, +Inf) (keeping best_s >= 2^-62 so best_s*t >= 2^-92 is
+// normal), and sets Y9 to that score less 256 ulp, the bound the other bins
+// must respect.
 #define CHECK \
-	LEAL         -0x10000000(AX), R9 \
-	CMPL         R9, $0x6f800000 \
+	VPTEST       Y6, Y6 \
+	JNZ          out \
+	LEAL         -0x2f800000(AX), R9 \
+	CMPL         R9, $0x50000000 \
 	JAE          out \
 	MOVL         AX, R10 \
 	ANDL         $0xffffff00, R10 \
@@ -78,11 +106,13 @@ GLOBL pvqOne<>(SB), RODATA|NOPTR, $4
 	VADDPS  (DI)(R10*4), Y8, Y8 \
 	VMOVUPS Y8, (DI)(R10*4)
 
-// START broadcasts xy and yy+1 for the next pulse; X5 keeps yy+1.
+// START broadcasts xy and yy+1 for the next pulse; X5 keeps yy+1, Y6 clears
+// the out-of-range lane accumulator.
 #define START \
 	VADDSS       X2, X1, X5 \
 	VBROADCASTSS X0, Y3 \
-	VBROADCASTSS X5, Y4
+	VBROADCASTSS X5, Y4 \
+	VPXOR        Y6, Y6, Y6
 
 // func pvqPlaceAVX2(s *PVQSearch, blocks, pulses int, xy, yy float32) (left int, xyOut, yyOut float32)
 TEXT ·pvqPlaceAVX2(SB), NOSPLIT, $704-48

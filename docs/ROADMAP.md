@@ -9,6 +9,13 @@ from the code state and takes precedence when this roadmap lags.
 
 ## Current Status: 2026-06-24 Snapshot
 
+> This is a preserved 2026-06-24 status snapshot and planning record. Later
+> releases added the libopus mode policy as the default (`ModePolicyLibopus`),
+> byte-identical packets in its tested configurations, full duration coverage,
+> and other changes recorded in `CURRENT_IMPLEMENTATION.md`. Statements below
+> such as "limited", "not bit-exact", "remaining" or "next milestone" describe
+> this snapshot, not the current release.
+
 - Decoder: complete for the current public API; passes all 12 official RFC 8251
   vectors and the libopus 1.6.1 reference comparison.
 - Encoder: CELT quality pipeline with transient handling, TF analysis,

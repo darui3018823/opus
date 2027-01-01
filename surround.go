@@ -42,6 +42,7 @@ type SurroundEncoder struct {
 	bandwidth     int
 	analyzer      *celt.SurroundAnalyzer
 	analyzerNext  *celt.SurroundAnalyzer // staging bank for analyzeSurroundFrame
+	commit        func()                 // commitAnalyzer
 }
 
 // NewSurroundEncoder creates an encoder for mapping family 0, 1, 2, or 255
@@ -82,6 +83,7 @@ func NewSurroundEncoder(sampleRate, channels, mappingFamily int, application App
 			return nil, err
 		}
 		ms.beforeEncodeFloat = s.analyzeSurroundFrame
+		s.commit = s.commitAnalyzer
 		ms.resetPolicy = func() { s.analyzer.Reset() }
 	}
 	if ms.libopusPolicy {
@@ -280,7 +282,7 @@ func (e *SurroundEncoder) analyzeSurroundFrame(pcm []float64, frameSize int) (fu
 		}
 		enc.setSurroundEnergyMask(streamMask)
 	}
-	return e.commitAnalyzer, nil
+	return e.commit, nil
 }
 
 // commitAnalyzer makes the bank analyzeSurroundFrame ran on the committed

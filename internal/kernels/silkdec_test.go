@@ -65,9 +65,9 @@ func checkStereoMSToLR(t *testing.T, r *rand.Rand, trial int) {
 	gotL[n], gotR[n] = 7, 7
 	wantL, wantR := slices.Clone(gotL), slices.Clone(gotR)
 	for i := 0; i < n; i++ {
-		// libopus silk/stereo_MS_to_LR.c, with 64-bit sums.
-		p0 := int64(pred[0]) + int64(i+1)*int64(delta[0])
-		p1 := int64(pred[1]) + int64(i+1)*int64(delta[1])
+		// libopus silk/stereo_MS_to_LR.c: silk_SMLAWB truncates predictors to int16.
+		p0 := int64(int16(pred[0] + int32(i+1)*delta[0]))
+		p1 := int64(int16(pred[1] + int32(i+1)*delta[1]))
 		m := int64(mid[i+1])
 		sum := int64(side[i+1])<<8 + (((int64(mid[i])+int64(mid[i+2])+2*m)<<9)*p0)>>16 + ((m<<11)*p1)>>16
 		s := int64(sat16(int32((sum + 128) >> 8)))

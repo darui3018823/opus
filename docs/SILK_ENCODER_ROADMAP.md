@@ -2,6 +2,12 @@
 
 Last updated: 2026-06-24
 
+> **Historical snapshot (2026-06-24):** This roadmap records the Go-policy
+> SILK encoder work at that date. Later libopus-policy work (the default
+> `ModePolicyLibopus` since v1.5.0) added byte-identical libopus mode/rate/FEC/
+> DTX behavior; see `docs/CURRENT_IMPLEMENTATION.md` for current status. The
+> baseline, quality gaps and "remaining" items below describe this snapshot.
+
 This roadmap starts from the implementation snapshot in
 `docs/CURRENT_IMPLEMENTATION.md`. If this document and the current snapshot
 disagree about what is already implemented, treat the current snapshot as the

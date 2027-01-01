@@ -20,9 +20,14 @@ v1.5.0 からは自動判断が libopus 1.6.1 に従います (`ModePolicyLibopu
 検証済みの構成 (自動 mode、mode 遷移、8〜48 kHz 入力、CBR/VBR、in-band FEC、
 DTX) では 2.5〜120 ms の packet が libopus の plain-C float build と byte 単位で
 一致します。以前の判断は `SetModePolicy(ModePolicyLegacy)` で使えます。libopus
-parity 監査で見つかった残差 (長い noise concealment や、まれなエンコーダーの
-float 丸め差など) は実装スナップショットに記載しています。実装状況の正本は
+parity 監査で見つかった差分は v1.11.0 までに修正済みで、意図的に libopus と異なる
+API の動作は実装スナップショットに記載しています。実装状況の正本は
 [docs/CURRENT_IMPLEMENTATION.md](docs/CURRENT_IMPLEMENTATION.md) です。
+
+互換性の対象は標準 Opus と core libopus の挙動です。DRED、QEXT、OSCE/DNN 処理、
+Opus Custom、libopus の C ABI は対象外で、`ModePolicyLibopus` の検証済み構成を
+超える bit-exact なエンコーダー出力も対象外です。詳細は
+[docs/LIBOPUS_SCOPE.md](docs/LIBOPUS_SCOPE.md) を参照してください。
 
 ## インストール
 
@@ -89,11 +94,11 @@ func main() {
 | サンプルレート | 8、12、16、24、48 kHz |
 | single-stream channel | mono / stereo |
 | PCM API | interleaved int16、signed 24-bit-in-int32、float32、float64 |
-| encoder packet duration | CELT 2.5/5/10 ms、20 ms の整数倍で 120 ms まで |
+| encoder packet duration | 2.5/5 ms (CELT)、10 ms (全 mode。`ModePolicyLegacy` では CELT のみ)、20 ms の整数倍で 120 ms まで |
 | decoder packet duration | 有効な Opus packet を 120 ms まで |
-| coding mode | CELT encode/decode、voice 向け SILK-only/hybrid encode、SILK/hybrid decode |
+| coding mode | CELT、SILK-only、hybrid の encode/decode。自動選択は libopus に従う |
 | loss 対応 | duration を明示する CELT/SILK/hybrid PLC と SILK LBRR in-band FEC。int16、signed 24-bit-in-int32、float32、float64 に対応 |
-| multistream/surround | RFC self-delimited framing、family 0/1（7.1 まで）/255、同じ PCM variant の PLC/FEC |
+| multistream/surround | RFC self-delimited framing、family 0/1（7.1 まで）/2/255、同じ PCM variant の PLC/FEC |
 | projection/Ambisonics | RFC 8486 family 2/3、family 3 の 1st〜5th order 定義済み matrix |
 | packet 操作 | 検証付き検査、repacketize、padding、soft clip、LBRR 検出、extension |
 | Ogg Opus | CRC/lacing、header/tag (mapping family 0〜3 と 255)、timing trim、chain 読取り、link 単位 seek、検証付き single-link 書込み |
@@ -178,7 +183,10 @@ benchmark で v1.9.1 の約 2.5 倍速く、実音源 4 曲の測定では SIMD 
 上回りました。SILK-only から別レートの hybrid へ移るときの SILK 状態の引き継ぎも
 修正しました。v1.11.0 は ARM64 の 2 機種で SILK-only 音声のエンコードが v1.10.0 の
 1.3〜1.5 倍速くなり、plain-C libopus との既知の差分をすべて解消し、Ogg Opus の
-読み書きとシークの不具合も修正しました。これらは回帰用
+読み書きとシークの不具合も修正しました。v1.11.1 はパケットの欠落・破損やモード切り替えの
+後にデコード結果が libopus とずれる不具合、まれなエンコード結果の差分、Ogg Opus の
+シーク後の pre-skip を修正し、ARM64 の 2 機種で実音源のエンコードが v1.11.0 より
+2〜8% 速くなりました。これらは回帰用
 fixture とローカル測定であり、一般的な品質・性能保証ではありません。条件と数値は
 [real-corpus scoreboard](docs/REAL_CORPUS_SCOREBOARD.md) と
 [performance baseline](docs/PERF_BASELINE.md) を参照してください。
@@ -206,11 +214,16 @@ go test -run='^$' -fuzz='^FuzzOggOpusReaderWriter$' -fuzztime=60s ./oggopus
 
 ## 現在の制限
 
-- byte 一致の基準は SIMD kernel なしでビルドした libopus です。SIMD kernel 付きの
-  libopus とは float の加算順序が異なるため CELT の packet は一致しません。
-- `ModePolicyLegacy` (v1.5.0 より前の既定) は libopus と異なる判断をし、
+- `ModePolicyLibopus` (既定) は、single-stream の全 duration と multistream /
+  surround (mapping family 0、1、255) / projection / Ambisonics (family 2、3) の
+  encoder で libopus の自動判断に従います。検証済み構成の packet は libopus 1.6.1 と
+  byte 単位で一致します。意図的に異なる API の動作は
+  [実装スナップショット](docs/CURRENT_IMPLEMENTATION.md) に記載しています。
+  `ModePolicyLegacy` (v1.5.0 より前の既定) は libopus と異なる判断をし、
   約 40 kbit/s 未満では speech を 8 kHz、tonal な music を最低 4 kHz の帯域で
   符号化します。
+- byte 一致の基準は SIMD kernel なしでビルドした libopus です。SIMD kernel 付きの
+  libopus とは float の加算順序が異なるため CELT の packet は一致しません。
 - DRED/QEXT packet extension は opaque に搬送するだけで、codec/DSP は未実装です。
 - projection family 3 は libopus 1.6.1 の定義済み matrix を使い、任意の custom
   encoder matrix 生成は提供しません。
@@ -232,9 +245,9 @@ go test -run='^$' -bench '^BenchmarkPerf/' -benchmem .
 ```
 
 通常 CI は Linux、macOS、Windows の amd64 / arm64 で native test を実行します。
-Windows arm64 runner は現在 GitHub の public-preview image です。生成物 drift、vet、
-公式 vector は独立した Ubuntu job とし、`opusref` workflow も libopus を利用する
-Ubuntu に限定しています。正確な現行 matrix は workflow file を参照してください。
+Windows arm64 runner は現在 GitHub の public-preview image です。生成物 drift と
+vet は独立した Ubuntu job、公式 vector は Linux amd64/arm64 と macOS arm64、
+`opusref` workflow は libopus を利用する Ubuntu (amd64/arm64) で実行します。正確な現行 matrix は workflow file を参照してください。
 
 ## ドキュメント
 

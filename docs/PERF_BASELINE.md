@@ -1,6 +1,6 @@
 # Performance Baseline
 
-Last measured: 2026-07-18
+Last measured: 2026-12-28 (initial harness baseline 2026-07-18)
 
 This baseline records the Phase 3-1 public benchmark harness. Future Phase 3
 optimization iterations should compare against this file with `benchstat` or an
@@ -1189,3 +1189,155 @@ against v1.10.0):
 Decoding with FEC (`BenchmarkPerfDefaultDecodeFEC`) takes 2 to 9% less time on
 the ARM64 machines and the same on Zen 4. Allocations per frame are those of
 v1.10.0.
+
+## CELT Encoder Pass (2026-12-31)
+
+Eight commits on top of `e15a662` (v1.11.0) remove work from the CELT
+encoder: recording traces that nobody asked for, copies of the packet and the
+range coder, folding state that only a reconstruction needs, exact float sums
+where a bounded estimate already decides, and hard-to-predict branches.
+Packets and final ranges do not change.
+
+48 kHz float input, two music clips, `ApplicationRestrictedLowDelay`, VBR at
+64 kbit/s per channel, i7-11700, one thread. Both versions are in one binary
+and take turns on 40 ms pieces; each piece counts with the median of 21
+rounds. The values are thread cycles at 2.496 GHz, in microseconds per frame.
+In a run of the old version against itself the geometric mean was off by
+0.09%. Other programs were running, so compare within a row's cell only.
+
+| complexity | channels | 2.5 ms | 5 ms | 10 ms | 20 ms |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | 9.24 → 8.02 (-13.2%) | 10.88 → 9.35 (-14.0%) | 14.92 → 13.27 (-11.1%) | 24.50 → 22.41 (-8.6%) |
+| 0 | 2 | 14.03 → 12.22 (-12.9%) | 17.97 → 16.04 (-10.7%) | 25.44 → 23.05 (-9.4%) | 42.98 → 39.66 (-7.7%) |
+| 5 | 1 | 18.99 → 16.17 (-14.9%) | 31.64 → 28.10 (-11.2%) | 37.18 → 33.20 (-10.7%) | 56.72 → 52.30 (-7.8%) |
+| 5 | 2 | 29.77 → 25.89 (-13.0%) | 32.14 → 28.93 (-10.0%) | 41.80 → 38.18 (-8.7%) | 69.12 → 64.68 (-6.4%) |
+| 10 | 1 | 16.44 → 14.03 (-14.7%) | 26.68 → 23.81 (-10.7%) | 41.01 → 37.38 (-8.8%) | 53.11 → 49.72 (-6.4%) |
+| 10 | 2 | 35.49 → 32.20 (-9.3%) | 51.07 → 48.22 (-5.6%) | 58.61 → 54.61 (-6.8%) | 118.79 → 113.25 (-4.7%) |
+
+The geometric mean is -9.9%; at 24 and 128 kbit/s per channel (9 rounds) it is
+-9.7% and -8.9%. ARM64 speed was not measured; the NEON kernels
+only ran in the emulator.
+
+Tried and dropped, because the encoder did not get faster:
+
+- a `pvqPlace` that finds the two largest scores in one pass (AVX2, NEON);
+- a vectorized first pass of `PVQSearch.Search` (0.4-0.6% slower);
+- estimated energies in `remove_doubling` (0.3% slower);
+- rotating the two halves of a split band side by side (0.5% slower);
+- skipping the tf estimates in narrow bands, branch-free maxima in the
+  dynalloc analysis, and no `math.Floor` in the fine energy (within noise).
+
+## Decoder Construction and Loss Recovery (2026-12-31)
+
+`NewDecoder` creates the SILK decoders on first use, as it already did for the
+CELT ones. `DecodeFEC` works on a copy of the decoder, so that a failure leaves
+the state alone; it now keeps that copy for the next call instead of building
+one each time. The int16 and 24-bit PLC and FEC methods, and the SILK
+concealment below them, reuse their buffers. A decoder that has used FEC
+therefore holds a second set of codec states.
+
+i7-11700, Windows, medians of 7 alternating runs on a shared machine
+(`NewDecoder` from 2,000 calls):
+
+| Benchmark | v1.11.0 | Now | Bytes per call | Allocations |
+|---|---:|---:|---:|---:|
+| `NewDecoder(48000, 2)` | 13 to 16 µs | about 0.5 µs or less | 47,456 → 704 | 43 → 1 |
+| `BenchmarkPerfDecodeFECAPI` (one packet and one FEC call) | 61.0 µs | 16.8 µs | 83,392 → 1,211 | 91 → 0 |
+| `BenchmarkPerfDecodePLC` (one packet and one lost frame) | 67.0 µs | 62.9 µs | 12,336 → 47 | 4 → 0 |
+
+Decoding without loss did not change measurably (official vectors: −0.1% to
+−1.4% in three runs). The time of a SILK decoder's creation moves to the first
+SILK or hybrid packet.
+
+PCM, final ranges, pitch and errors matched v1.11.0 over 800,000 random decoder
+calls (rate, mode and channel switches, damaged packets, PLC, FEC, `Reset`), and
+the libopus decoder audit passed all 3,239 cases.
+
+## Multistream, Surround and Projection Layers (2026-12-31)
+
+i7-11700, Go 1.27.5, `BenchmarkPerfMultichannel`, v1.11.0 against the change,
+alternating binaries, medians. 20 ms packets, µs per packet; the surround
+decode rows are from a separate 25-round run, the others from 9 rounds.
+
+| Path | Layout | Before | After | Allocations |
+|---|---|---:|---:|---|
+| decode int16 | 5.1 | 47.2 | 43.0 | 8 to 0 |
+| decode int16 | 7.1 | 60.1 | 53.6 | 10 to 0 |
+| decode int16 | ambisonics, 16 channels | 198 | 148 | 32 to 0 |
+| decode int16 | projection, 4 channels | 87.2 | 56.5 | 4 to 0 |
+| decode int16 | projection, 16 channels | 689 | 289 | 16 to 0 |
+| decode int16 | projection, 38 channels | 3013 | 943 | 38 to 0 |
+| encode int16 | projection, 4 channels | 211 | 179 | 26 to 17 |
+| encode int16 | projection, 16 channels | 1127 | 764 | 102 to 63 |
+| encode int16 | projection, 38 channels | 3590 | 1776 | 202 to 119 |
+| FEC call | 5.1 | 647 | 193 | 507 to 20 |
+| FEC call | projection, 38 channels | 6920 | 2551 | 2473 to 95 |
+
+- The projection matrices run on planar 256-sample blocks through the existing
+  vector kernels, in the column order of libopus.
+- Decoders split the packet once, into reused buffers, and write each stream
+  straight to the output format. Float output allocates only the result.
+- FEC copies the state of only the streams that read SILK recovery data. The
+  benchmark's streams are CELT, so its FEC calls only conceal.
+- Surround encoding is not measurably faster (1-4%, within the noise); its
+  allocations fall from 44 to 26 per 5.1 packet.
+- Replacing the division by 32768 with a multiplication changed nothing and
+  was dropped.
+
+## ARM64: The 2026-12-31 Passes (2027-01-01)
+
+The three sections above on rented ARM64 machines: `1a16e65` ("now") against
+v1.11.0 (`e15a662`). Tracks, libopus builds and method are those of "Three
+Cloud Machines", with eight rounds. Numbers are times real time.
+
+Arm Neoverse V2 (`c4a-standard-4`), median spread 0.7%, largest 2.8%:
+
+| Task | v1.11.0 | now | libopus plain C | libopus SIMD | now / v1.11.0 | now / SIMD |
+|---|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 234x | 248x | 137x | 162x | 1.06 | 1.53 |
+| encode 64 kb/s | 237x | 244x | 144x | 157x | 1.03 | 1.55 |
+| encode 128 kb/s | 177x | 181x | 118x | 127x | 1.02 | 1.42 |
+| encode SILK-only, complexity 5 | 337x | 364x | 260x | 288x | 1.08 | 1.26 |
+| encode SILK-only, complexity 10 | 237x | 252x | 139x | 174x | 1.06 | 1.44 |
+| decode 64 kb/s | 783x | 783x | 662x | 680x | 1.00 | 1.15 |
+| decode SILK-only, complexity 5 | 2523x | 2522x | 1801x | 1821x | 1.00 | 1.39 |
+| decode SILK-only, complexity 10 | 2560x | 2560x | 1822x | 1840x | 1.00 | 1.39 |
+
+Arm Neoverse N1 (`t2a-standard-4`), median spread 1.0%, largest 2.5%:
+
+| Task | v1.11.0 | now | libopus plain C | libopus SIMD | now / v1.11.0 | now / SIMD |
+|---|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 133x | 144x | 98x | 111x | 1.08 | 1.30 |
+| encode 64 kb/s | 144x | 150x | 110x | 119x | 1.04 | 1.27 |
+| encode 128 kb/s | 111x | 114x | 90x | 96x | 1.03 | 1.19 |
+| encode SILK-only, complexity 5 | 216x | 234x | 173x | 187x | 1.08 | 1.25 |
+| encode SILK-only, complexity 10 | 146x | 155x | 95x | 113x | 1.06 | 1.38 |
+| decode 64 kb/s | 496x | 496x | 422x | 427x | 1.00 | 1.16 |
+| decode SILK-only, complexity 5 | 1527x | 1523x | 1003x | 1039x | 1.00 | 1.47 |
+| decode SILK-only, complexity 10 | 1538x | 1538x | 1011x | 1043x | 1.00 | 1.48 |
+
+Go benchmarks, medians of six alternating rounds:
+
+| Benchmark | Neoverse V2, µs | change | Neoverse N1, µs | change |
+|---|---:|---:|---:|---:|
+| `NewDecoder(48000, 2)` | 8.8 → 0.1 | −98.5% | 14.3 → 0.2 | −98.8% |
+| one packet and one FEC call | 35.7 → 16.9 | −52.5% | 64.3 → 30.8 | −52.1% |
+| one packet and one lost frame | 66.7 → 62.9 | −5.7% | 107.0 → 97.9 | −8.5% |
+| 5.1 encode | 152.9 → 147.6 | −3.5% | 258.0 → 242.0 | −6.2% |
+| 5.1 decode | 43.0 → 40.1 | −6.7% | 78.4 → 68.4 | −12.7% |
+| first-order projection encode | 146.3 → 128.5 | −12.2% | 267.6 → 220.9 | −17.5% |
+| first-order projection decode | 70.7 → 53.6 | −24.1% | 134.0 → 89.9 | −32.9% |
+
+- All 50,000 packets of the ten cells equal those of v1.11.0 and of plain-C
+  libopus without fused multiply-adds, on both machines.
+- 12,000 random encoder runs gave the same hashes as on amd64. Of 8,000 random
+  decoder runs (loss, FEC, damaged packets, gain), 46 differed from amd64, the
+  same ones on both machines. v1.11.0 differs too in the four of them that were
+  traced. There were two causes, and with both removed all 46 agree in the
+  ARM64 emulator:
+  - The test's own input signal was computed with fused multiply-adds, so a
+    few projection encoders got different input.
+  - `Decode24` does not clamp. A sample beyond the int32 range (more than 256
+    times full scale, from damaged packets) becomes the CPU's own overflow
+    value: the minimum on amd64, and the nearest limit on ARM64. libopus does
+    the same through `float2int`.

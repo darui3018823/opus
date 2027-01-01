@@ -171,13 +171,40 @@ func silkNLSFEncodeInto(bestRaw []int, targetQ15 []int16, cb *nlsfCBParams, weig
 		InvStepQ6: int16(cb.invQuantStepSizeQ6),
 		MuQ20:     int32(int16(muQ20)),
 	}
+	// Precompute dividend normalization for weightsQ2 once across all survivors.
+	var wHeadrmArr [silkMaxLPCOrder]int
+	var wNrmArr [silkMaxLPCOrder]int32
+	for i := range target {
+		a32 := int32(weightsQ2[i])
+		headrm := silkCLZ32(silkAbs32(a32)) - 1
+		wHeadrmArr[i] = headrm
+		wNrmArr[i] = a32 << headrm
+	}
+	errQ10 := cb.quantStepSizeQ16*5>>8 + 4
+	errQ10Sq := int64(errQ10 * errQ10)
+	peakLimit := nlsfSearchPeakSteps * cb.quantStepSizeQ16 >> 6
+	canStop := muQ20 > 0 && muQ20 <= math.MaxInt16
 	icdf := cb.cb1ICDF[(signalType>>1)*cb.nEntries:]
 	for _, cb1 := range survivors {
 		v := &vectors[cb1]
 		var peak, weight int32
 		for i, t := range target {
 			res := int32(int16((int64(int32(t)-int32(v.nlsfQ15[i])) * int64(v.weightQ9[i])) >> 14))
-			w := v.div[i].divide(int32(weightsQ2[i]))
+			d := &v.div[i]
+			nrm := wNrmArr[i]
+			inv := int64(d.inv)
+			result := int32((int64(nrm) * inv) >> 16)
+			nrm -= int32((int64(d.nrm)*int64(result))>>32) << 3
+			result += int32((int64(nrm) * inv) >> 16)
+			shift := int(d.shift) + wHeadrmArr[i]
+			var w int32
+			if shift >= 0 {
+				if shift < 32 {
+					w = result >> shift
+				}
+			} else {
+				w = silkLShiftSat32(result, -shift)
+			}
 			w = min(max(w, 1), math.MaxInt16)
 			search.XQ10[i] = int16(res)
 			search.WQ5[i] = w
@@ -199,9 +226,8 @@ func silkNLSFEncodeInto(bestRaw []int, targetQ15 []int16, cb *nlsfCBParams, weig
 		// this peak every residual is in reach of the quantiser, and its
 		// error below 5/4 steps.
 		search.Limit = math.MaxInt64
-		errQ10 := cb.quantStepSizeQ16*5>>8 + 4
-		if bestRD != math.MaxInt64 && peak <= nlsfSearchPeakSteps*cb.quantStepSizeQ16>>6 &&
-			int64(weight)*int64(errQ10*errQ10) < 1<<30 && muQ20 > 0 && muQ20 <= math.MaxInt16 {
+		if bestRD != math.MaxInt64 && canStop && peak <= peakLimit &&
+			int64(weight)*errQ10Sq < 1<<30 {
 			search.Limit = bestRD - cb1RD
 		}
 		rd32, status := search.Run(&v.shape, order)
@@ -278,12 +304,11 @@ func newVarQDivisor(b32 int32, qres int) varQDivisor {
 	return varQDivisor{nrm: nrm, shift: int32(29 - headrm - qres), inv: int16((math.MaxInt32 >> 2) / int(nrm>>16))}
 }
 
-func (d *varQDivisor) divide(a32 int32) int32 {
-	headrm := silkCLZ32(silkAbs32(a32)) - 1
-	nrm := a32 << headrm
-	result := silkSMULWB(nrm, d.inv)
-	nrm -= silkSMMUL(d.nrm, result) << 3
-	result = silkSMLAWB(result, nrm, d.inv)
+func (d *varQDivisor) divideNorm(nrm int32, headrm int) int32 {
+	inv := int64(d.inv)
+	result := int32((int64(nrm) * inv) >> 16)
+	nrm -= int32((int64(d.nrm)*int64(result))>>32) << 3
+	result += int32((int64(nrm) * inv) >> 16)
 	shift := int(d.shift) + headrm
 	if shift < 0 {
 		return silkLShiftSat32(result, -shift)
@@ -292,6 +317,11 @@ func (d *varQDivisor) divide(a32 int32) int32 {
 		return result >> shift
 	}
 	return 0
+}
+
+func (d *varQDivisor) divide(a32 int32) int32 {
+	headrm := silkCLZ32(silkAbs32(a32)) - 1
+	return d.divideNorm(a32<<headrm, headrm)
 }
 
 // silkNLSFEncodeGeneric is silkNLSFEncode for codebooks beyond the fixed

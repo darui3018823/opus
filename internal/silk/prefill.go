@@ -21,17 +21,7 @@ func (e *Encoder) Prefill(pcm []float64) {
 	// silk_Encode clears allowBandwidthSwitch before every frame and only
 	// recomputes it after a coded one, so a prefill leaves it cleared.
 	e.allowBandwidthSwitch = false
-	e.beginDTXPacket()
 	stereo := e.channels == 2 && e.streamChannels == 2 && e.side != nil
-	// The prefill silk_Encode call runs silk_control_encoder (its
-	// controlled_since_last_payload was cleared by silk_init_encoder), and
-	// with it silk_setup_LBRR on every internal channel: LBRR_enabled
-	// becomes LBRR_coded, so the next coded packet sees
-	// LBRR_in_previous_packet set.
-	e.setupLBRR()
-	if stereo {
-		e.side.setupLBRR()
-	}
 	if stereo {
 		if len(pcm) < 2*n {
 			return
@@ -39,12 +29,21 @@ func (e *Encoder) Prefill(pcm []float64) {
 		fsKHz := e.sampleRate / 1000
 		if e.prevStreamChannels == 1 {
 			// silk_Encode initialises the side channel for the mono ->
-			// stereo switch before the prefill reset, which then restores
-			// the saved sLP into every channel (see CarryPacketState).
+			// stereo switch before the prefill reset (which restores the
+			// saved sLP into every channel) and before silk_control_encoder
+			// sets up LBRR and inDTX (enc_API.c:189-274).
 			lp := e.side.lp
 			e.enterStereoStream()
 			e.side.lp = lp
 		}
+		e.beginDTXPacket()
+		// The prefill silk_Encode call runs silk_control_encoder (its
+		// controlled_since_last_payload was cleared by silk_init_encoder), and
+		// with it silk_setup_LBRR on every internal channel: LBRR_enabled
+		// becomes LBRR_coded, so the next coded packet sees
+		// LBRR_in_previous_packet set.
+		e.setupLBRR()
+		e.side.setupLBRR()
 		l := make([]float64, n)
 		r := make([]float64, n)
 		for i := 0; i < n; i++ {
@@ -84,6 +83,8 @@ func (e *Encoder) Prefill(pcm []float64) {
 		// with the buffered sMid[1] sample, as for a coded first mono frame.
 		e.enterMonoStream()
 	}
+	e.beginDTXPacket()
+	e.setupLBRR()
 	framePCM := e.frontEndFrame(pcm[:n], true)
 	if e.channels == 2 {
 		e.trackMonoStreamHistory(framePCM)
@@ -109,20 +110,25 @@ func (e *Encoder) prefillFrame(frame []float64) {
 	e.lpFilterFrame(frame)
 	ltpMem := e.ltpMemLength()
 	la := e.laShapeLength()
-	want := ltpMem + la + e.frameSize
-	if len(e.xBuf) != want {
-		e.xBuf = make([]float64, want)
-	}
+	e.syncXBuf()
 	e.pitchHist = e.xBuf[:ltpMem]
 	end := ltpMem + la
-	copy(e.xBuf[end-n:end], frame)
+	copy(e.xBuf[end:end+n], frame)
+	for i, v := range frame {
+		s := float32(v * 32768)
+		e.xBuf32[end+i] = s
+		e.xBuf16[end+i] = silkFloat2Int16Even(float64(s))
+	}
 	step := n >> 3
 	for i := 0; i < 8; i++ {
-		idx := end - n + i*step
-		v := float32(e.xBuf[idx] * 32768)
-		v += float32(float32(1-(i&2)) * 1e-6)
+		idx := end + i*step
+		v := e.xBuf32[idx] + float32(float32(1-(i&2))*1e-6)
+		e.xBuf32[idx] = v
 		e.xBuf[idx] = float64(v) / 32768
 	}
+	copy(e.xBuf[:end], e.xBuf[n:n+end])
+	copy(e.xBuf32[:end], e.xBuf32[n:n+end])
+	copy(e.xBuf16[:end], e.xBuf16[n:n+end])
 	e.frameCounter++
 }
 
@@ -170,8 +176,17 @@ func (e *Encoder) CarryPacketState(src *Encoder) {
 	// and inputBuf[1] is sStereo.sMid[1], which the re-init keeps: the
 	// oldest sample of the old line.
 	mono := e.channels == 1 || e.streamChannels == 1
-	e.encInputDelay = make([]float64, e.frontEndDelay(mono))
-	if mono && len(e.encInputDelay) > 0 && len(src.encInputDelay) > 0 {
-		e.encInputDelay[0] = src.encInputDelay[0]
+	e.encInputDelay = make([]int16, e.frontEndDelay(mono))
+	if mono && len(e.encInputDelay) > 0 {
+		if e.channels == 2 && src.prevStreamChannels == 2 {
+			e.encInputDelay[0] = src.stereoState.sMid[1]
+		} else if len(src.encInputDelay) > 0 {
+			e.encInputDelay[0] = src.encInputDelay[0]
+		}
+	}
+	// On a stereo -> mono prefill at equal rate, only the mid channel is
+	// re-initialised; the side channel keeps its equal-rate resampler delay.
+	if e.channels == 2 && e.streamChannels == 1 && src.prevStreamChannels == 2 && e.side != nil && src.side != nil && e.sampleRate == src.sampleRate {
+		e.side.encInputDelay = append([]int16(nil), src.side.encInputDelay...)
 	}
 }

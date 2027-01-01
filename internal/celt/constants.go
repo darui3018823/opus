@@ -212,20 +212,32 @@ func OverlapWindow48() []float64 {
 	return w
 }
 
-// buildBandConfig creates a BandConfig from the first numBands entries of EBands48000.
-// BandStart and BandSizes are at LM=0 scale.
+// cachedBandConfigs holds immutable BandConfig instances for 1..21 bands.
+var cachedBandConfigs = func() [len(EBands48000)]*BandConfig {
+	var cache [len(EBands48000)]*BandConfig
+	for n := 1; n < len(EBands48000); n++ {
+		bc := &BandConfig{
+			NumBands:  n,
+			BandSizes: make([]int, n),
+			BandStart: make([]int, n),
+		}
+		for i := 0; i < n; i++ {
+			bc.BandStart[i] = int(EBands48000[i])
+			bc.BandSizes[i] = int(EBands48000[i+1]) - int(EBands48000[i])
+		}
+		cache[n] = bc
+	}
+	return cache
+}()
+
+// buildBandConfig returns a read-only BandConfig for the first numBands entries
+// of EBands48000. BandStart and BandSizes are at LM=0 scale.
 func buildBandConfig(numBands int) *BandConfig {
 	if numBands > len(EBands48000)-1 {
 		numBands = len(EBands48000) - 1
 	}
-	bc := &BandConfig{
-		NumBands:  numBands,
-		BandSizes: make([]int, numBands),
-		BandStart: make([]int, numBands),
+	if numBands >= 1 {
+		return cachedBandConfigs[numBands]
 	}
-	for i := 0; i < numBands; i++ {
-		bc.BandStart[i] = int(EBands48000[i])
-		bc.BandSizes[i] = int(EBands48000[i+1]) - int(EBands48000[i])
-	}
-	return bc
+	return &BandConfig{}
 }

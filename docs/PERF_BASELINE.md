@@ -1283,3 +1283,61 @@ decode rows are from a separate 25-round run, the others from 9 rounds.
   allocations fall from 44 to 26 per 5.1 packet.
 - Replacing the division by 32768 with a multiplication changed nothing and
   was dropped.
+
+## ARM64: The 2026-12-31 Passes (2027-01-01)
+
+The three sections above on rented ARM64 machines: `1a16e65` ("now") against
+v1.11.0 (`e15a662`). Tracks, libopus builds and method are those of "Three
+Cloud Machines", with eight rounds. Numbers are times real time.
+
+Arm Neoverse V2 (`c4a-standard-4`), median spread 0.7%, largest 2.8%:
+
+| Task | v1.11.0 | now | libopus plain C | libopus SIMD | now / v1.11.0 | now / SIMD |
+|---|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 234x | 248x | 137x | 162x | 1.06 | 1.53 |
+| encode 64 kb/s | 237x | 244x | 144x | 157x | 1.03 | 1.55 |
+| encode 128 kb/s | 177x | 181x | 118x | 127x | 1.02 | 1.42 |
+| encode SILK-only, complexity 5 | 337x | 364x | 260x | 288x | 1.08 | 1.26 |
+| encode SILK-only, complexity 10 | 237x | 252x | 139x | 174x | 1.06 | 1.44 |
+| decode 64 kb/s | 783x | 783x | 662x | 680x | 1.00 | 1.15 |
+| decode SILK-only, complexity 5 | 2523x | 2522x | 1801x | 1821x | 1.00 | 1.39 |
+| decode SILK-only, complexity 10 | 2560x | 2560x | 1822x | 1840x | 1.00 | 1.39 |
+
+Arm Neoverse N1 (`t2a-standard-4`), median spread 1.0%, largest 2.5%:
+
+| Task | v1.11.0 | now | libopus plain C | libopus SIMD | now / v1.11.0 | now / SIMD |
+|---|---:|---:|---:|---:|---:|---:|
+| encode 16 kb/s | 133x | 144x | 98x | 111x | 1.08 | 1.30 |
+| encode 64 kb/s | 144x | 150x | 110x | 119x | 1.04 | 1.27 |
+| encode 128 kb/s | 111x | 114x | 90x | 96x | 1.03 | 1.19 |
+| encode SILK-only, complexity 5 | 216x | 234x | 173x | 187x | 1.08 | 1.25 |
+| encode SILK-only, complexity 10 | 146x | 155x | 95x | 113x | 1.06 | 1.38 |
+| decode 64 kb/s | 496x | 496x | 422x | 427x | 1.00 | 1.16 |
+| decode SILK-only, complexity 5 | 1527x | 1523x | 1003x | 1039x | 1.00 | 1.47 |
+| decode SILK-only, complexity 10 | 1538x | 1538x | 1011x | 1043x | 1.00 | 1.48 |
+
+Go benchmarks, medians of six alternating rounds:
+
+| Benchmark | Neoverse V2, µs | change | Neoverse N1, µs | change |
+|---|---:|---:|---:|---:|
+| `NewDecoder(48000, 2)` | 8.8 → 0.1 | −98.5% | 14.3 → 0.2 | −98.8% |
+| one packet and one FEC call | 35.7 → 16.9 | −52.5% | 64.3 → 30.8 | −52.1% |
+| one packet and one lost frame | 66.7 → 62.9 | −5.7% | 107.0 → 97.9 | −8.5% |
+| 5.1 encode | 152.9 → 147.6 | −3.5% | 258.0 → 242.0 | −6.2% |
+| 5.1 decode | 43.0 → 40.1 | −6.7% | 78.4 → 68.4 | −12.7% |
+| first-order projection encode | 146.3 → 128.5 | −12.2% | 267.6 → 220.9 | −17.5% |
+| first-order projection decode | 70.7 → 53.6 | −24.1% | 134.0 → 89.9 | −32.9% |
+
+- All 50,000 packets of the ten cells equal those of v1.11.0 and of plain-C
+  libopus without fused multiply-adds, on both machines.
+- 12,000 random encoder runs gave the same hashes as on amd64. Of 8,000 random
+  decoder runs (loss, FEC, damaged packets, gain), 46 differed from amd64, the
+  same ones on both machines. v1.11.0 differs too in the four of them that were
+  traced. There were two causes, and with both removed all 46 agree in the
+  ARM64 emulator:
+  - The test's own input signal was computed with fused multiply-adds, so a
+    few projection encoders got different input.
+  - `Decode24` does not clamp. A sample beyond the int32 range (more than 256
+    times full scale, from damaged packets) becomes the CPU's own overflow
+    value: the minimum on amd64, and the nearest limit on ARM64. libopus does
+    the same through `float2int`.

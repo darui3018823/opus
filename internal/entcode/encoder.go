@@ -23,9 +23,10 @@ type Encoder struct {
 	endWindow uint32
 	nendBits  uint
 	endBytes  []byte
-	nbitsRaw  int // total raw bits emitted (for Tell)
-	// nbitsExtra is added to the reported bit count (AddTellBits).
-	nbitsExtra int
+	// nbits is libopus' nbits_total: EC_CODE_BITS+1, plus eight for every
+	// byte shifted out of val, plus the raw bits and AddTellBits.
+	nbits int
+	raw   bool // EncodeBits has been called
 
 	// capacity is the target packet size; raw bits are placed at offset capacity
 	// (the absolute end) so a fixed-size packet keeps a zeroed gap between the
@@ -55,6 +56,7 @@ func NewEncoder(capacity int) *Encoder {
 		rng:      CodeTop, // 0x80000000
 		rem:      -1,
 		ext:      0,
+		nbits:    CodeBits + 1,
 		capacity: capacity,
 	}
 	return &blk.enc
@@ -79,8 +81,8 @@ func (enc *Encoder) Reset(capacity int) {
 	enc.ext = 0
 	enc.endWindow = 0
 	enc.nendBits = 0
-	enc.nbitsRaw = 0
-	enc.nbitsExtra = 0
+	enc.nbits = CodeBits + 1
+	enc.raw = false
 	enc.capacity = capacity
 	enc.mergeBits = 0
 	enc.mergeUsed = 0
@@ -190,44 +192,26 @@ func (enc *Encoder) GetExt() uint32 { return enc.ext }
 // Tell returns the number of bits used so far, including end-of-packet raw bits
 // (mirrors libopus ec_tell, whose nbits_total counts raw bits via ec_enc_bits).
 func (enc *Encoder) Tell() int {
-	nbytes := len(enc.buf)
-	if enc.rem >= 0 {
-		nbytes++
-	}
-	nbytes += int(enc.ext)
-	return nbytes*8 + (32 - ILog(enc.rng)) + enc.nbitsRaw + enc.nbitsExtra
+	return enc.ECTell() - 1
 }
 
 // AddTellBits adds n bits to the reported bit count (libopus
 // `enc->nbits_total += ...`: celt_encode_with_ec pretends a silent frame
 // has used its whole budget so that no further symbol fits).
-func (enc *Encoder) AddTellBits(n int) { enc.nbitsExtra += n }
-
-// ecNbitsTotal returns the libopus encoder nbits_total value. libopus tracks
-// nbits_total = (EC_CODE_BITS+1) + EC_SYM_BITS*(symbols shifted out) + raw bits.
-// The number of symbols shifted out equals the bytes committed to the range
-// stream (those in buf, the pending rem byte, and any buffered 0xFF ext bytes).
-func (enc *Encoder) ecNbitsTotal() int {
-	nbytes := len(enc.buf)
-	if enc.rem >= 0 {
-		nbytes++
-	}
-	nbytes += int(enc.ext)
-	return nbytes*8 + (CodeBits + 1) + enc.nbitsRaw + enc.nbitsExtra
-}
+func (enc *Encoder) AddTellBits(n int) { enc.nbits += n }
 
 // ECTell returns bits consumed using the libopus ec_tell convention (== 1
 // immediately after init). Our internal Tell() reports ec_tell-1, so this is
 // Tell()+1, matching the decoder's ECTell(). Use this where porting libopus
 // guards verbatim so encoder and decoder budget decisions stay symmetric.
-func (enc *Encoder) ECTell() int { return enc.Tell() + 1 }
+func (enc *Encoder) ECTell() int { return enc.nbits - ILog(enc.rng) }
 
 // TellFrac returns bits used in 1/8-bit (Q3) resolution, bit-exact with
 // ec_tell_frac in libopus (celt/entcode.c). Symmetric with Decoder.TellFrac so
 // the shared CELT quant/allocation code computes identical budgets in both
 // directions.
 func (enc *Encoder) TellFrac() int {
-	nbits := enc.ecNbitsTotal() << 3
+	nbits := enc.nbits << 3
 	l := ILog(enc.rng)
 	r := enc.rng >> (uint(l-16) & 31)
 	b := (r >> 12) - 8
@@ -292,6 +276,7 @@ func (enc *Encoder) PatchInitialBits(val uint32, nbits uint) bool {
 
 // carryOut handles carry propagation - matches ec_enc_carry_out in libopus.
 func (enc *Encoder) carryOut(c uint32) {
+	enc.nbits += SymBits
 	if c != SymMax {
 		carry := c >> SymBits // 0 or 1
 		if enc.rem >= 0 {
@@ -310,6 +295,12 @@ func (enc *Encoder) carryOut(c uint32) {
 // normalize outputs bytes while range is below threshold.
 // Matches ec_enc_normalize in libopus.
 func (enc *Encoder) normalize() {
+	if enc.rng-1 < CodeBot {
+		enc.shiftOut()
+	}
+}
+
+func (enc *Encoder) shiftOut() {
 	for enc.rng != 0 && enc.rng <= CodeBot {
 		enc.carryOut(enc.val >> CodeShift)
 		enc.val = (enc.val << SymBits) & (CodeTop - 1)
@@ -433,7 +424,8 @@ func (enc *Encoder) EncodeBits(fl uint32, nbits uint) {
 	used += int(nbits)
 	enc.endWindow = window
 	enc.nendBits = uint(used)
-	enc.nbitsRaw += int(nbits)
+	enc.nbits += int(nbits)
+	enc.raw = true
 }
 
 // EncodeBit encodes a single bit. prob is probability of false on a 0-32768 scale.
@@ -457,7 +449,7 @@ func (enc *Encoder) EncodeBit(bit bool, prob uint16) {
 // value within the final [val, val+rng) interval.
 func (enc *Encoder) Flush() {
 	// If nothing was encoded, nothing to output.
-	if enc.rem < 0 && enc.ext == 0 && enc.val == 0 && enc.rng == CodeTop && enc.nbitsRaw == 0 {
+	if enc.rem < 0 && enc.ext == 0 && enc.val == 0 && enc.rng == CodeTop && !enc.raw {
 		return
 	}
 

@@ -57,6 +57,12 @@ type PacketReader struct {
 	haveEOS            bool
 	skippedGranule     int64
 	haveSkippedGranule bool
+	seenPage           bool
+	partialStartSeq    uint32
+	completedStartSeq  uint32
+	// maxPacketSize overrides MaxPacketSize when positive. Reader raises it
+	// while assembling the possibly huge OpusTags comment header.
+	maxPacketSize int
 }
 
 // NewPacketReader returns a stateful packet reader that borrows r. It accepts
@@ -72,6 +78,7 @@ func newPacketReaderAt(r io.Reader, serial, sequence uint32, allowOrphan bool) *
 		haveSerial:  true,
 		nextSeq:     sequence,
 		allowOrphan: allowOrphan,
+		seenPage:    true,
 	}
 }
 
@@ -81,6 +88,13 @@ func (r *PacketReader) Serial() (uint32, bool) { return r.serial, r.haveSerial }
 // EOS reports whether an EOS page has been read. Queued packets from that page
 // may still remain to be returned by Next.
 func (r *PacketReader) EOS() bool { return r.eos }
+
+func (r *PacketReader) packetLimit() int {
+	if r.maxPacketSize > 0 {
+		return r.maxPacketSize
+	}
+	return MaxPacketSize
+}
 
 // Next returns the next complete packet with caller-owned Data. It validates
 // page CRCs, serial numbers, sequences, and continuation. After queued EOS
@@ -126,7 +140,23 @@ func (r *PacketReader) readPage() error {
 	if page.Sequence != r.nextSeq {
 		return fmt.Errorf("%w: got %d, want %d", ErrSequence, page.Sequence, r.nextSeq)
 	}
+	if page.BOS() && (r.seenPage || page.Continued()) {
+		return fmt.Errorf("%w: invalid beginning-of-stream page", ErrInvalidHeaderType)
+	}
+	r.seenPage = true
 	r.nextSeq++
+	hasCompletion := false
+	for _, lace := range page.Segments {
+		if lace < 255 {
+			hasCompletion = true
+			break
+		}
+	}
+	// A granule on a page that completes no packet breaks RFC 7845 section 4,
+	// but nothing uses the value, so such a page stays readable.
+	if hasCompletion && page.GranulePosition == -1 {
+		return fmt.Errorf("%w: page completes a packet but has no granule", ErrInvalidGranule)
+	}
 
 	segments := page.Segments
 	pageData := page.Data
@@ -169,11 +199,14 @@ func (r *PacketReader) readPage() error {
 		if i == 0 && len(r.partial) == 0 && page.BOS() {
 			r.partialBOS = true
 		}
+		if len(r.partial) == 0 {
+			r.partialStartSeq = page.Sequence
+		}
 		size := int(lace)
-		if len(r.partial)+size > MaxPacketSize {
+		if limit := r.packetLimit(); len(r.partial)+size > limit {
 			r.partial = nil
 			r.partialBOS = false
-			return fmt.Errorf("%w: more than %d bytes", ErrPacketTooLarge, MaxPacketSize)
+			return fmt.Errorf("%w: more than %d bytes", ErrPacketTooLarge, limit)
 		}
 		r.partial = append(r.partial, pageData[offset:offset+size]...)
 		offset += size
@@ -184,12 +217,13 @@ func (r *PacketReader) readPage() error {
 				PageSequence: page.Sequence,
 				BOS:          r.partialBOS,
 			})
+			r.completedStartSeq = r.partialStartSeq
 			r.partial = r.partial[:0]
 			r.partialBOS = false
 		}
 	}
 	for i := range completed {
-		completed[i].FirstPacketOnPage = i == 0
+		completed[i].FirstPacketOnPage = i == 0 && !orphanCompleted
 		completed[i].LastPacketOnPage = i == len(completed)-1
 		if completed[i].LastPacketOnPage {
 			completed[i].GranulePosition = page.GranulePosition

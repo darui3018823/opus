@@ -1,6 +1,7 @@
 package opus
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -14,8 +15,8 @@ import (
 	"github.com/darui3018823/opus/internal/silk"
 )
 
-// Application selects encoder tuning for voice, general audio, or restricted
-// low-delay operation. Valid values are the Application* constants.
+// Application selects encoder tuning for voice or general audio, or one of the
+// restricted modes. Valid values are the Application* constants.
 type Application = int
 
 // EncoderProfile selects constructor defaults without changing the encoded
@@ -38,15 +39,16 @@ const (
 type SignalType = celt.SignalType
 
 const (
-	// SignalAuto lets the encoder derive a hint from the Application setting
-	// (VOIP → voice, Audio/RestrictedLowDelay → music).
+	// SignalAuto gives no hint. Under ModePolicyLibopus the encoder then
+	// estimates the content with the tonality analysis when it runs, and from
+	// the Application setting otherwise. Under ModePolicyLegacy the
+	// Application alone decides (VOIP → voice, every other one → music).
 	SignalAuto SignalType = celt.SignalUnknown
-	// SignalVoice marks speech-leaning content. The encoder uses narrower
-	// bandwidth tiers (matching ApplicationVOIP) and switches to short blocks
-	// more eagerly on plosive onsets.
+	// SignalVoice marks speech-leaning content. It favours SILK and hybrid
+	// packets and selects the voice bandwidth thresholds.
 	SignalVoice SignalType = celt.SignalVoice
-	// SignalMusic marks music or general audio content, applying wider
-	// bandwidth tiers and standard transient sensitivity.
+	// SignalMusic marks music or general audio content. It favours CELT
+	// packets and selects the music bandwidth thresholds.
 	SignalMusic SignalType = celt.SignalMusic
 )
 
@@ -103,9 +105,10 @@ type Encoder struct {
 	delayJoined []float64
 	// hybridFadeBuf holds a hybrid frame's faded CELT input.
 	hybridFadeBuf []float64
-	// silkInOut and silkDownmix back silkInput's result and its L/R
+	// silkInOut backs silkInput's result and its L/R
 	// downmix; the SILK encoder consumes them within the call that asked.
-	silkInOut, silkDownmix []float64
+	silkInOut   []float64
+	silkInOut16 []int16
 	// celtFadeBuf holds the faded CELT input of a SILK-only (redundancy) or
 	// CELT-only packet; it is used within the packet only.
 	celtFadeBuf []float64
@@ -146,9 +149,12 @@ type Encoder struct {
 	// count of the last SILK-coded packet (0 after a SILK re-init), which
 	// drives the resampler hand-over on mono<->stereo transitions.
 	silkPrevChannels int
-	// silkStaleSideBuf is the side channel's inputBuf during a stereo ->
-	// mono prefill at a new SILK rate (see silkInternalRateControl).
-	silkStaleSideBuf []int16
+	// silkStaleSideBuf / silkStaleSideDelay / silkStaleSideRes hold the side
+	// channel's old-rate inputBuf and resampler state during a stereo -> mono
+	// rate switch or prefill (see silkInternalRateControl / switchSILKRateMidStream).
+	silkStaleSideBuf   []int16
+	silkStaleSideDelay []int16
+	silkStaleSideRes   *silk.Resampler
 	// silkMinInternalRate / silkMaxInternalRate are the packet's
 	// silk_mode.minInternalSampleRate / maxInternalSampleRate.
 	silkMinInternalRate, silkMaxInternalRate int
@@ -485,14 +491,14 @@ func NewEncoderWithProfile(sampleRate, channels int, application Application, pr
 }
 
 // signalTypeForApplication maps an Opus application to the CELT content hint used
-// by application-driven encoder heuristics (e.g. the patch-transient
-// sensitivity). VOIP is treated as voice; general audio and restricted-low-delay
-// are treated as music/general.
+// by ModePolicyLegacy's bandwidth and SILK/hybrid selection. VOIP is treated as
+// voice; every other application (Audio, RestrictedLowDelay, RestrictedSILK and
+// RestrictedCELT) is treated as music/general.
 func signalTypeForApplication(application Application) celt.SignalType {
 	switch application {
 	case ApplicationVOIP:
 		return celt.SignalVoice
-	default: // ApplicationAudio, ApplicationRestrictedLowDelay
+	default: // Audio and the restricted applications
 		return celt.SignalMusic
 	}
 }
@@ -576,8 +582,8 @@ func (e *Encoder) inputScratch(n int) []float64 {
 
 // Encode24 encodes interleaved signed 24-bit PCM stored in int32 values.
 // The nominal input range is [-8388608, 8388607]. frameSize is samples per
-// channel, and pcm must contain at least frameSize*Channels() values unless a
-// fixed expert duration selects a smaller prefix.
+// channel, and pcm must contain at least frameSize*Channels() values, also when
+// a fixed expert duration codes only a prefix of them.
 func (e *Encoder) Encode24(pcm []int32, frameSize int) ([]byte, error) {
 	selectedFrameSize, err := e.selectEncodeFrameSize(frameSize)
 	if err != nil {
@@ -953,18 +959,28 @@ func (e *Encoder) encodeDecidedFrameCore(pcm []float64, frameSize, nFrames, maxD
 	}
 	if decision.mode == framing.ModeSILKOnly && e.silkEncoder != nil {
 		celtToSilk := e.prevMode == framing.ModeCELTOnly
+		libopusSILKPath := e.silkOnlyLibopusPath(nFrames)
+		var prevHBGain float32
+		var prevWidthQ14, targetWidthQ14 int
 		if e.libopusModePolicy {
 			celtToSilk = decision.redundancy && decision.celtToSilk
-			// HB_gain is unity and the stereo width follows the equivalent
-			// rate on a SILK-only packet; the fades still shape the CELT
-			// input a redundant frame is coded from.
-			if e.prevHBGain < 1 || e.channels == 2 {
+			prevHBGain = e.prevHBGain
+			prevWidthQ14 = e.hybridStereoWidthQ14
+			targetWidthQ14 = celtOnlyStereoWidthQ14(decision.equivRate)
+			if libopusSILKPath {
+				// Update the fade state unconditionally (matching opus_encode_native
+				// and DTX rollback), but defer copying and fading celtPCM until a
+				// redundant CELT frame actually needs it.
+				if e.stereoWidthFades(targetWidthQ14) {
+					e.hybridStereoWidthQ14 = targetWidthQ14
+				}
+			} else if e.prevHBGain < 1 || e.stereoWidthFades(targetWidthQ14) {
 				faded := append(e.celtFadeBuf[:0], celtPCM...)
 				e.celtFadeBuf = faded
 				if e.prevHBGain < 1 {
 					applyGainFade(faded, e.prevHBGain, 1, e.channels, e.sampleRate)
 				}
-				e.applyStereoWidthFade(faded, celtOnlyStereoWidthQ14(decision.equivRate))
+				e.applyStereoWidthFade(faded, targetWidthQ14)
 				celtPCM = faded
 			}
 			e.prevHBGain = 1
@@ -973,10 +989,10 @@ func (e *Encoder) encodeDecidedFrameCore(pcm []float64, frameSize, nFrames, maxD
 		}
 		var out []byte
 		var err error
-		if e.silkOnlyLibopusPath(nFrames) {
+		if libopusSILKPath {
 			// opus_encode_native's single-frame SILK-only packet: rate,
 			// redundancy, internal sample rate control and prefills.
-			out, err = e.encodeSILKOnlyPacketLibopus(pcm, celtPCM, nFrames, decision, maxDataBytes, silkPrefill, decision.silkPrefill2)
+			out, err = e.encodeSILKOnlyPacketLibopus(pcm, celtPCM, nFrames, decision, maxDataBytes, silkPrefill, decision.silkPrefill2, prevHBGain, prevWidthQ14, targetWidthQ14)
 		} else {
 			if err := e.selectSILKInternalRate(frameSize, decision.bandwidth); err != nil {
 				return nil, err
@@ -1119,14 +1135,17 @@ func (e *Encoder) encodeDecidedFrameCore(pcm []float64, frameSize, nFrames, maxD
 		if e.libopusModePolicy {
 			celtMax = maxDataBytes - 1
 		}
-		compressed, err := e.encodeOneCELTFrameMax(celtPCM, celtMax)
+		compressed, err := e.encodeOneCELTFrameShared(celtPCM, celtMax)
 		if err != nil {
 			return nil, err
 		}
 		e.prevMode = framing.ModeCELTOnly
 		e.prevStreamChannels = streamChannels
 		e.lastFinalRange = e.celtEncoder.FinalRange()
-		return append([]byte{toc}, compressed...), nil
+		packet := make([]byte, 1+len(compressed))
+		packet[0] = toc
+		copy(packet[1:], compressed)
+		return packet, nil
 	}
 
 	// Encode each 20 ms chunk continuously (the resampler and CELT encoder keep
@@ -1571,8 +1590,12 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 	for k := 0; k < nFrames; k++ {
 		chunk := pcm[k*inputChunkLen : (k+1)*inputChunkLen]
 		celtChunk := celtPCM[k*inputChunkLen : (k+1)*inputChunkLen]
-		silkPCM := e.silkInput(chunk, silkChunkLen)
-		celtInput := e.celtInputFrame(celtChunk)
+		var silkPCM16, silkLeft16, silkRight16 []int16
+		if streamChannels == 2 {
+			silkLeft16, silkRight16 = e.silkInputStereoPlanarInt16(chunk, silkFrameSize)
+		} else {
+			silkPCM16 = e.silkInputInt16(chunk, silkChunkLen)
+		}
 
 		// CELT->SILK redundancy is carried by the first frame; SILK->CELT
 		// redundancy is carried by the last frame (libopus frame_redundancy).
@@ -1595,7 +1618,12 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		if err := e.silkEncoder.SetFrameMs(e.silkFrameMsOrDefault()); err != nil {
 			return nil, false, err
 		}
-		err := e.silkEncoder.EncodeMultiWithEncoder(enc, silkPCM, 1)
+		var err error
+		if streamChannels == 2 {
+			err = e.silkEncoder.EncodeMultiStereoPlanarInt16WithEncoder(enc, silkLeft16, silkRight16, 1)
+		} else {
+			err = e.silkEncoder.EncodeMultiInt16WithEncoder(enc, silkPCM16, 1)
+		}
 		if cbr {
 			e.silkEncoder.SetRateMode(silk.RateModeCBR)
 		}
@@ -1617,28 +1645,27 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 			// No high-band attenuation under surround masking.
 			hbGain = 1
 		}
-		if e.prevHBGain < 1 || hbGain < 1 {
-			// Fade a copy: celtPCM stays the unfaded input.
-			e.hybridFadeBuf = append(e.hybridFadeBuf[:0], celtChunk...)
-			celtChunk = e.hybridFadeBuf
-			applyGainFade(celtChunk, e.prevHBGain, hbGain, e.channels, e.sampleRate)
-			celtInput = e.celtInputFrame(celtChunk)
-		}
-		e.prevHBGain = hbGain
-		// Stereo width for the CELT input: SILK's smoothed width for a stereo
-		// hybrid stream, the equivalent-rate ramp for a mono stream.
+		doGainFade := e.prevHBGain < 1 || hbGain < 1
+		widthQ14 := 1 << 14
+		doWidthFade := false
 		if e.channels == 2 {
-			widthQ14 := celtOnlyStereoWidthQ14(e.celtEquivRate(e.streamChannelsOrInput()))
+			widthQ14 = celtOnlyStereoWidthQ14(e.celtEquivRate(e.streamChannelsOrInput()))
 			if e.streamChannelsOrInput() == 2 {
 				widthQ14 = e.silkEncoder.StereoWidthQ14()
 			}
-			// celtChunk may already be hybridFadeBuf; copying it onto itself
-			// is a no-op.
-			e.hybridFadeBuf = append(e.hybridFadeBuf[:0], celtChunk...)
-			celtChunk = e.hybridFadeBuf
-			e.applyStereoWidthFade(celtChunk, widthQ14)
-			celtInput = e.celtInputFrame(celtChunk)
+			doWidthFade = e.stereoWidthFades(widthQ14)
 		}
+		if doGainFade || doWidthFade {
+			// Fade directly from celtChunk into hybridFadeBuf in one pass so
+			// celtPCM stays the unfaded input without a separate upfront copy.
+			e.hybridFadeBuf = slices.Grow(e.hybridFadeBuf[:0], len(celtChunk))[:len(celtChunk)]
+			e.applyHybridFadesInto(e.hybridFadeBuf, celtChunk, doGainFade, e.prevHBGain, hbGain, doWidthFade, e.hybridStereoWidthQ14, widthQ14)
+			if doWidthFade {
+				e.hybridStereoWidthQ14 = widthQ14
+			}
+			celtChunk = e.hybridFadeBuf
+		}
+		e.prevHBGain = hbGain
 
 		// Redundancy flag (logp 12) is written between SILK and CELT, then
 		// celt_to_silk (0 for SILK->CELT) and the redundant frame length. The gate
@@ -1739,8 +1766,9 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		chosenBytes := targetBytes
 		var celtErr error
 		if enc.ECTell() <= 8*targetBytes {
+			celtInput := e.celtInputFrame(celtChunk)
 			chosenBytes, celtErr = e.celtEncoder.EncodeHybrid(
-				celtInput, enc, targetBytes, 17, celtEnd, isSilentPCM(celtChunk),
+				celtInput, enc, targetBytes, 17, celtEnd, false,
 			)
 		}
 		e.celtEncoder.SetRateMode(e.rateMode)
@@ -1837,6 +1865,13 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 		frames = append(frames, frame)
 	}
 
+	e.lastFinalRange = rangeFinal
+	if nFrames == 1 && e.padBytes <= 0 {
+		packet := make([]byte, 1+len(frames[0]))
+		packet[0] = toc
+		copy(packet[1:], frames[0])
+		return packet, redundancyEmitted, nil
+	}
 	// Each frame is padded to its own targetBytes. In CBR those are equal, so
 	// pass vbr=false (compact code 1 for 2 frames); in VBR they vary, so the
 	// variable-length packing path (length prefixes / code 2/3) is required.
@@ -1844,7 +1879,6 @@ func (e *Encoder) encodeHybridPacket(pcm, celtPCM []float64, nFrames, bw int, re
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to pack hybrid stream: %w", err)
 	}
-	e.lastFinalRange = rangeFinal
 	return append([]byte{toc | byte(code)}, payload...), redundancyEmitted, nil
 }
 
@@ -2351,12 +2385,14 @@ func celtEncoderIndex(frameSize int) int {
 // encodeOneCELTFrame resamples one 20 ms PCM chunk (if needed) and encodes it
 // into a single CELT frame payload (no TOC byte).
 func (e *Encoder) encodeOneCELTFrame(pcm []float64) ([]byte, error) {
-	return e.encodeOneCELTFrameMax(pcm, 0)
+	frame, err := e.encodeOneCELTFrameShared(pcm, 0)
+	return bytes.Clone(frame), err
 }
 
-// encodeOneCELTFrameMax is encodeOneCELTFrame with nb_compr_bytes bounded by
-// maxBytes when maxBytes > 0 (opus_encode_frame_native's max_data_bytes - 1).
-func (e *Encoder) encodeOneCELTFrameMax(pcm []float64, maxBytes int) ([]byte, error) {
+// encodeOneCELTFrameShared is encodeOneCELTFrame with nb_compr_bytes bounded
+// by maxBytes when maxBytes > 0 (opus_encode_frame_native's max_data_bytes -
+// 1). The next CELT frame overwrites the result.
+func (e *Encoder) encodeOneCELTFrameShared(pcm []float64, maxBytes int) ([]byte, error) {
 	streamChannels := e.celtStreamChannels()
 	e.celtEncoder.SetStreamChannels(streamChannels)
 	if width := celtOnlyStereoWidthQ14(e.celtEquivRate(streamChannels)); e.stereoWidthFades(width) {
@@ -2373,7 +2409,7 @@ func (e *Encoder) encodeOneCELTFrameMax(pcm []float64, maxBytes int) ([]byte, er
 	var compressed []byte
 	var err error
 	if maxBytes > 0 {
-		compressed, err = e.celtEncoder.EncodeMax(celtInput, maxBytes)
+		compressed, err = e.celtEncoder.EncodeMaxShared(celtInput, maxBytes)
 	} else {
 		compressed, err = e.celtEncoder.Encode(celtInput)
 	}
@@ -2390,48 +2426,11 @@ func (e *Encoder) encodeOneCELTFrameMax(pcm []float64, maxBytes int) ([]byte, er
 // int16/32768 values and has exactly want samples (interleaved).
 func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 	if e.channels == 2 && e.streamChannels == 1 {
-		// nChannelsAPI == 2, nChannelsInternal == 1: combine L/R before the
-		// mono channel's resampler; on the first mono frame after a stereo
-		// packet both resamplers run and their outputs are averaged.
-		e.silkDownmix = silk.DownmixToMonoInto(e.silkDownmix, pcm)
-		mono := e.silkDownmix
-		if len(e.silkInputResamplers) == 0 {
-			return mono
-		}
-		in := slices.Grow(e.silkInScratch[0][:0], len(mono))[:len(mono)]
-		silk.Float2Int16s(in, mono)
-		e.silkInScratch[0] = in
-		out0 := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in)
-		e.silkResScratch[0] = out0
-		if e.silkPrevChannels == 2 && len(e.silkInputResamplers) > 1 {
-			// Only the first SILK frame is averaged (nFramesEncoded == 0),
-			// and only its input runs through the side resampler.
-			firstIn := min(len(in), e.sampleRate*e.silkFrameMsOrDefault()/1000)
-			out1 := e.silkInputResamplers[1].ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
-			e.silkResScratch[1] = out1
-			firstOut := min(len(out0), e.silkSampleRate*e.silkFrameMsOrDefault()/1000)
-			for i := range out0[:firstOut] {
-				switch {
-				case i < len(out1):
-					out0[i] = int16((int32(out0[i]) + int32(out1[i])) >> 1)
-				case e.silkStaleSideBuf != nil:
-					// The side channel ran at a lower rate: past its own
-					// output, its inputBuf holds what earlier frames left.
-					var stale int32
-					if 2+i < len(e.silkStaleSideBuf) {
-						stale = int32(e.silkStaleSideBuf[2+i])
-					}
-					out0[i] = int16((int32(out0[i]) + stale) >> 1)
-				}
-			}
-		}
-		out := growFloat64s(e.silkInOut, want)
+		in := e.silkInputMono(pcm, want)
+		out := growFloat64s(e.silkInOut, len(in))
 		e.silkInOut = out
-		clear(out)
-		for i := range out {
-			if i < len(out0) {
-				out[i] = float64(out0[i]) / 32768
-			}
+		for i, v := range in {
+			out[i] = float64(v) / 32768
 		}
 		return out
 	}
@@ -2464,6 +2463,189 @@ func (e *Encoder) silkInput(pcm []float64, want int) []float64 {
 		}
 	}
 	e.silkInOut = out
+	return out
+}
+
+// silkInputStereoPlanarInt16 converts and resamples stereo float64 input
+// directly into planar per-channel int16 slices of length wantPerCh, avoiding
+// an interleave/deinterleave round-trip across the SILK encoder boundary.
+func (e *Encoder) silkInputStereoPlanarInt16(pcm []float64, wantPerCh int) ([]int16, []int16) {
+	n := len(pcm) / 2
+	e.silkInPairs = slices.Grow(e.silkInPairs[:0], 2*n)[:2*n]
+	silk.Float2Int16s(e.silkInPairs, pcm[:2*n])
+	in0 := slices.Grow(e.silkInScratch[0][:0], n)[:n]
+	in1 := slices.Grow(e.silkInScratch[1][:0], n)[:n]
+	pairs := e.silkInPairs[:2*n]
+	d0, d1 := in0, in1
+	for len(d0) >= 4 {
+		d0[0], d1[0] = pairs[0], pairs[1]
+		d0[1], d1[1] = pairs[2], pairs[3]
+		d0[2], d1[2] = pairs[4], pairs[5]
+		d0[3], d1[3] = pairs[6], pairs[7]
+		d0, d1, pairs = d0[4:], d1[4:], pairs[8:]
+	}
+	for i := range d0 {
+		d0[i] = pairs[2*i]
+		d1[i] = pairs[2*i+1]
+	}
+	e.silkInScratch[0], e.silkInScratch[1] = in0, in1
+	if len(e.silkInputResamplers) == 0 {
+		if n == wantPerCh {
+			return in0, in1
+		}
+		out0 := slices.Grow(e.silkResScratch[0][:0], wantPerCh)[:wantPerCh]
+		out1 := slices.Grow(e.silkResScratch[1][:0], wantPerCh)[:wantPerCh]
+		c0 := copy(out0, in0)
+		clear(out0[c0:])
+		c1 := copy(out1, in1)
+		clear(out1[c1:])
+		e.silkResScratch[0], e.silkResScratch[1] = out0, out1
+		return out0, out1
+	}
+	res0 := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in0)
+	res1 := e.silkInputResamplers[1].ProcessAppend(e.silkResScratch[1][:0], in1)
+	if len(res0) < wantPerCh {
+		old := len(res0)
+		res0 = slices.Grow(res0, wantPerCh-old)[:wantPerCh]
+		clear(res0[old:])
+	} else {
+		res0 = res0[:wantPerCh]
+	}
+	if len(res1) < wantPerCh {
+		old := len(res1)
+		res1 = slices.Grow(res1, wantPerCh-old)[:wantPerCh]
+		clear(res1[old:])
+	} else {
+		res1 = res1[:wantPerCh]
+	}
+	e.silkResScratch[0], e.silkResScratch[1] = res0, res1
+	return res0, res1
+}
+
+// silkInputMono is silk_Encode's nChannelsAPI == 2, nChannelsInternal == 1
+// input: it combines L/R before the mono channel's resampler. On the first
+// mono frame after a stereo packet both resamplers run and their outputs are
+// averaged.
+func (e *Encoder) silkInputMono(pcm []float64, want int) []int16 {
+	defer func() {
+		e.silkStaleSideBuf = nil
+		e.silkStaleSideDelay = nil
+		e.silkStaleSideRes = nil
+	}()
+	in := silk.DownmixToMonoInt16Into(e.silkInScratch[0], pcm)
+	e.silkInScratch[0] = in
+	// Only the first SILK frame is averaged (nFramesEncoded == 0), and only
+	// its input runs through the side resampler.
+	firstIn := min(len(in), e.sampleRate*e.silkFrameMsOrDefault()/1000)
+	if len(e.silkInputResamplers) == 0 {
+		if e.silkPrevChannels == 2 && e.silkStaleSideRes != nil {
+			// New rate equals API rate, old side channel ran at a different
+			// rate: compute the old side resampler output for the first
+			// mono frame and let the front end average it before inputBuf+1.
+			out1 := e.silkStaleSideRes.ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
+			e.silkResScratch[1] = out1
+			e.silkEncoder.SetFirstFrameSideAverage(out1, e.silkStaleSideBuf)
+		}
+		return in
+	}
+	out0 := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in)
+	e.silkResScratch[0] = out0
+	if e.silkPrevChannels == 2 {
+		firstOut := min(len(out0), e.silkSampleRate*e.silkFrameMsOrDefault()/1000)
+		var out1 []int16
+		switch {
+		case e.silkStaleSideDelay != nil:
+			// Old side channel ran at the API rate (pure delay line).
+			d := len(e.silkStaleSideDelay)
+			out1 = slices.Grow(e.silkResScratch[1][:0], firstIn)[:firstIn]
+			copy(out1, e.silkStaleSideDelay[:min(d, firstIn)])
+			if firstIn > d {
+				copy(out1[d:], in[:firstIn-d])
+			}
+			e.silkResScratch[1] = out1
+		case e.silkStaleSideRes != nil:
+			out1 = e.silkStaleSideRes.ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
+			e.silkResScratch[1] = out1
+		case len(e.silkInputResamplers) > 1:
+			out1 = e.silkInputResamplers[1].ProcessAppend(e.silkResScratch[1][:0], in[:firstIn])
+			e.silkResScratch[1] = out1
+		}
+		if out1 != nil {
+			for i := range out0[:firstOut] {
+				switch {
+				case i < len(out1):
+					out0[i] = int16((int32(out0[i]) + int32(out1[i])) >> 1)
+				case e.silkStaleSideBuf != nil:
+					// The side channel ran at a lower rate: past its own
+					// output, its inputBuf holds what earlier frames left.
+					var stale int32
+					if 2+i < len(e.silkStaleSideBuf) {
+						stale = int32(e.silkStaleSideBuf[2+i])
+					}
+					out0[i] = int16((int32(out0[i]) + stale) >> 1)
+				}
+			}
+		}
+	}
+	if len(out0) == want {
+		return out0
+	}
+	out := slices.Grow(e.silkInOut16[:0], want)[:want]
+	clear(out[copy(out, out0):])
+	e.silkInOut16 = out
+	return out
+}
+
+// silkInputInt16 is silkInput returning int16 samples directly, avoiding the
+// int16 -> float64 -> int16 round-trip across the SILK encoder boundary.
+func (e *Encoder) silkInputInt16(pcm []float64, want int) []int16 {
+	if e.channels == 2 && e.streamChannels == 1 {
+		return e.silkInputMono(pcm, want)
+	}
+	if len(e.silkInputResamplers) == 0 {
+		out := slices.Grow(e.silkInOut16[:0], len(pcm))[:len(pcm)]
+		silk.Float2Int16s(out, pcm)
+		e.silkInOut16 = out
+		return out
+	}
+	ch := e.channels
+	n := len(pcm) / ch
+	if ch == 1 {
+		in := slices.Grow(e.silkInScratch[0][:0], n)[:n]
+		silk.Float2Int16s(in, pcm[:n])
+		res := e.silkInputResamplers[0].ProcessAppend(e.silkResScratch[0][:0], in)
+		e.silkInScratch[0], e.silkResScratch[0] = in, res
+		if len(res) == want {
+			return res
+		}
+		out := slices.Grow(e.silkInOut16[:0], want)[:want]
+		nCopy := copy(out, res)
+		clear(out[nCopy:])
+		e.silkInOut16 = out
+		return out
+	}
+	e.silkInPairs = slices.Grow(e.silkInPairs[:0], 2*n)[:2*n]
+	silk.Float2Int16s(e.silkInPairs, pcm[:2*n])
+	out := slices.Grow(e.silkInOut16[:0], want)[:want]
+	wantPerCh := want / ch
+	for c := 0; c < ch; c++ {
+		in := slices.Grow(e.silkInScratch[c][:0], n)[:n]
+		pairs := e.silkInPairs[:2*len(in)]
+		for i := range in {
+			in[i] = pairs[2*i+c]
+		}
+		res := e.silkInputResamplers[c].ProcessAppend(e.silkResScratch[c][:0], in)
+		e.silkInScratch[c], e.silkResScratch[c] = in, res
+		m := min(len(res), wantPerCh)
+		dst := out[c:]
+		for i, v := range res[:m] {
+			dst[i*ch] = v
+		}
+		for i := m; i < wantPerCh; i++ {
+			dst[i*ch] = 0
+		}
+	}
+	e.silkInOut16 = out
 	return out
 }
 
@@ -2502,7 +2684,9 @@ func (e *Encoder) delayedCELTInput(pcm []float64) []float64 {
 	e.delayJoined = growFloat64s(e.delayJoined, d+len(pcm))
 	joined := e.delayJoined
 	copy(joined, e.delayBuffer)
-	copy(joined[d:], pcm) // nothing to do for conditionInput's result
+	if len(pcm) > 0 && &joined[d] != &pcm[0] {
+		copy(joined[d:], pcm)
+	}
 	copy(e.delayBuffer, joined[len(pcm):])
 	return joined[:len(pcm)]
 }
@@ -2550,8 +2734,9 @@ func padOrTrim[T float32 | float64](data []T, targetLen int) []T {
 // BitrateMax when that policy is configured.
 func (e *Encoder) Bitrate() int { return e.bitrateSetting }
 
-// EffectiveBitrate returns the numeric bitrate currently applied internally.
-// For BitrateAuto and BitrateMax this is updated for each encoded frame size.
+// EffectiveBitrate returns the numeric bitrate the setting resolves to for the
+// current frame size, limited to 1275 bytes per Opus frame. For BitrateAuto and
+// BitrateMax this is updated for each encoded frame size.
 func (e *Encoder) EffectiveBitrate() int {
 	if e.reportedBitrate > 0 {
 		return e.reportedBitrate
@@ -2577,7 +2762,8 @@ func (e *Encoder) Channels() int { return e.channels }
 
 // Lookahead returns the codec lookahead in samples at the encoder input rate:
 // the CELT overlap (Fs/400) plus the Opus-layer delay compensation (Fs/250,
-// zero for restricted low delay), like OPUS_GET_LOOKAHEAD.
+// omitted for restricted low delay and restricted CELT), like
+// OPUS_GET_LOOKAHEAD.
 func (e *Encoder) Lookahead() int {
 	// OPUS_GET_LOOKAHEAD adds st->delay_compensation except for the
 	// restricted low-delay and CELT applications (RESTRICTED_SILK reports
@@ -2588,12 +2774,17 @@ func (e *Encoder) Lookahead() int {
 	return e.sampleRate/400 + e.sampleRate/250
 }
 
-// FinalRange returns the XOR of the entropy coder final ranges for the most
-// recently encoded packet's constituent Opus frames.
+// FinalRange returns the entropy coder final range of the most recently encoded
+// packet. Under ModePolicyLibopus it is that of the packet's last Opus frame,
+// like OPUS_GET_FINAL_RANGE and Decoder.FinalRange. Under ModePolicyLegacy, CELT
+// and hybrid packets of several frames report the XOR of the frames' ranges
+// instead.
 func (e *Encoder) FinalRange() uint32 { return e.lastFinalRange }
 
-// InDTX reports whether the most recently encoded packet used the encoder's
-// DTX silence path.
+// InDTX reports whether the encoder was in DTX after the most recently encoded
+// packet. Under ModePolicyLibopus this is OPUS_GET_IN_DTX: it is also true for
+// the full frame that completes the 200 ms of inactivity and for the full
+// frames that refresh a longer DTX period.
 func (e *Encoder) InDTX() bool {
 	if e.libopusModePolicy {
 		return e.libopusInDTX()
@@ -2623,8 +2814,10 @@ func (e *Encoder) ExpertFrameDuration() ExpertFrameDuration {
 }
 
 // SetForceChannels controls the channel count written to the Opus stream.
-// ChannelsAuto uses the constructor channel count. A stereo encoder may be
-// forced to mono; forcing stereo from a mono input is invalid.
+// With ChannelsAuto, ModePolicyLibopus codes a stereo input as mono at low
+// bitrates, as libopus does, and ModePolicyLegacy uses the constructor channel
+// count. A stereo encoder may be forced to mono; forcing stereo from a mono
+// input is invalid.
 func (e *Encoder) SetForceChannels(channels int) error {
 	if channels != ChannelsAuto && channels != ChannelsMono && channels != ChannelsStereo {
 		return fmt.Errorf("%w: invalid forced channel count %d", ErrBadArg, channels)
@@ -2663,12 +2856,12 @@ func (e *Encoder) SetPredictionDisabled(disabled bool) {
 	e.predictionDisabled = disabled
 }
 
-// PredictionDisabled reports whether predictive mode routing is disabled.
+// PredictionDisabled reports the SetPredictionDisabled setting.
 func (e *Encoder) PredictionDisabled() bool { return e.predictionDisabled }
 
 // SetPhaseInversionDisabled disables CELT intensity-stereo phase inversion.
-// This is intended for compatibility with downmixing pipelines; disabling it
-// is not compliant with the Opus specification.
+// This improves the quality of a mono downmix of the decoded audio, at a small
+// cost in stereo quality. The packets remain standard Opus.
 //
 // A RESTRICTED_SILK encoder has no CELT layer: like libopus it ignores the
 // setting and PhaseInversionDisabled reports false.
@@ -2899,10 +3092,11 @@ func (e *Encoder) syncSILKRateMode() {
 // SetMaxPacketSize sets the size of the output buffer that libopus's
 // opus_encode would receive (max_data_bytes): no packet is longer, a VBR
 // packet of more than one frame shares it between its frames, and a CBR
-// packet above 1276 bytes uses it as the packet size limit. It takes effect
-// only under ModePolicyLibopus: ModePolicyLegacy stores the value (and
-// MaxPacketSize returns it) but does not limit its packets by it. The default
-// is 1500 bytes. n must be positive.
+// packet above 1276 bytes uses it as the packet size limit. SetPacketPadding
+// adds its bytes on top of this limit. It takes effect only under
+// ModePolicyLibopus: ModePolicyLegacy stores the value (and MaxPacketSize
+// returns it) but does not limit its packets by it. The default is 1500
+// bytes. n must be positive.
 func (e *Encoder) SetMaxPacketSize(n int) error {
 	if n < 1 {
 		return fmt.Errorf("%w: max packet size %d", ErrBadArg, n)
@@ -2926,14 +3120,16 @@ func (e *Encoder) outBufferBytes() int {
 	return defaultOutDataBytes
 }
 
-// SetPacketPadding sets the number of code-3 padding-data bytes appended to each
-// emitted packet (RFC 6716 §3.2.5). When n > 0, every packet is encoded as a
-// code-3 packet with the padding flag set and n zero bytes appended at the end;
-// the padding does not affect the decoded audio (the decoder strips it). This is
-// useful for increasing or obscuring the payload length; because the encoded
-// audio size may vary, a fixed n does not guarantee a fixed total packet size.
-// Use PacketPad when an already encoded packet must reach an exact total size.
-// n <= 0 disables padding (the default), restoring compact framing selection.
+// SetPacketPadding sets the number of trailing padding-data bytes appended to
+// each emitted packet (RFC 6716 §3.2.5). When n > 0, emitted packets use code-3
+// framing with the padding flag set: a padding-count run precedes the frame
+// data and n zero bytes are appended at the end. The packet grows by slightly
+// more than n, because the code-3 framing and the count run add bytes too. The
+// padding does not affect decoded audio (the decoder strips it). This is useful
+// for increasing or obscuring the payload length; because the encoded audio
+// size may vary, a fixed n does not guarantee a fixed total packet size. Use
+// PacketPad when an encoded packet must reach an exact total size. n <= 0
+// disables padding (the default), restoring compact framing selection.
 func (e *Encoder) SetPacketPadding(n int) {
 	if n < 0 {
 		n = 0
@@ -2941,13 +3137,17 @@ func (e *Encoder) SetPacketPadding(n int) {
 	e.padBytes = n
 }
 
-// SetDTX enables or disables discontinuous transmission. When enabled, frames
-// the encoder detects as silent are emitted as minimal packets (a few bytes)
-// instead of being padded to the target size. This reduces bitrate during
-// silence. The decoder reconstructs such frames as digital silence. DTX is off
-// by default. The reduction is effective in any rate mode; in CBR it overrides
-// the fixed-size padding for silent CELT frames, while SILK digital-silence
-// frames are kept compact even without DTX.
+// SetDTX enables or disables discontinuous transmission. It is off by default.
+//
+// Under ModePolicyLibopus, DTX follows libopus: after 200 ms without activity,
+// inactive frames are sent as one-byte TOC-only packets for up to 400 ms before
+// a full frame is coded again. InDTX reports the encoder's DTX state.
+//
+// Under ModePolicyLegacy, silent frames are emitted as minimal packets (a few
+// bytes) instead of being padded to the target size; in CBR this overrides the
+// fixed-size padding for silent CELT frames, while SILK digital-silence frames
+// stay compact even without DTX. The decoder reconstructs DTX frames as
+// silence.
 func (e *Encoder) SetDTX(enabled bool) {
 	e.dtx = enabled
 	e.celtEncoder.SetDTX(e.celtDTX())
@@ -2957,11 +3157,10 @@ func (e *Encoder) SetDTX(enabled bool) {
 func (e *Encoder) DTX() bool { return e.dtx }
 
 // SetInbandFEC enables or disables SILK inband forward error correction (LBRR).
-// When enabled together with a non-zero packet-loss percentage, SILK-only
-// packets carry a low-bitrate redundant copy of the previous packet's frame(s),
-// which a decoder can recover via its decode_fec path after a lost packet.
-// FEC applies to SILK-only and hybrid speech paths; it is off by default and has
-// no effect on CELT-only packets.
+// When enabled together with a non-zero packet-loss percentage, SILK-only and
+// hybrid speech packets carry a low-bitrate redundant copy of the previous
+// packet's frame(s), which a decoder can recover via its decode_fec path after a
+// lost packet. It is off by default and has no effect on CELT-only packets.
 func (e *Encoder) SetInbandFEC(enabled bool) {
 	if enabled {
 		_ = e.SetInbandFECMode(InbandFECOn)
@@ -3034,11 +3233,11 @@ func (e *Encoder) syncSILKFEC() {
 	e.silkEncoder.SetInbandFEC(e.useInbandFEC && e.packetLossPerc > 0)
 }
 
-// SetApplication changes the application mode. When SignalType is Auto, this
-// re-derives the effective CELT content hint (voice for VOIP, music otherwise),
-// which influences bandwidth selection and transient sensitivity; an explicit
-// SignalVoice or SignalMusic request remains pinned.
-// Invalid application values return ErrBadArg and leave the encoder unchanged.
+// SetApplication changes the application mode. An explicit SignalVoice or
+// SignalMusic hint is kept. ApplicationRestrictedSILK and
+// ApplicationRestrictedCELT are fixed at creation: selecting one of them, or
+// calling SetApplication on an encoder created with one, returns ErrBadArg, as
+// does an invalid value. The encoder is then unchanged.
 func (e *Encoder) SetApplication(application Application) error {
 	if !isValidApplication(application) {
 		return fmt.Errorf("%w: unsupported application %d", ErrBadArg, application)
@@ -3057,10 +3256,10 @@ func (e *Encoder) SetApplication(application Application) error {
 	return nil
 }
 
-// SetSignalType overrides the content hint used by encoder heuristics.
-// SignalAuto (the default) re-derives the hint from the current Application
-// setting (VOIP → voice, otherwise music). Calling this with SignalVoice or
-// SignalMusic pins the hint regardless of subsequent Application changes.
+// SetSignalType sets the content hint (OPUS_SET_SIGNAL) that influences the
+// automatic mode and bandwidth decisions. SignalVoice and SignalMusic stay in
+// effect across Application changes; SignalAuto (the default) returns to the
+// encoder's own estimate.
 func (e *Encoder) SetSignalType(s SignalType) {
 	e.signalSetting = s
 	e.syncSignalType()
@@ -3091,7 +3290,8 @@ func (e *Encoder) MaxBandwidth() int { return e.maxBandwidth }
 // selection (it is still clamped to the input sample rate's Nyquist limit). Pass
 // BandwidthAuto to return to automatic selection (the default). bw must be
 // BandwidthAuto or one of the public Bandwidth* constants. CELT has no
-// medium-band mode, so BandwidthMediumband is rounded up to BandwidthWideband.
+// medium-band mode, so BandwidthMediumband becomes BandwidthWideband in a
+// CELT-only packet.
 func (e *Encoder) SetBandwidth(bw int) error {
 	if bw != BandwidthAuto && !isValidBandwidth(bw) {
 		return fmt.Errorf("%w: %w: %d", ErrBadArg, ErrUnsupportedBandwidth, bw)
@@ -3100,9 +3300,11 @@ func (e *Encoder) SetBandwidth(bw int) error {
 	return nil
 }
 
-// Bandwidth reports the policy-selected bandwidth before PCM content analysis,
-// as a public Bandwidth* constant. Automatic encoding may narrow an individual
-// packet further; use PacketGetBandwidth on the emitted packet to observe it.
+// Bandwidth predicts the bandwidth from the current settings with
+// ModePolicyLegacy's rules, before any PCM analysis, as a public Bandwidth*
+// constant. A coded packet can be narrower, and under ModePolicyLibopus also
+// wider. Unlike OPUS_GET_BANDWIDTH it does not report the last coded bandwidth;
+// use PacketGetBandwidth on the emitted packet for that.
 func (e *Encoder) Bandwidth() int {
 	if e.shouldEncodeSILKOnly() {
 		bw, _ := nativeSilkFramingBandwidth(e.silkSampleRate)
@@ -3273,9 +3475,15 @@ func (e *Encoder) Reset() error {
 		}
 	}
 	if silkRate, ok := silkEncodeSampleRate(e.sampleRate); ok && e.silkSampleRate != silkRate {
+		var allowSwitch, inWB bool
+		if e.silkEncoder != nil {
+			allowSwitch = e.silkEncoder.AllowBandwidthSwitch()
+			inWB = e.silkEncoder.InWBModeWithoutVariableLP()
+		}
 		if err := e.rebuildSILKEncoder(silkRate); err != nil {
 			return err
 		}
+		e.silkEncoder.HoldControlState(allowSwitch, inWB)
 	} else if e.silkEncoder != nil {
 		e.silkEncoder.Reset()
 		for _, r := range e.silkInputResamplers {
@@ -3306,6 +3514,9 @@ func (e *Encoder) Reset() error {
 	e.silkOpusCanSwitch = false
 	e.nonfinalFrame = false
 	e.silkPrevChannels = 0
+	e.silkStaleSideBuf = nil
+	e.silkStaleSideDelay = nil
+	e.silkStaleSideRes = nil
 	clear(e.celtPrefillTail)
 	e.streamStarted = false
 	e.peakSignalEnergy = 0
@@ -3337,13 +3548,6 @@ func (e *Encoder) Reset() error {
 		}
 	}
 	return nil
-}
-
-// silkRateInfo holds a SILK decoder and its associated resampler for one SILK sample rate.
-// silkRateInfo holds one internal rate's SILK decoder. Resampling to the
-// output rate runs on the physical-channel resamplers in Decoder.silkRS.
-type silkRateInfo struct {
-	dec *silk.Decoder
 }
 
 // Decoder represents the state of one Opus stream decoder.
@@ -3397,6 +3601,10 @@ type Decoder struct {
 	// pcmScratch backs the PCM a packet decode returns internally, reused
 	// between calls (the float APIs copy their result out).
 	pcmScratch []float32
+
+	// spare is the decoder DecodeFEC works on before its state is committed
+	// (stage), kept between calls. It holds no state of its own.
+	spare *Decoder
 	// direct16 is set during Decode if a SILK frame that needs no processing
 	// in float may go straight to the caller's buffer; direct16Len is then the
 	// number of values written.
@@ -3408,7 +3616,8 @@ type Decoder struct {
 	silkOutL, silkOutR []int16
 	silkResampled      []float32
 
-	// SILK decoders indexed by [rateIdx 0-2][chIdx 0=mono,1=stereo].
+	// SILK decoders indexed by [rateIdx 0-2][chIdx 0=mono,1=stereo], created on
+	// first use by silkDecoder.
 	// rateIdx: 0=8kHz, 1=12kHz, 2=16kHz
 	// libopus keeps ONE SILK decoder per channel whose synthesis state carries
 	// across packets regardless of Opus frame duration; the per-packet frame
@@ -3416,7 +3625,11 @@ type Decoder struct {
 	// 10ms/20ms instances would discontinue the synthesis state at every
 	// frame-size switch (e.g. NB config 1 -> config 0), causing voiced bursts to
 	// diverge for a few frames after each switch.
-	silkDecoders [3][2]*silkRateInfo
+	silkDecoders [3][2]*silk.Decoder
+	// silkPendingAfterCELT has bit (ri*2 + ci) set when resetSILKAfterCELT
+	// ran before silkDecoders[ri][ci] was instantiated, so silkDecoder applies
+	// ResetAfterCELT on first use.
+	silkPendingAfterCELT uint8
 
 	// Bit-exact SILK resampler state at the physical-channel level, mirroring
 	// libopus channel_state[n].resampler_state. These persist across packets and
@@ -3440,11 +3653,10 @@ type Decoder struct {
 	// primary state than its peer at rate index ri; 0 means both are in sync.
 	silkPrimaryOwner [3]int8
 
-	// silkRange and hybridRange hold the range decoder of the SILK-only and
-	// hybrid frame in flight, reused across frames instead of allocated. Each
-	// keeps a reference to the last frame's bytes until the next frame.
-	silkRange   entcode.Decoder
-	hybridRange entcode.Decoder
+	// rangeDec holds the range decoder of the SILK-only or hybrid frame in
+	// flight, reused across frames instead of allocated. It keeps a reference
+	// to the last frame's bytes until the next frame.
+	rangeDec entcode.Decoder
 
 	frameSize          int // frame size in samples at sampleRate
 	internalFrameSize  int // always 960 (20ms at 48kHz)
@@ -3522,24 +3734,8 @@ func NewDecoder(sampleRate, channels int) (*Decoder, error) {
 		silkActiveRi:      -1,
 	}
 
-	// CELT decoders are created per bandwidth and frame size on first use
-	// (celtDecoder); a stream normally uses one or two of the sixteen.
-
-	// Pre-create ONE SILK decoder per rate × channel config. The Opus frame
-	// duration (10ms/20ms) is switched per packet via SetFrameMs so that the
-	// SILK synthesis state stays continuous across frame-size changes, matching
-	// libopus (which uses a single decoder per channel).
-	silkRates := []int{8000, 12000, 16000}
-	for ri, silkRate := range silkRates {
-		for ch := 1; ch <= 2; ch++ {
-			sd, err := silk.NewDecoderWithFrameMs(silkRate, ch, 20)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create SILK decoder (rate=%d ch=%d): %w", silkRate, ch, err)
-			}
-			info := &silkRateInfo{dec: sd}
-			dec.silkDecoders[ri][ch-1] = info
-		}
-	}
+	// CELT and SILK decoders are created on first use (celtDecoder /
+	// silkDecoder); a stream normally uses one or two of the variants.
 
 	// CELT output below 48 kHz: the CELT decoders clear the spectrum above
 	// the output Nyquist and decimate (libopus st->downsample); no resampler.
@@ -3954,14 +4150,19 @@ func splitOpusFramesInto(dst [][]byte, payload []byte, countCode int) ([][]byte,
 				p := int(payload[0])
 				payload = payload[1:]
 				if p == 255 {
+					// Check before adding so the accumulation cannot wrap a
+					// 32-bit int on a long run of 0xFF bytes.
+					if len(payload) < 254 || padLen > len(payload)-254 {
+						return nil, fmt.Errorf("code 3: padding exceeds payload %d", len(payload))
+					}
 					padLen += 254
 					continue
 				}
+				if padLen > len(payload) || p > len(payload)-padLen {
+					return nil, fmt.Errorf("code 3: padding exceeds payload %d", len(payload))
+				}
 				padLen += p
 				break
-			}
-			if padLen > len(payload) {
-				return nil, fmt.Errorf("code 3: padding %d > payload %d", padLen, len(payload))
 			}
 			payload = payload[:len(payload)-padLen]
 		}
@@ -4086,6 +4287,7 @@ func is10msConfig(config int) bool {
 }
 
 // DecodeFloat decodes an Opus packet to caller-owned interleaved float64 PCM.
+// An empty packet returns ErrInvalidPacket; use DecodePLCFloat for a loss.
 //
 // Samples use the conventional normalized scale where -1 and +1 correspond to
 // full-scale input. Positive decoder gain can produce values outside that
@@ -4308,6 +4510,7 @@ func (d *Decoder) applyGain(pcm []float32) {
 }
 
 // DecodeFloat32 decodes an Opus packet to caller-owned interleaved float32 PCM.
+// An empty packet returns ErrInvalidPacket; use DecodePLCFloat32 for a loss.
 // Positive decoder gain can produce values outside the nominal [-1, 1] scale.
 func (d *Decoder) DecodeFloat32(data []byte) ([]float32, error) {
 	pcm, err := d.decodeFloatShared(data)
@@ -4345,21 +4548,11 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 	rateKHz := silkConfigRateKHz(config)
 	ri := silkRateIdx(rateKHz)
 	ci := pktChannels - 1
-	d.resetSILKAfterCELT()
-	d.switchSILKRate(ri)
 
 	// Determine Opus frame duration and SILK sub-frames per Opus frame
 	frameDurationMs := silkConfigFrameMs(config)
 	// subframesPerOpusFrame: how many 20ms (or 10ms) SILK frames are in one Opus frame
 	subframesPerOpusFrame := silkSubframesPerOpusFrame(config)
-
-	if d.silkDecoders[ri][ci] == nil {
-		return nil, false, fmt.Errorf("SILK decoder not initialized for rate=%dkHz ch=%d", rateKHz, pktChannels)
-	}
-	info := d.silkDecoders[ri][ci]
-	// Switch the per-packet frame geometry (10ms/20ms) without resetting the
-	// synthesis state, so it stays continuous across frame-size changes.
-	info.dec.SetFrameMs(frameDurationMs)
 
 	var frameBuf [maxPacketFrames][]byte
 	silkStreams, err := splitOpusFramesInto(frameBuf[:0], payload, countCode)
@@ -4374,27 +4567,6 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 		samplesPerStream = (d.sampleRate * frameDurationMs / 1000) * d.channels
 	}
 
-	// --- Bit-exact SILK resampler setup (mirrors libopus dec_API.c) ---
-	// Ensure each active physical channel has a resampler for the current
-	// internal rate; a channel's resampler is reset when its rate changes.
-	d.ensureSilkResampler(0, rateKHz)
-	if pktChannels == 2 {
-		d.ensureSilkResampler(1, rateKHz)
-	}
-	// Mono->stereo internal transition: seed channel 1's resampler from
-	// channel 0 (dec_API.c:217). This runs after ensure (which models the
-	// init/set_fs that libopus overwrites with this memcpy).
-	if pktChannels == 2 && d.prevSilkInternalCh == 1 && d.silkRS[0] != nil {
-		seeded := *d.silkRS[0]
-		d.silkRS[1] = &seeded
-		d.silkRSInKHz[1] = rateKHz
-	}
-	// stereo_to_mono: previous packet stereo, now mono, internal rate unchanged.
-	// The right output channel of the first SILK frame is resampled through the
-	// still-warm channel-1 resampler from the same mono signal (dec_API.c:418-426).
-	stereoToMono := pktChannels == 1 && d.prevSilkInternalCh == 2 &&
-		d.silkRS[1] != nil && d.silkRSInKHz[1] == rateKHz
-
 	// single is the PCM of a packet's only frame, returned without a copy.
 	allPCM, single := d.pcmScratch[:0], []float32(nil)
 	// A single-stream packet reports its last constituent frame range. XOR is
@@ -4402,30 +4574,20 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 	var rangeFinal uint32
 	trailingRedundancy := false
 	redundancyEndBand := celtEndBandForFramingBW(config / 4)
-	// prevModeRedundancy is (prev_mode != MODE_SILK_ONLY || prev_redundancy)
-	// for the frame being decoded: a leading CELT->SILK redundant frame is
-	// only cross-faded in after a CELT/hybrid frame or a trailing redundant
-	// frame (the SILK bandwidth switch).
-	prevModeRedundancy := d.prevMode != framing.ModeSILKOnly || d.prevRedundancy
-	frameMode, frameRedundancy := d.prevMode, d.prevRedundancy
 	d.lastFrameConcealed = false
-	decodedAny := false
-	for si, stream := range silkStreams {
-		if si > 0 {
-			frameMode, frameRedundancy = framing.ModeSILKOnly, trailingRedundancy
-			if d.lastFrameConcealed {
-				// The concealment's mode (prev_mode after the lost frame).
-				frameMode, frameRedundancy = d.prevMode, d.prevRedundancy
-			}
-			prevModeRedundancy = frameMode != framing.ModeSILKOnly || frameRedundancy
-		}
+	for _, stream := range silkStreams {
+		frameMode, frameRedundancy := d.prevMode, d.prevRedundancy
+		// prevModeRedundancy is (prev_mode != MODE_SILK_ONLY || prev_redundancy)
+		// for the frame being decoded: a leading CELT->SILK redundant frame is
+		// only cross-faded in after a CELT/hybrid frame or a trailing redundant
+		// frame (the SILK bandwidth switch).
+		prevModeRedundancy := frameMode != framing.ModeSILKOnly || frameRedundancy
 		// opus_decode_native replaces prev_redundancy for every constituent
 		// frame, so only a trailing redundancy frame on the final stream remains.
 		trailingRedundancy = false
 		if len(stream) < 2 {
 			// opus_decode_frame: a frame of at most one byte is a loss,
 			// concealed in the previous mode, with a zero final range.
-			d.prevMode, d.prevRedundancy = frameMode, frameRedundancy
 			d.lastFrameConcealed = true
 			pcm, err := d.decodePLCFloat(samplesPerStream / d.channels)
 			if err != nil {
@@ -4435,8 +4597,45 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 			rangeFinal = 0
 			continue
 		}
-		d.silkRange.Init(stream)
-		dec := &d.silkRange
+
+		// Per-frame SILK setup mirrors opus_decode_frame when data != NULL:
+		// a preceding 0/1-byte concealed frame in the same packet must run in
+		// the previous mode/rate/resampler before the new packet's SILK config
+		// is applied.
+		d.resetSILKAfterCELT()
+		silkDec, err := d.silkDecoder(ri, ci)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := d.switchSILKRate(ri); err != nil {
+			return nil, false, err
+		}
+		// Switch the per-packet frame geometry (10ms/20ms) without resetting the
+		// synthesis state, so it stays continuous across frame-size changes.
+		silkDec.SetFrameMs(frameDurationMs)
+		// --- Bit-exact SILK resampler setup (mirrors libopus dec_API.c) ---
+		// Ensure each active physical channel has a resampler for the current
+		// internal rate; a channel's resampler is reset when its rate changes.
+		d.ensureSilkResampler(0, rateKHz)
+		if pktChannels == 2 {
+			d.ensureSilkResampler(1, rateKHz)
+		}
+		// Mono->stereo internal transition: seed channel 1's resampler from
+		// channel 0 (dec_API.c:217). This runs after ensure (which models the
+		// init/set_fs that libopus overwrites with this memcpy).
+		if pktChannels == 2 && d.prevSilkInternalCh == 1 && d.silkRS[0] != nil {
+			seeded := *d.silkRS[0]
+			d.silkRS[1] = &seeded
+			d.silkRSInKHz[1] = rateKHz
+		}
+		// stereo_to_mono: previous frame stereo, now mono, internal rate unchanged.
+		// The right output channel of the first SILK frame is resampled through the
+		// still-warm channel-1 resampler from the same mono signal (dec_API.c:418-426).
+		stereoToMono := pktChannels == 1 && d.prevSilkInternalCh == 2 &&
+			d.silkRS[1] != nil && d.silkRSInKHz[1] == rateKHz
+
+		d.rangeDec.Init(stream)
+		dec := &d.rangeDec
 		if dec.Error() != nil {
 			allPCM = append(allPCM, make([]float32, samplesPerStream)...)
 			continue
@@ -4446,8 +4645,8 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 		// the mandatory SILK-only redundancy direction bit can be read when the
 		// packet has enough trailing data for a 5 ms CELT redundancy frame.
 		d.syncSILKPrimary(ri, ci)
-		d.prepareSILKStream(info.dec, pktChannels)
-		silkPCM, err := info.dec.DecodeMultiWithDecoderReuse(dec, nSilkFramesPerStream)
+		d.prepareSILKStream(silkDec, pktChannels)
+		silkPCM, err := silkDec.DecodeMultiWithDecoderReuse(dec, nSilkFramesPerStream)
 		if err != nil {
 			allPCM = append(allPCM, make([]float32, samplesPerStream)...)
 			continue
@@ -4477,9 +4676,7 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 
 		// Resample from internal rate to the output rate using the persistent
 		// per-channel bit-exact resamplers, producing d.channels-interleaved PCM.
-		// stereoToMono applies only to the very first SILK frame after the
-		// transition (si == 0; the method gates further on f == 0).
-		outL, outR := d.resampleSILKPlanes(silkPCM, nSilkFramesPerStream, pktChannels, stereoToMono && si == 0)
+		outL, outR := d.resampleSILKPlanes(silkPCM, nSilkFramesPerStream, pktChannels, stereoToMono)
 		var pcm []float32
 		if d.direct16 != nil && len(silkStreams) == 1 && !redundancy &&
 			frameMode != framing.ModeCELTOnly && frameMode != framing.ModeHybrid &&
@@ -4537,7 +4734,11 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 		}
 		d.lastFrameConcealed = false
 		d.lossConfig, d.lossChannels = config, pktChannels
-		decodedAny = true
+		d.prevMode, d.prevRedundancy = framing.ModeSILKOnly, trailingRedundancy
+		d.lastPitch = silkDec.Pitch() * 48 / rateKHz
+		d.silkPitch48 = d.lastPitch
+		d.prevSilkInternalCh = pktChannels
+		d.silkPrimaryOwner[ri] = int8(ci + 1)
 		if len(silkStreams) == 1 {
 			single = pcm
 		} else {
@@ -4549,16 +4750,6 @@ func (d *Decoder) decodeSILKPacket(payload []byte, countCode, config, pktChannel
 		}
 	}
 	d.lastFinalRange = rangeFinal
-	if !decodedAny {
-		// Only concealed frames: the SILK configuration is unchanged.
-		d.pcmScratch = allPCM
-		return allPCM, trailingRedundancy, nil
-	}
-	d.lastPitch = info.dec.Pitch() * 48 / rateKHz
-	d.silkPitch48 = d.lastPitch
-	d.prevSilkInternalCh = pktChannels
-	d.silkPrimaryOwner[ri] = int8(ci + 1)
-
 	d.pcmScratch = allPCM
 	if single != nil {
 		allPCM = single
@@ -4637,11 +4828,14 @@ func (d *Decoder) crossfadeLeadingRedundancy(out, red []float32) {
 // transitionPLC is opus_decode_frame's concealment on a switch between CELT
 // and SILK/hybrid without a redundant frame: min(F5, frameSamples) samples
 // decoded as a loss in the previous mode, faded in by applyTransition.
+// Because opus_decode_frame recurses into itself for the concealment,
+// decode_gain is applied here as well as at the end of the outer frame.
 func (d *Decoder) transitionPLC(frameSamples int) []float32 {
 	pcm, err := d.decodePLCFloat(min(d.sampleRate/200, frameSamples))
 	if err != nil {
 		return nil
 	}
+	d.applyGain(pcm)
 	return pcm
 }
 
@@ -4675,18 +4869,23 @@ func (d *Decoder) decodeRedundancy(frame []byte, pktChannels, endBand int, carry
 	if len(frame) < 2 {
 		return nil, 0, nil
 	}
-	redDec, err := celt.NewDecoderEx(celt.FrameSize5ms, 48000, endBand, d.channels)
-	if err == nil {
-		redDec.SetDownsample(48000 / d.sampleRate)
-		redDec.SetStreamChannels(pktChannels)
+	bw := 3
+	for i, n := range celtBWNumBands {
+		if n == endBand {
+			bw = i
+		}
 	}
+	redDec, err := d.celtDecoder(bw, 1)
 	if err != nil {
 		return nil, 0, nil
 	}
-	redDec.SetPhaseInversionDisabled(d.phaseInversionDisabled)
-	if carryState && d.lastCeltDec != nil {
+	if !carryState || d.lastCeltDec == nil {
+		redDec.Reset()
+	} else if d.lastCeltDec != redDec {
 		redDec.CopyStateFrom(d.lastCeltDec)
 	}
+	redDec.SetStreamChannels(pktChannels)
+	redDec.SetAccumulate(false)
 	redPCM, err := redDec.Decode(frame)
 	if err != nil {
 		return nil, 0, nil
@@ -4703,8 +4902,6 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 	const rateKHz = 16 // hybrid SILK layer is always wideband
 	ri := silkRateIdx(rateKHz)
 	ci := pktChannels - 1
-	d.resetSILKAfterCELT()
-	d.switchSILKRate(ri)
 	frameDurationMs := silkConfigFrameMs(config) // 10 (even config) or 20 (odd)
 
 	// CELT band range: hybrid SWB (config 12,13) -> end 19; FB (14,15) -> end 21.
@@ -4723,13 +4920,6 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 	if err != nil {
 		return nil, false, err
 	}
-	celtDec.SetStreamChannels(pktChannels)
-
-	if d.silkDecoders[ri][ci] == nil {
-		return nil, false, fmt.Errorf("SILK decoder not initialized for hybrid rate=%dkHz ch=%d", rateKHz, pktChannels)
-	}
-	info := d.silkDecoders[ri][ci]
-	info.dec.SetFrameMs(frameDurationMs)
 
 	// One SILK frame per Opus frame in hybrid mode.
 	nSilkFrames := silkSubframesPerOpusFrame(config)
@@ -4739,20 +4929,6 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 		silkStreams = append(frameBuf[:0], payload)
 	}
 
-	// Bit-exact SILK resampler setup, identical to the SILK-only path so that
-	// per-channel resampler state stays continuous across SILK<->hybrid packets.
-	d.ensureSilkResampler(0, rateKHz)
-	if pktChannels == 2 {
-		d.ensureSilkResampler(1, rateKHz)
-	}
-	if pktChannels == 2 && d.prevSilkInternalCh == 1 && d.silkRS[0] != nil {
-		seeded := *d.silkRS[0]
-		d.silkRS[1] = &seeded
-		d.silkRSInKHz[1] = rateKHz
-	}
-	stereoToMono := pktChannels == 1 && d.prevSilkInternalCh == 2 &&
-		d.silkRS[1] != nil && d.silkRSInKHz[1] == rateKHz
-
 	samplesPerFrame := (d.sampleRate * frameDurationMs / 1000) * d.channels
 
 	// single is the PCM of a packet's only frame, returned without a copy.
@@ -4761,26 +4937,15 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 	// than being XORed with preceding frames from the same stream.
 	var rangeFinal uint32
 	trailingRedundancy := false
-	// prevMode / prevRedundancy of the frame being decoded (libopus updates
-	// them per constituent frame).
-	frameMode, frameRedundancy := d.prevMode, d.prevRedundancy
 	d.lastFrameConcealed = false
-	decodedAny := false
-	for si, stream := range silkStreams {
-		if si > 0 {
-			frameMode, frameRedundancy = framing.ModeHybrid, trailingRedundancy
-			if d.lastFrameConcealed {
-				// The concealment's mode (prev_mode after the lost frame).
-				frameMode, frameRedundancy = d.prevMode, d.prevRedundancy
-			}
-		}
+	for _, stream := range silkStreams {
+		frameMode, frameRedundancy := d.prevMode, d.prevRedundancy
 		// libopus replaces prev_redundancy for every constituent frame. An
 		// unreadable final frame must therefore clear an earlier frame's value.
 		trailingRedundancy = false
 		if len(stream) <= 1 {
 			// opus_decode_frame: a frame of at most one byte is a loss,
 			// concealed in the previous mode, with a zero final range.
-			d.prevMode, d.prevRedundancy = frameMode, frameRedundancy
 			d.lastFrameConcealed = true
 			pcm, err := d.decodePLCFloat(samplesPerFrame / d.channels)
 			if err != nil {
@@ -4790,9 +4955,33 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 			rangeFinal = 0
 			continue
 		}
+
+		// Per-frame SILK/resampler setup mirrors opus_decode_frame when data != NULL.
+		d.resetSILKAfterCELT()
+		silkDec, err := d.silkDecoder(ri, ci)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := d.switchSILKRate(ri); err != nil {
+			return nil, false, err
+		}
+		silkDec.SetFrameMs(frameDurationMs)
+		celtDec.SetStreamChannels(pktChannels)
+		d.ensureSilkResampler(0, rateKHz)
+		if pktChannels == 2 {
+			d.ensureSilkResampler(1, rateKHz)
+		}
+		if pktChannels == 2 && d.prevSilkInternalCh == 1 && d.silkRS[0] != nil {
+			seeded := *d.silkRS[0]
+			d.silkRS[1] = &seeded
+			d.silkRSInKHz[1] = rateKHz
+		}
+		stereoToMono := pktChannels == 1 && d.prevSilkInternalCh == 2 &&
+			d.silkRS[1] != nil && d.silkRSInKHz[1] == rateKHz
+
 		// One shared range decoder per Opus frame: SILK reads first, CELT after.
-		d.hybridRange.Init(stream)
-		dec := &d.hybridRange
+		d.rangeDec.Init(stream)
+		dec := &d.rangeDec
 		if dec.Error() != nil {
 			allPCM = append(allPCM, make([]float32, samplesPerFrame)...)
 			continue
@@ -4800,12 +4989,12 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 
 		// SILK low-band layer (front of the stream), at the 16 kHz internal rate.
 		d.syncSILKPrimary(ri, ci)
-		d.prepareSILKStream(info.dec, pktChannels)
-		silkPCM, serr := info.dec.DecodeMultiWithDecoderReuse(dec, nSilkFrames)
+		d.prepareSILKStream(silkDec, pktChannels)
+		silkPCM, serr := silkDec.DecodeMultiWithDecoderReuse(dec, nSilkFrames)
 		if serr != nil {
-			silkPCM = make([]int16, info.dec.FrameSize()*pktChannels*nSilkFrames)
+			silkPCM = make([]int16, silkDec.FrameSize()*pktChannels*nSilkFrames)
 		}
-		silkOut := d.resampleSILK(silkPCM, nSilkFrames, pktChannels, stereoToMono && si == 0)
+		silkOut := d.resampleSILK(silkPCM, nSilkFrames, pktChannels, stereoToMono)
 		silkOut = padOrTrim(silkOut, samplesPerFrame)
 
 		// Hybrid redundancy flag (logp 12), decoded between SILK and CELT in
@@ -4914,7 +5103,11 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 		}
 		d.lastFrameConcealed = false
 		d.lossConfig, d.lossChannels = config, pktChannels
-		decodedAny = true
+		d.prevMode, d.prevRedundancy = framing.ModeHybrid, trailingRedundancy
+		d.lastPitch = silkDec.Pitch() * 48 / rateKHz
+		d.silkPitch48 = d.lastPitch
+		d.prevSilkInternalCh = pktChannels
+		d.silkPrimaryOwner[ri] = int8(ci + 1)
 		if len(silkStreams) == 1 {
 			single = silkOut
 		} else {
@@ -4927,25 +5120,10 @@ func (d *Decoder) decodeHybridPacket(payload []byte, countCode, config, pktChann
 		if overrun {
 			// The frame completes, then libopus fails the whole call.
 			d.lastFinalRange = rangeFinal
-			d.prevMode, d.prevRedundancy = framing.ModeHybrid, redundancy && !celtToSilk
-			d.lastPitch = info.dec.Pitch() * 48 / rateKHz
-			d.silkPitch48 = d.lastPitch
-			d.prevSilkInternalCh = pktChannels
-			d.silkPrimaryOwner[ri] = int8(ci + 1)
 			return nil, false, fmt.Errorf("%w: %w", ErrInternalError, celt.ErrRangeOverrun)
 		}
 	}
 	d.lastFinalRange = rangeFinal
-	if !decodedAny {
-		// Only concealed frames: the SILK configuration is unchanged.
-		d.pcmScratch = allPCM
-		return allPCM, trailingRedundancy, nil
-	}
-	d.lastPitch = info.dec.Pitch() * 48 / rateKHz
-	d.silkPitch48 = d.lastPitch
-	d.prevSilkInternalCh = pktChannels
-	d.silkPrimaryOwner[ri] = int8(ci + 1)
-
 	d.pcmScratch = allPCM
 	if single != nil {
 		allPCM = single
@@ -5149,13 +5327,17 @@ func (d *Decoder) resetSILKAfterCELT() {
 	if d.prevMode != framing.ModeCELTOnly {
 		return
 	}
+	var pending uint8
 	for ri := range d.silkDecoders {
-		for _, info := range d.silkDecoders[ri] {
-			if info != nil && info.dec != nil {
-				info.dec.ResetAfterCELT()
+		for ci, dec := range d.silkDecoders[ri] {
+			if dec != nil {
+				dec.ResetAfterCELT()
+			} else {
+				pending |= 1 << (ri*2 + ci)
 			}
 		}
 	}
+	d.silkPendingAfterCELT = pending
 	d.silkRS = [2]*silk.Resampler{}
 	d.silkRSInKHz = [2]int{}
 	d.silkSMid = [2]int16{}
@@ -5172,33 +5354,34 @@ func (d *Decoder) syncSILKPrimary(ri, ci int) {
 	}
 	src := d.silkDecoders[ri][owner]
 	dst := d.silkDecoders[ri][ci]
-	if src != nil && src.dec != nil && dst != nil && dst.dec != nil {
-		dst.dec.CopyPrimaryStateFrom(src.dec)
+	if src != nil && dst != nil {
+		dst.CopyPrimaryStateFrom(src)
 	}
 	d.silkPrimaryOwner[ri] = 0
 }
 
 // switchSILKRate hands the SILK decoder state to the decoders of internal
-// rate index ri when the rate changes (silk_decoder_set_fs).
-func (d *Decoder) switchSILKRate(ri int) {
+// rate index ri when the rate changes (silk_decoder_set_fs). Both the mono and
+// the stereo decoder adopt it, so a switch creates them if they do not exist.
+func (d *Decoder) switchSILKRate(ri int) error {
 	if d.silkActiveRi >= 0 && d.silkActiveRi != ri {
 		ci := max(d.prevSilkInternalCh, 1) - 1
+		prev, err := d.silkDecoder(d.silkActiveRi, ci)
+		if err != nil {
+			return err
+		}
 		d.syncSILKPrimary(d.silkActiveRi, ci)
-		prev := d.silkDecoders[d.silkActiveRi][ci]
-		if prev == nil || prev.dec == nil {
-			d.syncSILKPrimary(d.silkActiveRi, 0)
-			prev = d.silkDecoders[d.silkActiveRi][0]
-		}
-		if prev != nil && prev.dec != nil {
-			for c := 0; c < 2; c++ {
-				if n := d.silkDecoders[ri][c]; n != nil && n.dec != nil {
-					n.dec.AdoptAfterRateSwitch(prev.dec)
-				}
+		for c := range d.silkDecoders[ri] {
+			next, err := d.silkDecoder(ri, c)
+			if err != nil {
+				return err
 			}
-			d.silkPrimaryOwner[ri] = 0
+			next.AdoptAfterRateSwitch(prev)
 		}
+		d.silkPrimaryOwner[ri] = 0
 	}
 	d.silkActiveRi = ri
+	return nil
 }
 
 // prepareSILKStream hands silk_Decode's shared stereo state to the SILK
@@ -5227,7 +5410,7 @@ func (d *Decoder) prepareSILKStream(dec *silk.Decoder, pktChannels int) {
 // frameSize may be any positive multiple of 2.5 ms; like opus_decode_native,
 // a length beyond the last packet's frame size is concealed in steps of at
 // most that size. Before the first successful packet (and after Reset),
-// concealment returns zero samples.
+// concealment writes frameSize samples of silence.
 func (d *Decoder) DecodePLC(pcm []int16, frameSize int) (int, error) {
 	if !isValidLossFrameSize(frameSize, d.sampleRate) {
 		return 0, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
@@ -5236,10 +5419,11 @@ func (d *Decoder) DecodePLC(pcm []int16, frameSize int) (int, error) {
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodePLCFloat32(frameSize)
+	floatPCM, err := d.concealPacket(frameSize, d.pcmScratch)
 	if err != nil {
 		return 0, err
 	}
+	d.pcmScratch = floatPCM
 	float32ToInt16(pcm[:required], floatPCM)
 	return frameSize, nil
 }
@@ -5254,10 +5438,11 @@ func (d *Decoder) DecodePLC24(pcm []int32, frameSize int) (int, error) {
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodePLCFloat32(frameSize)
+	floatPCM, err := d.concealPacket(frameSize, d.pcmScratch)
 	if err != nil {
 		return 0, err
 	}
+	d.pcmScratch = floatPCM
 	float32ToInt24(pcm[:required], floatPCM)
 	return frameSize, nil
 }
@@ -5275,10 +5460,15 @@ func (d *Decoder) DecodePLCFloat(frameSize int) ([]float64, error) {
 // DecodePLCFloat32 performs packet-loss concealment and returns interleaved
 // float32 PCM. frameSize follows DecodePLC semantics.
 func (d *Decoder) DecodePLCFloat32(frameSize int) ([]float32, error) {
+	return d.concealPacket(frameSize, nil)
+}
+
+// concealPacket is DecodePLCFloat32 into buf if that is large enough.
+func (d *Decoder) concealPacket(frameSize int, buf []float32) ([]float32, error) {
 	if err := d.validatePLCState(frameSize); err != nil {
 		return nil, err
 	}
-	pcm, err := d.decodePLCFloat(frameSize)
+	pcm, err := d.decodePLCInto(buf, frameSize)
 	if err != nil {
 		return nil, err
 	}
@@ -5307,12 +5497,11 @@ func (d *Decoder) validatePLCState(frameSize int) error {
 	if lossMode != framing.ModeSILKOnly && lossMode != framing.ModeHybrid {
 		return fmt.Errorf("%w: unsupported previous decoder mode %d", ErrInvalidState, lossMode)
 	}
-	if d.lossConfig < 0 || d.lossChannels < 1 {
+	if d.lossConfig < 0 || d.lossChannels < 1 || d.lossChannels > 2 {
 		return fmt.Errorf("%w: missing SILK decoder history", ErrInvalidState)
 	}
 	rateKHz := silkConfigRateKHz(d.lossConfig)
-	info := d.silkDecoders[silkRateIdx(rateKHz)][d.lossChannels-1]
-	if info == nil || info.dec == nil {
+	if rateKHz != 8 && rateKHz != 12 && rateKHz != 16 {
 		return fmt.Errorf("%w: SILK decoder for %d kHz and %d channels", ErrInvalidState, rateKHz, d.lossChannels)
 	}
 	if lossMode == framing.ModeHybrid {
@@ -5324,13 +5513,23 @@ func (d *Decoder) validatePLCState(frameSize int) error {
 }
 
 func (d *Decoder) decodePLCFloat(frameSize int) ([]float32, error) {
+	return d.decodePLCInto(nil, frameSize)
+}
+
+// decodePLCInto is decodePLCFloat into buf if that is large enough.
+func (d *Decoder) decodePLCInto(buf []float32, frameSize int) ([]float32, error) {
+	if cap(buf) < frameSize*d.channels {
+		buf = make([]float32, frameSize*d.channels)
+	}
+	out := buf[:0]
 	lossMode := d.previousLossMode()
 	if lossMode == -1 {
-		return make([]float32, frameSize*d.channels), nil
+		out = buf[:frameSize*d.channels]
+		clear(out)
+		return out, nil
 	}
 
 	if lossMode == framing.ModeCELTOnly {
-		out := make([]float32, 0, frameSize*d.channels)
 		for remaining := frameSize; remaining > 0; {
 			chunk := lossDecodeChunk(min(remaining, d.plcFrameSize), d.sampleRate, lossMode)
 			frame, err := d.decodeCELTPLCFrame(chunk, false)
@@ -5358,12 +5557,11 @@ func (d *Decoder) decodePLCFloat(frameSize int) ([]float32, error) {
 	rateKHz := silkConfigRateKHz(d.lossConfig)
 	ri := silkRateIdx(rateKHz)
 	ci := d.lossChannels - 1
-	info := d.silkDecoders[ri][ci]
-	if info == nil || info.dec == nil {
+	silkDec, err := d.silkDecoder(ri, ci)
+	if err != nil {
 		return nil, fmt.Errorf("%w: SILK decoder for %d kHz and %d channels", ErrInvalidState, rateKHz, d.lossChannels)
 	}
 	d.syncSILKPrimary(ri, ci)
-	out := make([]float32, 0, frameSize*d.channels)
 	for remaining := frameSize; remaining > 0; {
 		chunk := lossDecodeChunk(min(remaining, d.plcFrameSize), d.sampleRate, lossMode)
 		decodeSamples := chunk
@@ -5372,9 +5570,9 @@ func (d *Decoder) decodePLCFloat(frameSize int) ([]float32, error) {
 			decodeSamples = minSILKSamples
 		}
 		frameMs := decodeSamples * 1000 / d.sampleRate
-		info.dec.SetFrameMs(frameMs)
-		d.prepareSILKStream(info.dec, d.lossChannels)
-		silkPCM, err := info.dec.DecodePLC(1)
+		silkDec.SetFrameMs(frameMs)
+		d.prepareSILKStream(silkDec, d.lossChannels)
+		silkPCM, err := silkDec.DecodePLC(1)
 		if err != nil {
 			return nil, fmt.Errorf("SILK PLC decoding failed: %w", err)
 		}
@@ -5398,7 +5596,7 @@ func (d *Decoder) decodePLCFloat(frameSize int) ([]float32, error) {
 		out = append(out, frame...)
 		remaining -= chunk
 	}
-	d.lastPitch = info.dec.Pitch() * 48 / rateKHz
+	d.lastPitch = silkDec.Pitch() * 48 / rateKHz
 	d.silkPitch48 = d.lastPitch
 	d.prevSilkInternalCh = d.lossChannels
 	d.silkPrimaryOwner[ri] = int8(ci + 1)
@@ -5506,7 +5704,9 @@ func lossDecodeChunk(remaining, sampleRate, mode int) int {
 
 // DecodeFEC decodes in-band forward-error-correction data from the packet
 // following a loss. For v1 compatibility, the lost duration is inferred from
-// the packet's total duration. Use DecodeFECWithDuration when it differs.
+// the packet's total duration. Use DecodeFECWithDuration when it differs. A
+// CELT-only packet, which cannot carry such data, returns ErrUnimplemented;
+// DecodeFECWithDuration conceals the loss instead.
 //
 // An empty packet conceals len(pcm)/Channels() samples, like opus_decode
 // with no packet and decode_fec set.
@@ -5526,7 +5726,9 @@ func (d *Decoder) DecodeFEC(data []byte, pcm []int16) (int, error) {
 
 // DecodeFECWithDuration decodes recovery data for exactly frameSize lost
 // samples per channel. frameSize may be any positive multiple of 2.5 ms. If the
-// packet cannot carry LBRR, concealment is used as in libopus.
+// packet cannot carry LBRR, concealment is used as in libopus. An empty packet
+// conceals frameSize samples, like opus_decode with no packet and decode_fec
+// set.
 func (d *Decoder) DecodeFECWithDuration(data []byte, pcm []int16, frameSize int) (int, error) {
 	if !isValidLossFrameSize(frameSize, d.sampleRate) {
 		return 0, fmt.Errorf("%w: %w: frameSize %d at %d Hz", ErrBadArg, ErrUnsupportedFrameSize, frameSize, d.sampleRate)
@@ -5535,7 +5737,7 @@ func (d *Decoder) DecodeFECWithDuration(data []byte, pcm []int16, frameSize int)
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodeFECFloat32(data, frameSize)
+	floatPCM, err := d.recoverPacket(data, frameSize, true)
 	if err != nil {
 		return 0, err
 	}
@@ -5554,7 +5756,7 @@ func (d *Decoder) DecodeFEC24(data []byte, pcm []int32, frameSize int) (int, err
 	if len(pcm) < required {
 		return 0, fmt.Errorf("%w: got %d samples, need %d", ErrBufferTooSmall, len(pcm), required)
 	}
-	floatPCM, err := d.DecodeFECFloat32(data, frameSize)
+	floatPCM, err := d.recoverPacket(data, frameSize, true)
 	if err != nil {
 		return 0, err
 	}
@@ -5575,29 +5777,42 @@ func (d *Decoder) DecodeFECFloat(data []byte, frameSize int) ([]float64, error) 
 
 // DecodeFECFloat32 is DecodeFECFloat with float32 output.
 func (d *Decoder) DecodeFECFloat32(data []byte, frameSize int) ([]float32, error) {
+	return d.recoverPacket(data, frameSize, false)
+}
+
+// recoverPacket is DecodeFECFloat32. With scratch set the result is only valid
+// until the next call on d.
+func (d *Decoder) recoverPacket(data []byte, frameSize int, scratch bool) ([]float32, error) {
 	if len(data) == 0 {
 		return d.DecodePLCFloat32(frameSize)
 	}
 	if err := d.validateFECState(data, frameSize); err != nil {
 		return nil, err
 	}
-	staged, err := d.cloneState()
+	staged, err := d.stage()
 	if err != nil {
 		return nil, err
 	}
-	pcm, err := staged.decodeFECStaged(data, frameSize)
+	var buf []float32
+	if scratch {
+		buf = staged.pcmScratch
+	}
+	pcm, err := staged.decodeFECStaged(data, frameSize, buf)
+	if scratch && err == nil {
+		staged.pcmScratch = pcm
+	}
+	d.finishStage(staged, err == nil)
 	if err != nil {
 		return nil, err
 	}
-	*d = *staged
 	return pcm, nil
 }
 
 // decodeFECStaged is DecodeFECFloat32 on a decoder that is already a staged
 // copy (cloneState): it advances d in place, so the caller commits d only
 // when every step succeeds. data must have passed validateFECState.
-func (d *Decoder) decodeFECStaged(data []byte, frameSize int) ([]float32, error) {
-	pcm, finalRange, err := d.decodeFECFloat(data, frameSize)
+func (d *Decoder) decodeFECStaged(data []byte, frameSize int, buf []float32) ([]float32, error) {
+	pcm, finalRange, err := d.decodeFECInto(buf, data, frameSize)
 	if err != nil {
 		return nil, err
 	}
@@ -5607,13 +5822,15 @@ func (d *Decoder) decodeFECStaged(data []byte, frameSize int) ([]float32, error)
 	return pcm, nil
 }
 
-func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32, error) {
+// decodeFECInto decodes recovery data into buf if that is large enough.
+func (d *Decoder) decodeFECInto(buf []float32, data []byte, frameSize int) ([]float32, uint32, error) {
 	info, err := inspectPacket(data, d.sampleRate)
 	if err != nil {
 		return nil, 0, err
 	}
 	config, _, countCode := framing.ParseTOC(data[0])
-	frames, err := splitOpusFrames(data[1:], countCode)
+	var frameBuf [maxPacketFrames][]byte
+	frames, err := splitOpusFramesInto(frameBuf[:0], data[1:], countCode)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: %v", ErrInvalidPacket, err)
 	}
@@ -5623,10 +5840,13 @@ func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32,
 	// predecessor, or a loss shorter than one packet frame is all-PLC.
 	packetFrameSize := info.samplesPerFrame
 	if frameSize < packetFrameSize || info.mode == ModeCELTOnly || d.previousPacketMode() == framing.ModeCELTOnly {
-		pcm, err := d.decodePLCFloat(frameSize)
+		pcm, err := d.decodePLCInto(buf, frameSize)
 		return pcm, 0, err
 	}
-	out := make([]float32, 0, frameSize*d.channels)
+	if cap(buf) < frameSize*d.channels {
+		buf = make([]float32, frameSize*d.channels)
+	}
+	out := buf[:0]
 	if prefix := frameSize - packetFrameSize; prefix > 0 {
 		plc, err := d.decodePLCFloat(prefix)
 		if err != nil {
@@ -5663,17 +5883,19 @@ func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32,
 	d.resetSILKAfterCELT()
 	ri := silkRateIdx(rateKHz)
 	ci := info.channels - 1
-	d.switchSILKRate(ri)
-	infoDec := d.silkDecoders[ri][ci]
-	if infoDec == nil || infoDec.dec == nil {
+	silkDec, err := d.silkDecoder(ri, ci)
+	if err != nil {
 		return nil, 0, fmt.Errorf("%w: SILK decoder for %d kHz", ErrInvalidState, rateKHz)
+	}
+	if err := d.switchSILKRate(ri); err != nil {
+		return nil, 0, err
 	}
 	d.syncSILKPrimary(ri, ci)
 	frameMs := 20
 	if is10msConfig(config) {
 		frameMs = 10
 	}
-	infoDec.dec.SetFrameMs(frameMs)
+	silkDec.SetFrameMs(frameMs)
 	nSilkFrames := silkSubframesPerOpusFrame(config)
 
 	// silk_Decode's channel-count switch, as for a normal packet: a mono to
@@ -5692,14 +5914,14 @@ func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32,
 	stereoToMono := info.channels == 1 && d.prevSilkInternalCh == 2 &&
 		d.silkRS[1] != nil && d.silkRSInKHz[1] == rateKHz
 
-	d.prepareSILKStream(infoDec.dec, info.channels)
-	silkFrames, err := infoDec.dec.DecodeFEC(frames[0], nSilkFrames)
+	d.prepareSILKStream(silkDec, info.channels)
+	silkFrames, err := silkDec.DecodeFEC(frames[0], nSilkFrames)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: SILK LBRR decode: %v", ErrInvalidPacket, err)
 	}
 	silkPCM := d.resampleSILK(silkFrames, nSilkFrames, info.channels, stereoToMono)
 	silkPCM = padOrTrim(silkPCM, packetFrameSize*d.channels)
-	finalRange := infoDec.dec.LastFinalRange()
+	finalRange := silkDec.LastFinalRange()
 
 	// A switch from CELT conceals 5 ms in the old mode.
 	var trans []float32
@@ -5747,7 +5969,7 @@ func (d *Decoder) decodeFECFloat(data []byte, frameSize int) ([]float32, uint32,
 	}
 	out = append(out, silkPCM...)
 
-	d.lastPitch = infoDec.dec.Pitch() * 48 / rateKHz
+	d.lastPitch = silkDec.Pitch() * 48 / rateKHz
 	d.silkPitch48 = d.lastPitch
 	d.prevSilkInternalCh = info.channels
 	d.silkPrimaryOwner[ri] = int8(ci + 1)
@@ -5784,10 +6006,6 @@ func (d *Decoder) validateFECState(data []byte, frameSize int) error {
 	if info.channels < 1 || info.channels > 2 {
 		return fmt.Errorf("%w: invalid channel count %d", ErrInvalidPacket, info.channels)
 	}
-	infoDec := d.silkDecoders[silkRateIdx(rateKHz)][info.channels-1]
-	if infoDec == nil || infoDec.dec == nil {
-		return fmt.Errorf("%w: SILK decoder for %d kHz", ErrInvalidState, rateKHz)
-	}
 	return nil
 }
 
@@ -5796,64 +6014,112 @@ func (d *Decoder) cloneState() (*Decoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	clone.frameSize = d.frameSize
-	clone.internalFrameSize = d.internalFrameSize
-	clone.prevMode = d.prevMode
-	clone.prevRedundancy = d.prevRedundancy
-	clone.lastPacketDuration = d.lastPacketDuration
-	clone.lastPacketConfig = d.lastPacketConfig
-	clone.lastPacketChannels = d.lastPacketChannels
-	clone.lossConfig = d.lossConfig
-	clone.plcFrameSize = d.plcFrameSize
-	clone.softclipMem = d.softclipMem
-	clone.lossChannels = d.lossChannels
-	clone.lastFinalRange = d.lastFinalRange
-	clone.lastPitch = d.lastPitch
-	clone.silkPitch48 = d.silkPitch48
-	clone.gainQ8 = d.gainQ8
-	clone.phaseInversionDisabled = d.phaseInversionDisabled
-	clone.prevSilkInternalCh = d.prevSilkInternalCh
-	clone.silkRSInKHz = d.silkRSInKHz
-	clone.silkSMid = d.silkSMid
-	clone.silkActiveRi = d.silkActiveRi
-	clone.silkStereoDec = nil
+	if err := d.copyStateTo(clone); err != nil {
+		return nil, err
+	}
+	return clone, nil
+}
 
-	clone.celtDecoderHook = d.celtDecoderHook
+// stage returns a copy of d for work that must not change d if it fails. The
+// copy is the decoder that finishStage kept from the last such call, if any.
+func (d *Decoder) stage() (*Decoder, error) {
+	staged := d.spare
+	if staged == nil {
+		return d.cloneState()
+	}
+	d.spare = nil
+	if err := d.copyStateTo(staged); err != nil {
+		return nil, err
+	}
+	return staged, nil
+}
+
+// finishStage ends the use of a decoder from stage, which becomes the state of
+// d if commit is set. The other one is kept for the next stage.
+func (d *Decoder) finishStage(staged *Decoder, commit bool) {
+	if commit {
+		*d, *staged = *staged, *d
+	}
+	staged.spare = nil
+	d.spare = staged
+}
+
+// copyStateTo makes dst, a decoder of the same sample rate and channel count,
+// continue exactly as d would. dst keeps its own buffers and codec instances.
+func (d *Decoder) copyStateTo(dst *Decoder) error {
+	own := *dst
+	*dst = *d
+	dst.celtDecoders, dst.silkDecoders, dst.silkRS = own.celtDecoders, own.silkDecoders, own.silkRS
+	dst.pcmScratch, dst.silkResampled = own.pcmScratch, own.silkResampled
+	dst.silkDelayed, dst.silkOutL, dst.silkOutR = own.silkDelayed, own.silkOutL, own.silkOutR
+	dst.rangeDec = entcode.Decoder{}
+	dst.lastCeltDec, dst.silkStereoDec = nil, nil
+	dst.direct16, dst.direct16Len = nil, 0
+	dst.spare = nil
+
 	for bw := range d.celtDecoders {
 		for lm, src := range d.celtDecoders[bw] {
 			if src == nil {
+				dst.celtDecoders[bw][lm] = nil
 				continue
 			}
-			dst, err := clone.celtDecoder(bw, lm)
+			dec, err := dst.celtDecoder(bw, lm)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			dst.CopyAllStateFrom(src)
+			dec.CopyAllStateFrom(src)
 			if src == d.lastCeltDec {
-				clone.lastCeltDec = dst
+				dst.lastCeltDec = dec
 			}
 		}
 	}
 	for ri := range d.silkDecoders {
-		for ci := range d.silkDecoders[ri] {
-			src := d.silkDecoders[ri][ci]
-			dst := clone.silkDecoders[ri][ci]
-			if src == nil || dst == nil {
+		for ci, src := range d.silkDecoders[ri] {
+			if src == nil {
+				dst.silkDecoders[ri][ci] = nil
 				continue
 			}
-			dst.dec.CopyAllStateFrom(src.dec)
+			dec, err := dst.silkDecoder(ri, ci)
+			if err != nil {
+				return err
+			}
+			dec.CopyAllStateFrom(src)
 		}
 	}
-	clone.silkPrimaryOwner = d.silkPrimaryOwner
 	for ch, src := range d.silkRS {
-		if src != nil {
-			clone.silkRS[ch] = new(silk.Resampler)
-			clone.silkRS[ch].CopyStateFrom(src)
-		} else {
-			clone.silkRS[ch] = nil
+		if src == nil {
+			dst.silkRS[ch] = nil
+			continue
 		}
+		if dst.silkRS[ch] == nil {
+			dst.silkRS[ch] = new(silk.Resampler)
+		}
+		dst.silkRS[ch].CopyStateFrom(src)
 	}
-	return clone, nil
+	return nil
+}
+
+var silkDecoderRates = [3]int{8000, 12000, 16000}
+
+// silkDecoder returns the SILK decoder for rate index ri and channel index ci,
+// creating it on first use. If resetSILKAfterCELT ran while this slot was
+// uninstantiated, ResetAfterCELT is applied so the new decoder matches one
+// created up front.
+func (d *Decoder) silkDecoder(ri, ci int) (*silk.Decoder, error) {
+	if dec := d.silkDecoders[ri][ci]; dec != nil {
+		return dec, nil
+	}
+	dec, err := silk.NewDecoderWithFrameMs(silkDecoderRates[ri], ci+1, 20)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create SILK decoder (rate=%d ch=%d): %w", silkDecoderRates[ri], ci+1, err)
+	}
+	bit := uint8(1 << (ri*2 + ci))
+	if d.silkPendingAfterCELT&bit != 0 {
+		dec.ResetAfterCELT()
+		d.silkPendingAfterCELT &^= bit
+	}
+	d.silkDecoders[ri][ci] = dec
+	return dec, nil
 }
 
 // celtDecoder returns the CELT decoder for bandwidth index bw and frame-size
@@ -5891,13 +6157,13 @@ func (d *Decoder) Reset() error {
 		}
 	}
 	for ri := range d.silkDecoders {
-		for ci := range d.silkDecoders[ri] {
-			info := d.silkDecoders[ri][ci]
-			if info != nil {
-				info.dec.Reset()
+		for _, dec := range d.silkDecoders[ri] {
+			if dec != nil {
+				dec.Reset()
 			}
 		}
 	}
+	d.silkPendingAfterCELT = 0
 	d.silkRS[0] = nil
 	d.silkRS[1] = nil
 	d.silkRSInKHz[0] = 0

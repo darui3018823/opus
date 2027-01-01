@@ -17,7 +17,8 @@ type MDCT struct {
 
 // NewMDCT creates a new MDCT configuration.
 // size is the number of output coefficients (input is 2*size samples).
-// For non-power-of-2 sizes (e.g. 960), a direct cosine computation is used.
+// For non-power-of-2 sizes (e.g. 960), Inverse uses a direct cosine computation;
+// Forward supports only power-of-2 sizes.
 func NewMDCT(size int) (*MDCT, error) {
 	if size <= 0 {
 		return nil, errors.New("dsp: MDCT size must be positive")
@@ -58,7 +59,7 @@ func (m *MDCT) Size() int {
 }
 
 // Forward performs the forward MDCT transform.
-// Input: 2*N samples, Output: N coefficients.
+// Input: 2*N samples, Output: N coefficients. N must be a power of 2.
 func (m *MDCT) Forward(input []float64) ([]float64, error) {
 	n := m.size
 	if len(input) != 2*n {

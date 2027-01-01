@@ -1,6 +1,9 @@
 package kernels
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 // LPCInversePredGainQ12 computes the inverse prediction gain in Q30 of a
 // Q12 LPC filter, or 0 if the filter is unstable or exceeds SILK's maximum
@@ -45,7 +48,7 @@ func lpcInvPredGainQ12Generic(aQ12 []int16, order int) int32 {
 		}
 
 		// silk_INVERSE32_varQ(rcMult1Q30, mult2Q+30) where lshift is identically 0.
-		clz := clz32(rcMult1Q30)
+		clz := bits.LeadingZeros32(uint32(rcMult1Q30))
 		mult2Q := 32 - clz
 		bHeadrm := clz - 1
 		b32Nrm := rcMult1Q30 << bHeadrm
@@ -56,7 +59,8 @@ func lpcInvPredGainQ12Generic(aQ12 []int16, order int) int32 {
 
 		sh := uint(mult2Q-1) & 63
 		rc, mult := int64(rcQ31), int64(rcMult2)
-		lo, hi := aQA[:(k+1)>>1], aQA[k>>1:k]
+		half := k >> 1
+		lo, hi := aQA[:half], aQA[k-half:k]
 		hi = hi[:len(lo)]
 		for n, tmp1 := range lo {
 			m := len(lo) - 1 - n
@@ -65,11 +69,20 @@ func lpcInvPredGainQ12Generic(aQ12 []int16, order int) int32 {
 			v1 = (v1>>sh + 1) >> 1
 			v2 := int64(subSat32(tmp2, int32((int64(tmp1)*rc>>30+1)>>1))) * mult
 			v2 = (v2>>sh + 1) >> 1
-			if v1 != int64(int32(v1)) || v2 != int64(int32(v2)) {
+			if ((v1 ^ int64(int32(v1))) | (v2 ^ int64(int32(v2)))) != 0 {
 				return 0
 			}
 			lo[n] = int32(v1)
 			hi[m] = int32(v2)
+		}
+		if k&1 != 0 {
+			tmp1 := aQA[half]
+			v1 := int64(subSat32(tmp1, int32((int64(tmp1)*rc>>30+1)>>1))) * mult
+			v1 = (v1>>sh + 1) >> 1
+			if v1 != int64(int32(v1)) {
+				return 0
+			}
+			aQA[half] = int32(v1)
 		}
 	}
 	if aQA[0] > aLimitQ24 || aQA[0] < -aLimitQ24 {
@@ -82,32 +95,4 @@ func lpcInvPredGainQ12Generic(aQ12 []int16, order int) int32 {
 		return 0
 	}
 	return invGainQ30
-}
-
-func clz32(x int32) int {
-	if x == 0 {
-		return 32
-	}
-	u := uint32(x)
-	n := 0
-	if u <= 0x0000FFFF {
-		n += 16
-		u <<= 16
-	}
-	if u <= 0x00FFFFFF {
-		n += 8
-		u <<= 8
-	}
-	if u <= 0x0FFFFFFF {
-		n += 4
-		u <<= 4
-	}
-	if u <= 0x3FFFFFFF {
-		n += 2
-		u <<= 2
-	}
-	if u <= 0x7FFFFFFF {
-		n++
-	}
-	return n
 }

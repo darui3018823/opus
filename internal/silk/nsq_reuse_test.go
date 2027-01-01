@@ -64,7 +64,7 @@ func TestNSQReuseMatchesFullRun(t *testing.T) {
 			if plain {
 				nsq = e.silkNSQPlain
 			}
-			return nsq(x16, lpc, interp, ltp, shape, gains, pitchL, lambda, 14000, signalType, offsetType, 2)
+			return nsq(x16, lpc, interp, ltp, &shape, gains, pitchL, lambda, 14000, signalType, offsetType, 2)
 		}
 		newInput := func() {
 			for i := range x16 {

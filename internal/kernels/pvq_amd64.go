@@ -2,7 +2,10 @@
 
 package kernels
 
-var useAVX2 = useAVX && cpuHasAVX2()
+var (
+	useAVX2   = useAVX && cpuHasAVX2()
+	usePOPCNT = cpuHasPOPCNT()
+)
 
 func cpuHasAVX2() bool {
 	maxID, _, _, _ := cpuid(0, 0)
@@ -11,6 +14,15 @@ func cpuHasAVX2() bool {
 	}
 	_, ebx7, _, _ := cpuid(7, 0)
 	return ebx7&(1<<5) != 0
+}
+
+func cpuHasPOPCNT() bool {
+	maxID, _, _, _ := cpuid(0, 0)
+	if maxID < 1 {
+		return false
+	}
+	_, _, ecx1, _ := cpuid(1, 0)
+	return ecx1&(1<<23) != 0
 }
 
 // pvqIndex is the bin number of every lane.
@@ -27,7 +39,7 @@ var pvqIndex = func() (t [PVQMaxN]uint32) {
 //go:noescape
 func pvqPlaceAVX2(s *PVQSearch, blocks, pulses int, xy, yy float32) (left int, xyOut, yyOut float32)
 
-func hasPVQ() bool { return useAVX2 }
+func hasPVQ() bool { return useAVX2 && usePOPCNT }
 
 func pvqPlaceArch(s *PVQSearch, n, pulses int, xy, yy float32) (int, float32, float32) {
 	return pvqPlaceAVX2(s, (n+7)/8, pulses, xy, yy)

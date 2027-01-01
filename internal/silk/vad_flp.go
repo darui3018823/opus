@@ -82,6 +82,27 @@ func (e *Encoder) silkVADGetSAQ8(signal []float64) silkVADResult {
 	return e.silkVADGetSAQ8N(signal, e.frameSize)
 }
 
+// silkVADGetSAQ8Int16 runs the SILK VAD directly on int16 samples.
+func (e *Encoder) silkVADGetSAQ8Int16(x16 []int16, n int) silkVADResult {
+	result := silkVADResult{speechActivityQ8: 255, inputQuality: 1.0}
+	for b := range result.inputQualityBandQ15 {
+		result.inputQualityBandQ15[b] = 32767
+	}
+	if len(x16) == 0 || n < 8 {
+		return result.withFloats()
+	}
+	if len(x16) < n {
+		tmp := scratchSlice(&e.frameScratch.vadX16, n)
+		copy(tmp, x16)
+		x16 = tmp
+	}
+	saQ8, tiltQ15, qualityQ15 := e.silkVAD.getSAQ8(x16, n, e.sampleRate/1000)
+	result.speechActivityQ8 = saQ8
+	result.inputTiltQ15 = tiltQ15
+	result.inputQualityBandQ15 = qualityQ15
+	return result.withFloats()
+}
+
 // silkVADGetSAQ8N runs the VAD on a frame of n samples (frame_length: the
 // coded frame, or the 10 ms of a prefill).
 func (e *Encoder) silkVADGetSAQ8N(signal []float64, n int) silkVADResult {
@@ -272,22 +293,26 @@ func (st *silkVADState) getNoiseLevels(pX *[silkVADNBands]int32) {
 // high half-bands of N/2 samples each. outL may alias in.
 func silkAnaFiltBank1(in []int16, s *[2]int32, outL, outH []int16) {
 	n2 := len(in) >> 1
+	in = in[:2*n2]
+	outL, outH = outL[:n2], outH[:n2]
+	s0, s1 := s[0], s[1]
 	for k := 0; k < n2; k++ {
 		in32 := int32(in[2*k]) << 10
-		y := in32 - s[0]
-		x := silkSMLAWB(y, y, silkVADAnaFiltBankA21)
-		out1 := s[0] + x
-		s[0] = in32 + x
+		y := in32 - s0
+		x := y + int32((int64(y)*int64(silkVADAnaFiltBankA21))>>16)
+		out1 := s0 + x
+		s0 = in32 + x
 
 		in32 = int32(in[2*k+1]) << 10
-		y = in32 - s[1]
-		x = silkSMULWB(y, silkVADAnaFiltBankA20)
-		out2 := s[1] + x
-		s[1] = in32 + x
+		y = in32 - s1
+		x = int32((int64(y) * int64(silkVADAnaFiltBankA20)) >> 16)
+		out2 := s1 + x
+		s1 = in32 + x
 
-		outL[k] = silkSAT16(silkRShiftRound(int64(out2+out1), 11))
-		outH[k] = silkSAT16(silkRShiftRound(int64(out2-out1), 11))
+		outL[k] = silkSAT16((((out2 + out1) >> 10) + 1) >> 1)
+		outH[k] = silkSAT16((((out2 - out1) >> 10) + 1) >> 1)
 	}
+	s[0], s[1] = s0, s1
 }
 
 var (

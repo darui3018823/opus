@@ -354,27 +354,28 @@ func (e *Encoder) silkFindPitchLags(signal []float64, speechActivity float64, va
 	laPitch := 2 * fsKHz // LA_PITCH_MS = 2
 	bufLen := ltpMem + frameLen + laPitch
 
-	lookahead := e.codedFrameLookahead()
-	if len(e.pitchHist) != ltpMem || len(signal) < frameLen || len(lookahead) < laPitch {
-		e.ltpCorrState = 0
-		return false, 0, 0, 0
-	}
-
-	// Analysis buffer [history | frame | la_pitch] in silk_float int16 scale,
-	// read from x_buf exactly like silk_find_pitch_lags_FLP.
-	// Every element of buf is written below.
-	if cap(e.pitchBuf) < bufLen {
-		e.pitchBuf = make([]float64, bufLen)
-	}
-	buf := e.pitchBuf[:bufLen]
-	for i := 0; i < ltpMem; i++ {
-		buf[i] = f32(e.pitchHist[i] * 32768.0)
-	}
-	for i := 0; i < frameLen; i++ {
-		buf[ltpMem+i] = f32(signal[i] * 32768.0)
-	}
-	for i := 0; i < laPitch; i++ {
-		buf[ltpMem+frameLen+i] = f32(lookahead[i] * 32768.0)
+	var buf32 []float32
+	if len(e.xBuf32) >= bufLen {
+		buf32 = e.xBuf32[:bufLen]
+	} else {
+		lookahead := e.codedFrameLookahead()
+		if len(e.pitchHist) != ltpMem || len(signal) < frameLen || len(lookahead) < laPitch {
+			e.ltpCorrState = 0
+			return false, 0, 0, 0
+		}
+		if cap(e.pitchBuf32) < bufLen {
+			e.pitchBuf32 = make([]float32, bufLen)
+		}
+		buf32 = e.pitchBuf32[:bufLen]
+		for i := 0; i < ltpMem; i++ {
+			buf32[i] = float32(e.pitchHist[i] * 32768.0)
+		}
+		for i := 0; i < frameLen; i++ {
+			buf32[ltpMem+i] = float32(signal[i] * 32768.0)
+		}
+		for i := 0; i < laPitch; i++ {
+			buf32[ltpMem+frameLen+i] = float32(lookahead[i] * 32768.0)
+		}
 	}
 
 	winLen := findPitchLPCWinMs * fsKHz
@@ -386,15 +387,15 @@ func (e *Encoder) silkFindPitchLags(signal []float64, speechActivity float64, va
 	// estimator only when this is not the first frame after a reset; that
 	// first frame is always coded unvoiced.
 	runCore := !e.firstFrameAfterReset && vadActive
-	r := silkFindPitchLagsFLP32Scratch(&e.pitchScratch, buf, laPitch, winLen, order, fsKHz, nbSubfr, peComplexity,
+	r := silkFindPitchLagsF32Scratch(&e.pitchScratch, buf32, laPitch, winLen, order, fsKHz, nbSubfr, peComplexity,
 		e.speechActivityQ8, e.prevSignalType, e.inputTiltQ15, e.pitchEstimationThresholdQ16(),
 		e.prevLagForPitch, e.ltpCorrState, runCore)
 	// silk_find_pred_coefs_FLP correlates this residual (res_pitch) for the
 	// LTP quantizer; the la_pitch tail covers the LTP_ORDER samples it reads
 	// past the frame.
-	// r.res lives in e.pitchScratch until the next frame's pitch analysis;
-	// every reader of pitchResidual runs within this frame.
-	e.pitchResidual = r.res
+	// r.res32 lives in e.pitchScratch until the next frame's pitch analysis;
+	// every reader of pitchResidual32 runs within this frame.
+	e.pitchResidual32 = r.res32
 	e.pitchPredGain = r.predGain
 	if !runCore {
 		e.ltpCorrState = 0

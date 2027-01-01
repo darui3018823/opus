@@ -56,9 +56,14 @@ func (e *Encoder) silkInternalRateControl(frameSize, desiredRate int, silkPrefil
 		// resampler and inputBuf at the old rate, and the first mono frame
 		// averages with them.
 		var oldSideRes *silk.Resampler
+		var oldSideDelay []int16
 		var oldSideBuf []int16
-		if streamChannels == 1 && oldPrevChannels == 2 && len(e.silkInputResamplers) > 1 {
-			oldSideRes = e.silkInputResamplers[1]
+		if e.channels == 2 && streamChannels == 1 && oldPrevChannels == 2 {
+			if len(e.silkInputResamplers) > 1 {
+				oldSideRes = e.silkInputResamplers[1]
+			} else if e.silkSampleRate == e.sampleRate {
+				oldSideDelay = old.SideDelayLine()
+			}
 			oldSideBuf = old.SideInputBuf()
 			if oldSideBuf == nil {
 				oldSideBuf = []int16{} // never written: zeros
@@ -75,12 +80,20 @@ func (e *Encoder) silkInternalRateControl(frameSize, desiredRate int, silkPrefil
 			e.silkEncoder.SetLPState(silk.LPState{})
 		}
 		e.silkPrevChannels = oldPrevChannels
-		if oldSideRes != nil && len(e.silkInputResamplers) > 1 {
-			e.silkInputResamplers[1] = oldSideRes
+		if oldSideRes != nil {
+			if len(e.silkInputResamplers) > 1 {
+				e.silkInputResamplers[1] = oldSideRes
+			}
+			e.silkStaleSideRes = oldSideRes
+			e.silkStaleSideBuf = oldSideBuf
+		} else if oldSideDelay != nil && len(e.silkInputResamplers) > 0 {
+			e.silkStaleSideDelay = oldSideDelay
 			e.silkStaleSideBuf = oldSideBuf
 		}
 		e.silkEncoder.Prefill(e.silkInput(silkPrefill, e.silkSampleRate/100*streamChannels))
 		e.silkStaleSideBuf = nil
+		e.silkStaleSideDelay = nil
+		e.silkStaleSideRes = nil
 		// silk_Encode ends every call, the prefill included, with
 		// nPrevChannelsInternal = nChannelsInternal.
 		e.silkPrevChannels = streamChannels
@@ -113,9 +126,14 @@ func (e *Encoder) switchSILKRateMidStream(rate int, reapply func() error) error 
 	// so the side channel keeps its old-rate resampler and inputBuf, which
 	// the first mono frame averages with (as after a prefill).
 	var oldSideRes *silk.Resampler
+	var oldSideDelay []int16
 	var oldSideBuf []int16
-	if e.channels == 2 && e.streamChannelsOrInput() == 1 && prevChannels == 2 && len(e.silkInputResamplers) > 1 {
-		oldSideRes = e.silkInputResamplers[1]
+	if e.channels == 2 && e.streamChannelsOrInput() == 1 && prevChannels == 2 {
+		if len(e.silkInputResamplers) > 1 {
+			oldSideRes = e.silkInputResamplers[1]
+		} else if e.silkSampleRate == e.sampleRate {
+			oldSideDelay = old.SideDelayLine()
+		}
 		if oldSideBuf = old.SideInputBuf(); oldSideBuf == nil {
 			oldSideBuf = []int16{}
 		}
@@ -141,8 +159,14 @@ func (e *Encoder) switchSILKRateMidStream(rate int, reapply func() error) error 
 		// channel's resampler, already switched, into the side channel.
 		e.silkInputResamplers[1].CopyStateFrom(e.silkInputResamplers[0])
 	}
-	if oldSideRes != nil && len(e.silkInputResamplers) > 1 {
-		e.silkInputResamplers[1] = oldSideRes
+	if oldSideRes != nil {
+		if len(e.silkInputResamplers) > 1 {
+			e.silkInputResamplers[1] = oldSideRes
+		}
+		e.silkStaleSideRes = oldSideRes
+		e.silkStaleSideBuf = oldSideBuf
+	} else if oldSideDelay != nil && len(e.silkInputResamplers) > 0 {
+		e.silkStaleSideDelay = oldSideDelay
 		e.silkStaleSideBuf = oldSideBuf
 	}
 	return nil
@@ -158,7 +182,7 @@ func (e *Encoder) switchSILKRateMidStream(rate int, reapply func() error) error 
 // before a SILK bandwidth switch). CBR packets are padded to cbr_bytes. A
 // 40 or 60 ms packet is one native SILK packet of nFrames frames.
 func (e *Encoder) encodeSILKOnlyPacketLibopus(pcm, celtPCM []float64, nFrames int, d modeDecision, maxDataBytes int,
-	silkPrefill []float64, prefill2 bool) ([]byte, error) {
+	silkPrefill []float64, prefill2 bool, prevHBGain float32, prevWidthQ14, targetWidthQ14 int) ([]byte, error) {
 	frameSize := e.silkUnitFrameSize() * nFrames
 	frameRate := e.sampleRate / frameSize
 	streamChannels := e.streamChannelsOrInput()
@@ -238,13 +262,19 @@ func (e *Encoder) encodeSILKOnlyPacketLibopus(pcm, celtPCM []float64, nFrames in
 	if err := e.silkEncoder.SetFrameMs(e.silkFrameMsOrDefault()); err != nil {
 		return nil, err
 	}
-	silkPCM := e.silkInput(pcm, silkFrameSize*nFrames*streamChannels)
-	e.silkStaleSideBuf = nil
 	e.inDTX = false
 	enc := &e.hybridRangeEnc
 	enc.Reset(maxDataBytes - 1)
-	if err := e.silkEncoder.EncodeMultiWithEncoder(enc, silkPCM, nFrames); err != nil {
-		return nil, fmt.Errorf("SILK encoding failed: %w", err)
+	var encodeErr error
+	if streamChannels == 2 {
+		left16, right16 := e.silkInputStereoPlanarInt16(pcm, silkFrameSize*nFrames)
+		encodeErr = e.silkEncoder.EncodeMultiStereoPlanarInt16WithEncoder(enc, left16, right16, nFrames)
+	} else {
+		silkPCM16 := e.silkInputInt16(pcm, silkFrameSize*nFrames*streamChannels)
+		encodeErr = e.silkEncoder.EncodeMultiInt16WithEncoder(enc, silkPCM16, nFrames)
+	}
+	if encodeErr != nil {
+		return nil, fmt.Errorf("SILK encoding failed: %w", encodeErr)
 	}
 	if e.silkEncoder.PacketDTX() {
 		// SILK DTX: the TOC alone, before any CELT processing.
@@ -304,6 +334,21 @@ func (e *Encoder) encodeSILKOnlyPacketLibopus(pcm, celtPCM []float64, nFrames in
 	// st->rangeFinal = enc.rng (ec_enc_done leaves rng unchanged).
 	rangeFinal := enc.GetRng()
 	if redundancy {
+		// Apply the deferred gain/stereo-width fades only when the redundant
+		// CELT frame actually reads celtPCM.
+		doGainFade := prevHBGain < 1
+		doWidthFade := e.channels == 2 && len(e.surroundEnergyMask) == 0 && (prevWidthQ14 < 1<<14 || targetWidthQ14 < 1<<14)
+		if doGainFade || doWidthFade {
+			faded := append(e.celtFadeBuf[:0], celtPCM...)
+			e.celtFadeBuf = faded
+			if doGainFade {
+				applyGainFade(faded, prevHBGain, 1, e.channels, e.sampleRate)
+			}
+			if doWidthFade {
+				e.applyStereoWidthFadeFrom(faded, prevWidthQ14, targetWidthQ14)
+			}
+			celtPCM = faded
+		}
 		// CELT_SET_END_BAND / CELT_SET_CHANNELS follow the packet's bandwidth
 		// and stream channels on every packet.
 		e.celtEncoder.SetStreamChannels(streamChannels)

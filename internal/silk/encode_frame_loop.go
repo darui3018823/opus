@@ -156,11 +156,22 @@ func (e *Encoder) encodeFrameLoop(
 	}
 
 	// A VBR frame seldom needs a second iteration.
+	nsqReuseActive := false
 	if useCBR {
 		e.startNSQReuse()
-		defer e.stopNSQReuse()
+		nsqReuseActive = true
 	}
+	e.inFrameLoop = true
+	defer func() {
+		e.inFrameLoop = false
+		if nsqReuseActive {
+			e.stopNSQReuse()
+		}
+	}()
 	for iter := 0; ; iter++ {
+		if iter == maxIter && nsqReuseActive {
+			e.nsqReuse.saving = false
+		}
 		firstPassFits := false
 		switch {
 		case gainsID == gainsIDLower:
@@ -223,6 +234,13 @@ func (e *Encoder) encodeFrameLoop(
 		if firstPassFits {
 			break
 		}
+		if iter == 0 && !nsqReuseActive {
+			// A VBR/hybrid frame busted maxBits and will iterate; turn on
+			// reuse so subsequent iterations share x16, shape, sLTP0, and
+			// subframe checkpoints.
+			e.startNSQReuse()
+			nsqReuseActive = true
+		}
 
 		if iter == maxIter {
 			if foundLower && (gainsID == gainsIDLower || int(nBits) > maxBits) {
@@ -230,8 +248,10 @@ func (e *Encoder) encodeFrameLoop(
 				// bitrate budget.
 				enc.Restore(lower.enc)
 				e.restoreFrameState(lower.state)
-				e.pendingTrace = lower.trace
-				e.pendingTrace.LoopRestore = true
+				if tracing {
+					e.pendingTrace = lower.trace
+					e.pendingTrace.LoopRestore = true
+				}
 				res = lower.result
 			}
 			break
@@ -271,12 +291,12 @@ func (e *Encoder) encodeFrameLoop(
 				// A newer "lower" result replaces the previous one, so the
 				// snapshot lives in encoder scratch.
 				ls := &e.loopScratch
-				ls.lower = frameLoopSnapshot{
-					enc:    enc.CloneInto(&ls.lowerEnc),
-					state:  e.snapshotFrameStateInto(&e.frameSnapLower),
-					trace:  e.pendingTrace,
-					result: res,
+				ls.lower.enc = enc.CloneInto(&ls.lowerEnc)
+				ls.lower.state = e.snapshotFrameStateInto(&e.frameSnapLower)
+				if tracing {
+					ls.lower.trace = e.pendingTrace
 				}
+				ls.lower.result = res
 				ls.lowerGains = append(ls.lowerGains[:0], res.gainIndices...)
 				ls.lowerPulses = append(ls.lowerPulses[:0], res.pulses...)
 				ls.lower.result.gainIndices = ls.lowerGains
@@ -350,6 +370,8 @@ func (e *Encoder) encodeFrameLoop(
 	if lambdaRaised {
 		e.lambda32 = lambdaOrig
 	}
-	e.pendingTrace.Loop = loopTrace
+	if tracing {
+		e.pendingTrace.Loop = loopTrace
+	}
 	return res
 }

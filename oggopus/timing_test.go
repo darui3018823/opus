@@ -43,7 +43,7 @@ func TestReaderPacketTimingPreSkipAndEndTrim(t *testing.T) {
 	}
 }
 
-func TestReaderPacketTimingInitialGranuleOffsetConsumesPreSkip(t *testing.T) {
+func TestReaderPacketTimingInitialGranuleOffsetPreservesPreSkip(t *testing.T) {
 	const (
 		serial         = 14
 		packetDuration = 960
@@ -85,8 +85,11 @@ func TestReaderPacketTimingInitialGranuleOffsetConsumesPreSkip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if packet.DiscardStart != preSkip-initialOffset {
-		t.Fatalf("discard start = %d, want %d", packet.DiscardStart, preSkip-initialOffset)
+	// RFC 7845 section 4.5: the initial granule offset shifts timestamps but
+	// pre-skip still discards preSkip samples from the beginning of decoded
+	// output (all 960 samples of this packet).
+	if packet.DiscardStart != packetDuration {
+		t.Fatalf("discard start = %d, want %d", packet.DiscardStart, packetDuration)
 	}
 	if packet.DiscardEnd != 0 || packet.Duration48k != packetDuration {
 		t.Fatalf("packet timing = duration %d start %d end %d", packet.Duration48k, packet.DiscardStart, packet.DiscardEnd)

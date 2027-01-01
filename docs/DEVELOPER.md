@@ -88,13 +88,7 @@ See `CURRENT_IMPLEMENTATION.md` for the complete current API and package map.
 //
 // The MDCT is a lapped transform that provides perfect reconstruction
 // when used with proper windowing and overlap-add. This implementation
-// uses the Vorbis window by default.
-//
-// Algorithm:
-// 1. Apply window to input
-// 2. Pre-rotation and folding
-// 3. Perform FFT
-// 4. Post-rotation to get MDCT coefficients
+// uses the Vorbis window. N must be a power of 2.
 func (m *MDCT) Forward(input []float64) ([]float64, error) {
     // Implementation validates the input length and returns an error when invalid.
     return nil, nil
@@ -113,7 +107,10 @@ func (m *MDCT) Forward(input []float64) ([]float64, error) {
 Every major function should have tests:
 ```go
 func TestFFTRoundtrip(t *testing.T) {
-    input := generateTestSignal()
+    input := make([]Complex, 64)
+    for i := range input {
+        input[i] = Complex{Real: math.Sin(2 * math.Pi * float64(i) / float64(len(input)))}
+    }
     spectrum, err := FFT(input)
     if err != nil {
         t.Fatal(err)
@@ -123,8 +120,8 @@ func TestFFTRoundtrip(t *testing.T) {
         t.Fatal(err)
     }
     for i := range input {
-        if math.Abs(input[i].Real-roundTrip[i].Real) > 1e-6 ||
-            math.Abs(input[i].Imag-roundTrip[i].Imag) > 1e-6 {
+        if math.Abs(input[i].Real-roundTrip[i].Real) > 1e-9 ||
+            math.Abs(input[i].Imag-roundTrip[i].Imag) > 1e-9 {
             t.Fatalf("sample %d differs: got=%v want=%v", i, roundTrip[i], input[i])
         }
     }
@@ -184,7 +181,9 @@ When porting C code from libopus:
    - Handle errors explicitly
 
 3. **Numerical considerations**
-   - Use float64 for primary math
+   - Match libopus's precision at each porting boundary: the bit-exact codec
+     paths use float32 (with float64 where libopus uses double); do not
+     substitute float64 for float32 in codec arithmetic
    - Use int32/uint32 for exact integer operations
    - Be aware of overflow/underflow
    - Never let a floating-point product feed an addition or subtraction
@@ -213,17 +212,17 @@ void compute_mdct_forward(const float *x, float *X, int N) {
 }
 ```
 
-**Illustrative Go shape** (the production implementation uses an optimized
-FFT-backed path):
+**Illustrative Go shape** (`MDCT.Forward` applies the Vorbis window and uses an
+FFT; the CELT encoder uses its own float32 transform in `internal/celt`):
 ```go
-// Forward computes the MDCT of the input signal.
-func (m *MDCT) Forward(input []float64) ([]float64, error) {
-    n := m.size
+// m is an *MDCT created by NewMDCT; its size is m.Size().
+func forwardDirect(m *MDCT, input []float64) ([]float64, error) {
+    n := m.Size()
     if len(input) != 2*n {
         return nil, errors.New("MDCT input must contain 2*N samples")
     }
     output := make([]float64, n)
-    
+
     for k := 0; k < n; k++ {
         sum := 0.0
         for i := 0; i < 2*n; i++ {
@@ -232,7 +231,7 @@ func (m *MDCT) Forward(input []float64) ([]float64, error) {
         }
         output[k] = sum
     }
-    
+
     return output, nil
 }
 ```
@@ -353,8 +352,8 @@ b[0] = 99
 fmt.Println(a[0])  // 99!
 
 // Use copy for independence
-b := make([]int, len(a))
-copy(b, a)
+independent := make([]int, len(a))
+copy(independent, a)
 ```
 
 ### Integer Overflow
@@ -365,9 +364,9 @@ var y int32 = 2000000000
 z := x + y  // Overflow!
 
 // Use int64 or check bounds
-var x int64 = 2000000000
-var y int64 = 2000000000
-z := x + y  // OK
+var x64 int64 = 2000000000
+var y64 int64 = 2000000000
+z64 := x64 + y64  // OK
 ```
 
 ## Contributing Workflow

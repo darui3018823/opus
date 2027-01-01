@@ -163,7 +163,8 @@ func (d *Decoder) plcUpdate(ctrl *decoderControl) {
 
 // silk_PLC_energy
 func (d *Decoder) plcEnergy(prevGainQ10 [2]int32) (energy1 int32, shift1 int, energy2 int32, shift2 int) {
-	excBuf := make([]int16, 2*d.subfrmLen)
+	var excArr [silkMaxFrameLength / 2]int16
+	excBuf := excArr[:2*d.subfrmLen]
 	for k := 0; k < 2; k++ {
 		for i := 0; i < d.subfrmLen; i++ {
 			excBuf[k*d.subfrmLen+i] = silkSAT16(silkSMULWW(
@@ -180,8 +181,10 @@ func (d *Decoder) plcEnergy(prevGainQ10 [2]int32) (energy1 int32, shift1 int, en
 func (d *Decoder) plcConceal() (frame []int16, lag int) {
 	psPLC := &d.plc
 	ltpMemLength := len(d.ltpState)
-	sLTPQ14 := make([]int32, ltpMemLength+d.frameSize)
-	sLTP := make([]int16, ltpMemLength)
+	var sLTPQ14Arr [maxSILKFrameLength + silkMaxFrameLength]int32
+	var sLTPArr [maxSILKFrameLength]int16
+	sLTPQ14 := sLTPQ14Arr[:ltpMemLength+d.frameSize]
+	sLTP := sLTPArr[:ltpMemLength]
 
 	prevGainQ10 := [2]int32{psPLC.prevGainQ16[0] >> 6, psPLC.prevGainQ16[1] >> 6}
 
@@ -297,7 +300,10 @@ func (d *Decoder) plcConceal() (frame []int16, lag int) {
 	kernels.LPCSynth(sLPCQ14, resQ14, aQ12[:d.lpcOrder])
 
 	// Scale with gain.
-	frame = make([]int16, d.frameSize)
+	if cap(d.plcFrame) < d.frameSize {
+		d.plcFrame = make([]int16, d.frameSize)
+	}
+	frame = d.plcFrame[:d.frameSize]
 	kernels.GainToInt16(frame, resQ14, prevGainQ10[1])
 
 	// Save LPC state.
@@ -411,7 +417,8 @@ func (d *Decoder) cngProcess(ctrl *decoderControl, frame []int16) {
 	// Add CNG when packet is lost or during DTX.
 	if d.lossCnt > 0 {
 		length := len(frame)
-		cngSigQ14 := make([]int32, length+silkMaxLPCOrder)
+		var cngSigArr [silkMaxFrameLength + silkMaxLPCOrder]int32
+		cngSigQ14 := cngSigArr[:length+silkMaxLPCOrder]
 
 		// Generate CNG excitation.
 		gainQ16 := silkSMULWW(int32(d.plc.randScaleQ14), d.plc.prevGainQ16[1])

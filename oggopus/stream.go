@@ -52,6 +52,7 @@ func NewReader(r io.Reader) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	packets.maxPacketSize = MaxPacketSize
 	var audioOffset int64
 	if seeker != nil {
 		audioOffset, err = seeker.Seek(0, io.SeekCurrent)
@@ -82,18 +83,25 @@ func readLinkHeaders(packets *PacketReader) (Packet, Head, Tags, error) {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: read OpusHead: %w", ErrInvalidOpusStream, err)
 	}
 	if !headPacket.BOS || headPacket.PageSequence != 0 || headPacket.GranulePosition != 0 ||
-		!headPacket.FirstPacketOnPage || !headPacket.LastPacketOnPage {
+		!headPacket.FirstPacketOnPage || !headPacket.LastPacketOnPage || len(packets.partial) != 0 {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: OpusHead must be the only packet on BOS page 0 with granule 0", ErrInvalidOpusStream)
 	}
 	head, err := ParseHead(headPacket.Data)
 	if err != nil {
 		return Packet{}, Head{}, Tags{}, err
 	}
+	// RFC 7845 section 3: the comment header begins on the second page.
+	tagsStartPage := packets.nextSeq
+	// OpusTags may be much larger than an audio packet (RFC 7845 section 5.2).
+	packets.maxPacketSize = maxCommentHeaderSize
 	tagsPacket, err := packets.Next()
 	if err != nil {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: read OpusTags: %w", ErrInvalidOpusStream, err)
 	}
-	if tagsPacket.BOS || tagsPacket.GranulePosition != 0 || !tagsPacket.LastPacketOnPage {
+	if packets.completedStartSeq != tagsStartPage {
+		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: OpusTags does not begin on the second page", ErrInvalidOpusStream)
+	}
+	if tagsPacket.BOS || tagsPacket.GranulePosition != 0 || !tagsPacket.LastPacketOnPage || len(packets.partial) != 0 {
 		return Packet{}, Head{}, Tags{}, fmt.Errorf("%w: OpusTags must finish its page with granule 0", ErrInvalidOpusStream)
 	}
 	tags, err := ParseTags(tagsPacket.Data)
@@ -195,6 +203,7 @@ func (r *Reader) advanceLink() error {
 		r.terminalErr = err
 		return err
 	}
+	packets.maxPacketSize = MaxPacketSize
 	if _, duplicate := r.seenSerials[headPacket.Serial]; duplicate {
 		err := fmt.Errorf("%w: chained stream reuses serial %d", ErrSerial, headPacket.Serial)
 		r.terminalErr = err
@@ -232,6 +241,9 @@ func (r *Reader) readAudioPage() error {
 	for {
 		packet, err := r.packets.Next()
 		if err != nil {
+			if errors.Is(err, ErrInvalidGranule) || errors.Is(err, ErrInvalidHeaderType) {
+				return fmt.Errorf("%w: %w", ErrInvalidOpusStream, err)
+			}
 			return err
 		}
 		if len(packet.Data) == 0 {
@@ -263,10 +275,6 @@ func (r *Reader) readAudioPage() error {
 		r.previousPageGranule = r.packets.skippedGranule
 		r.haveAudioGranule = true
 		r.packets.haveSkippedGranule = false
-		if r.previousPageGranule > 0 && r.preSkipRemaining > 0 {
-			alreadySkipped := min(int64(r.preSkipRemaining), r.previousPageGranule)
-			r.preSkipRemaining -= int(alreadySkipped)
-		}
 	}
 
 	naturalEnd := pageDuration
@@ -296,12 +304,10 @@ func (r *Reader) readAudioPage() error {
 		pageStart = granule - pageDuration
 	}
 	if !hadAudioGranule && !r.haveLinkStart && !r.seekDiscardActive {
-		r.linkStartGranule = max(pageStart, int64(r.Head.PreSkip))
+		// RFC 7845 section 4.5: a nonzero initial granule position shifts
+		// the PCM timeline but does not consume any of the pre-skip.
+		r.linkStartGranule = pageStart + int64(r.Head.PreSkip)
 		r.haveLinkStart = true
-	}
-	if !r.haveAudioGranule && pageStart > 0 && r.preSkipRemaining > 0 {
-		alreadySkipped := min(int64(r.preSkipRemaining), pageStart)
-		r.preSkipRemaining -= int(alreadySkipped)
 	}
 
 	for i := range pagePackets {

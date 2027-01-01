@@ -4,6 +4,7 @@ package opus
 
 import (
 	"fmt"
+	"github.com/darui3018823/opus/internal/celt"
 	"github.com/darui3018823/opus/internal/silk"
 	"os"
 	"strconv"
@@ -32,6 +33,7 @@ func envI(name string, def int) int {
 // AP_CPX is a comma list of complexities to sweep.
 func TestAuditProbe(t *testing.T) {
 	t.Cleanup(silk.EnableFrameTraces())
+	t.Cleanup(celt.EnableFrameTraces())
 	auditSkip(t)
 	srcs := auditLoadSources(t)
 	src := srcs[envI("AP_SRC", 0)]

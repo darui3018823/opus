@@ -25,13 +25,13 @@ GLOBL nsqpHalf<>(SB), RODATA|NOPTR, $4
 // func nsqPlainAVX2(s *NSQPlain)
 //
 // R11 is s, CX the sample. The values of the last sample are in R14 (sLPC_Q14),
-// R9 (sDiff_shp_Q14), R8 (sLF_AR_shp_Q14) and BP (sLTP_shp_Q14), all with 64
+// R9 (sDiff_shp_Q14), R8 (sLF_AR_shp_Q14) and R15 (sLTP_shp_Q14), all with 64
 // bits; R13 is the seed. SI and DI are where sLTP_shp_Q14 and sLTP_Q15 of
 // sample 0 go, R10 and R12 what it takes of them one lag back.
 //
 // The last two samples are not part of the vectors, as a load that needs a
 // store that is not in the cache yet has to wait for it.
-TEXT ·nsqPlainAVX2(SB), NOSPLIT, $8-8
+TEXT ·nsqPlainAVX2(SB), NOSPLIT, $0-8
 	MOVQ    s+0(FP), R11
 	MOVQ    NSQPlain_shp(R11), SI
 	MOVQ    NSQPlain_pred(R11), DI
@@ -41,7 +41,7 @@ TEXT ·nsqPlainAVX2(SB), NOSPLIT, $8-8
 	MOVLQSX NSQPlain_LFAR(R11), R8
 	MOVLQSX (NSQPlain_SLPC+68)(R11), R14
 	MOVLQSX (NSQPlain_Diff+68)(R11), R9
-	MOVLQSX -4(SI), BP
+	MOVLQSX -4(SI), R15
 	MOVL    $0, NSQPlain_ltp(R11)
 	MOVL    $0, NSQPlain_ltp2(R11)
 	XORL    CX, CX
@@ -125,17 +125,17 @@ noharm:
 	SARQ    $16, DX
 	LEAL    (DX)(BX*2), BX
 
-	// BP = n_LF_Q12
-	IMULQ NSQPlain_lfLo(R11), BP
-	SARQ  $16, BP
+	// R15 = n_LF_Q12
+	IMULQ NSQPlain_lfLo(R11), R15
+	SARQ  $16, R15
 	IMULQ NSQPlain_lfHi(R11), R8
 	SARQ  $16, R8
-	ADDL  R8, BP
+	ADDL  R8, R15
 
 	// DX = the prediction less the noise shaping, in Q10
 	LEAL    (AX*4), DX
 	SUBL    BX, DX
-	SUBL    BP, DX
+	SUBL    R15, DX
 	TESTQ   R10, R10
 	JZ      nolag
 	ADDL    DX, DX
@@ -195,9 +195,9 @@ level:
 	SHLL    $2, BX
 	SUBL    BX, AX
 	MOVLQSX AX, R8
-	SHLL    $2, BP
-	SUBL    BP, AX
-	MOVLQSX AX, BP
+	SHLL    $2, R15
+	SUBL    R15, AX
+	MOVLQSX AX, R15
 	MOVL    AX, (SI)(CX*4)
 
 	INCQ CX

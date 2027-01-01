@@ -93,7 +93,8 @@ func (e *ProjectionEncoder) SetBandwidth(bandwidth int) error {
 	return e.multistream.SetBandwidth(bandwidth)
 }
 
-// Bandwidth returns the bandwidth setting.
+// Bandwidth returns Encoder.Bandwidth of the first elementary stream, a
+// prediction from its settings.
 func (e *ProjectionEncoder) Bandwidth() int { return e.multistream.Bandwidth() }
 
 // Lookahead returns the encoder delay in samples.

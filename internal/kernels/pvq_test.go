@@ -100,6 +100,45 @@ func TestPVQPlaceMatchesGeneric(t *testing.T) {
 	})
 }
 
+func TestPVQPlaceExtremeScaleMatchesGeneric(t *testing.T) {
+	withPaths(t, func(t *testing.T) {
+		cases := []struct {
+			name   string
+			x      []float32
+			xy, yy float32
+			pulses int
+		}{
+			{"overflow_cross_mul", []float32{1e15, 2e15, 0, 0, 0, 0, 0, 0}, 0, 1e20, 3},
+			{"overflow_s_times_t", []float32{1e19, 1.5e19, 0, 0, 0, 0, 0, 0}, 0, 10, 3},
+			{"overflow_two_blocks", []float32{1e15, 2e15, 3e15, 4e15, 5e15, 6e15, 7e15, 8e15, 9e15}, 1e15, 1e20, 3},
+			{"overflow_three_blocks", make([]float32, 20), 1e15, 1e20, 3},
+			{"underflow_tiny_den", []float32{1e-10, 2e-10, 0, 0, 0, 0, 0, 0}, 0, -1 + 1e-20, 3},
+			{"underflow_subnormal_prod", []float32{3e-13, 6e-13, 0, 0, 0, 0, 0, 0}, 0, -1 + 1e-20, 3},
+			{"underflow_tiny_num", []float32{1e-20, 2e-20, 3e-20, 4e-20}, 0, 0, 3},
+			{"negative_yy", []float32{1, 2, 3, 4}, 0, -2, 3},
+			{"zero_den", []float32{0, 1, 2, 3}, 0, -1, 3},
+			{"neg_zero_and_subnormal", []float32{float32(math.Copysign(0, -1)), math.Float32frombits(1), 1, 2}, 0, 0, 4},
+			{"inf_and_nan", []float32{float32(math.Inf(1)), float32(math.NaN()), 1, 2}, 0, 0, 2},
+		}
+		cases[3].x[0], cases[3].x[19] = 1e15, 2e15
+		for _, tc := range cases {
+			var got, want PVQSearch
+			got.Load(tc.x)
+			want = got
+			gotYY := got.Place(len(tc.x), tc.pulses, tc.xy, tc.yy)
+			wantYY := pvqPlaceReference(&want, len(tc.x), tc.pulses, tc.xy, tc.yy)
+			if !sameBits(gotYY, wantYY) {
+				t.Fatalf("%s: yy=%v (%x), want %v (%x)", tc.name, gotYY, math.Float32bits(gotYY), wantYY, math.Float32bits(wantYY))
+			}
+			for j := range tc.x {
+				if !sameBits(got.Y[j], want.Y[j]) {
+					t.Fatalf("%s bin %d: y=%v, want %v", tc.name, j, got.Y[j], want.Y[j])
+				}
+			}
+		}
+	})
+}
+
 func BenchmarkPVQPlace(b *testing.B) {
 	for _, n := range []int{8, 12, 16, 24, 48, 144} {
 		r := rand.New(rand.NewSource(1))

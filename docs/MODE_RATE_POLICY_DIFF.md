@@ -7,7 +7,13 @@ Last reviewed: 2026-07-17
 > the default since v1.5.0, ports libopus's decisions listed below (mode
 > thresholds and hysteresis, bandwidth switching, SILK internal rate, hybrid
 > allocation, stereo width, DTX, FEC) and is byte-identical to libopus
-> 1.6.1; see `docs/CURRENT_IMPLEMENTATION.md`.
+> 1.6.1 in its tested configurations; see `docs/CURRENT_IMPLEMENTATION.md`.
+>
+> The "Current Go" cells below are the 2026-07-17 legacy-policy comparison
+> and do not include later additions under the libopus policy (for example
+> `ApplicationRestrictedSILK` and `ApplicationRestrictedCELT`, or the later
+> packet-duration work). Treat this table as the legacy-policy history, not
+> as current default status.
 
 Scope: Phase D-1 only. This document compares libopus 1.6.1 mode decision and
 rate-control policy against the current Go implementation. It deliberately does
